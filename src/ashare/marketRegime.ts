@@ -152,20 +152,31 @@ const INDEX_STATE_ZH: Record<IndexTrendState, string> = {
   BEAR: '空头',
 };
 
+/**
+ * 技术面档位名称（不含仓位百分比）。仓位上限一律由签发策略参数
+ * （`defensive_equity_bps` / `ice10_equity_bps` / `recovery_equity_bps` 等）
+ * 经 `strategyRouter` 解析；百分比标签写死在代码里会与签发件漂移
+ * （v3.4.0 起常态空头防守已由 15% 调整为 25%），因此标签不再携带数字。
+ */
+export const REGIME_LABELS_ZH: Record<MarketRegimeTier, string> = {
+  OFFENSIVE: '全面进攻档',
+  STRUCTURAL: '震荡结构档',
+  RECOVERY: '冰点复苏试探档',
+  ICE_10: '冰点阻尼防守档',
+  DEFENSIVE: '空头防守档',
+};
+
+/**
+ * 旧版（v3.1.0–v3.3.1）技术面档位预算常量。v3.4.0 起实际预算由
+ * `strategyRouter` 从签发参数解析（CORE_40 空头防守 2500bps），本表仅用于
+ * `LEGACY` 低波模式分支与不可用兜底，禁止再用它生成展示文案。
+ */
 export const REGIME_TARGET_EQUITY_BPS: Record<MarketRegimeTier, number> = {
   OFFENSIVE: 8500,
   STRUCTURAL: 6000,
   RECOVERY: 4000,
   ICE_10: 3500,
   DEFENSIVE: 1500,
-};
-
-export const REGIME_LABELS_ZH: Record<MarketRegimeTier, string> = {
-  OFFENSIVE: '全面进攻档（目标总仓位 85%）',
-  STRUCTURAL: '震荡结构档（目标总仓位 60%）',
-  RECOVERY: '冰点复苏试探档（目标总仓位 40%）',
-  ICE_10: '冰点阻尼防守档（目标总仓位 35%）',
-  DEFENSIVE: '空头防守档（目标总仓位 15%）',
 };
 
 export const STYLE_LABELS_ZH: Record<MarketStyleTier, string> = {
@@ -597,7 +608,7 @@ export function evaluateMarketRegime(
       history: [],
       regime_label_zh: REGIME_LABELS_ZH.STRUCTURAL,
       style_label_zh: STYLE_LABELS_ZH.BALANCED,
-      summary_zh: '市场指数缓存不可用，暂按震荡结构档（目标总仓位 60%）防守运行。',
+      summary_zh: '市场指数缓存不可用，暂按震荡结构档防守运行。',
       notes: ['缺少指数日线缓存，双锚环境退化为默认结构档。'],
     };
   }

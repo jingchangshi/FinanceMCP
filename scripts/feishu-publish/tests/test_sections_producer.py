@@ -482,7 +482,7 @@ class TestV3CockpitSections(unittest.TestCase):
         cockpit = bundle["portfolio"]["v3_cockpit"]
         cockpit["market_regime"].update({
             "regime": "DEFENSIVE",
-            "regime_label_zh": "空头防守档（目标总仓位 15%）",
+            "regime_label_zh": "空头防守档",
             "target_equity_bps": 1500,
             "target_equity_pct": 15,
             "defensive_cash_bps": 8500,
@@ -771,7 +771,7 @@ class TestV3CockpitSections(unittest.TestCase):
         bundle = self._v3_bundle(actionable=False)
         cockpit = bundle["portfolio"]["v3_cockpit"]
         cockpit["market_regime"]["regime"] = "ICE_10"
-        cockpit["market_regime"]["regime_label_zh"] = "冰点阻尼防守档（目标总仓位 35%）"
+        cockpit["market_regime"]["regime_label_zh"] = "冰点阻尼防守档"
         cockpit["market_regime"]["target_equity_bps"] = 3500
         cockpit["market_regime"]["target_equity_pct"] = 35
         cockpit["market_regime"]["defensive_cash_bps"] = 6500
@@ -846,7 +846,7 @@ class TestV3CockpitSections(unittest.TestCase):
         if regime == "DEFENSIVE":
             cockpit["market_regime"].update({
                 "regime": "DEFENSIVE",
-                "regime_label_zh": "空头防守档（目标总仓位 15%）",
+                "regime_label_zh": "空头防守档",
                 "target_equity_bps": 1500,
                 "target_equity_pct": 15,
                 "defensive_cash_bps": 8500,
@@ -856,7 +856,7 @@ class TestV3CockpitSections(unittest.TestCase):
         elif regime == "ICE_10":
             cockpit["market_regime"].update({
                 "regime": "ICE_10",
-                "regime_label_zh": "冰点阻尼防守档（目标总仓位 35%）",
+                "regime_label_zh": "冰点阻尼防守档",
                 "target_equity_bps": 3500,
                 "target_equity_pct": 35,
                 "defensive_cash_bps": 6500,

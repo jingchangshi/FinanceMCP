@@ -36,6 +36,7 @@ export interface ComputeFvoAttributionInput {
 }
 
 interface FvoReplayRow {
+  rowid: number;
   created_date: string;
   expires_trade_date: string;
   equity_delta_bps: number;
@@ -102,7 +103,11 @@ function effectiveDeltaOnDay(rows: FvoReplayRow[], day: string): number {
   for (const row of rows) {
     if (row.status !== 'ACTIVE') continue;
     if (row.created_date > day || day > row.expires_trade_date) continue;
-    if (!chosen || row.created_date >= chosen.created_date) chosen = row;
+    // 同日多次生效时以插入序（rowid）判定“后来者覆盖”，避免 created_date 相等时
+    // 取到当日已被覆盖的旧行（生产 setForwardViewOverlay 会先 REVOKE 旧 ACTIVE，
+    // 此处仅防御绕过该写入路径的脏数据）。
+    if (!chosen || row.created_date > chosen.created_date
+      || (row.created_date === chosen.created_date && row.rowid > chosen.rowid)) chosen = row;
   }
   if (!chosen) return 0;
   const raw = Math.trunc(Number(chosen.equity_delta_bps) || 0);
@@ -120,7 +125,7 @@ export function computeFvoAttribution60dBps(opts: ComputeFvoAttributionInput): n
   let rows: FvoReplayRow[];
   try {
     rows = portfolioDb.prepare(`
-      SELECT created_date, expires_trade_date, equity_delta_bps, status
+      SELECT rowid AS rowid, created_date, expires_trade_date, equity_delta_bps, status
       FROM forward_view_overlay
       WHERE account_id = ? AND created_date <= ?
       ORDER BY created_date ASC, rowid ASC
