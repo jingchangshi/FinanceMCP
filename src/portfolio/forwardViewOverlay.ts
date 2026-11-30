@@ -6,6 +6,19 @@ import type { CircuitBreakerStatus } from './strategyRouter.js';
 
 export type FvoStatus = 'ACTIVE' | 'REVOKED' | 'EXPIRED';
 
+/**
+ * 回撤控制口径（与 v3Policy.drawdown_control_mode 同构）。
+ *
+ * `HARD_STEP_LOCK` 是旧版单锚口径：P0 判定读取全历史真实峰值回撤 `hwmDrawdownBps`。
+ * `TWO_STAGE_GRADUAL`（v3.4.1 签发口径）与 `CPPI_F15_M5` 一律以工作高水位回撤
+ * `workHwmDrawdownBps` 为准——真实峰值只展示、不参与风控比较，否则历史深亏账户的
+ * 正向 FVO 会被永久锁死（RC-4 根因）。
+ */
+export type DrawdownControlMode = 'HARD_STEP_LOCK' | 'TWO_STAGE_GRADUAL' | 'CPPI_F15_M5';
+
+/** v3.4.1 签发缺省：工作高水位回撤达到 800bps（-8%）即触发 L1 警戒。 */
+export const DEFAULT_L1_WARN_DRAWDOWN_BPS = 800;
+
 export interface ForwardViewOverlayRow {
   overlay_id: string;
   account_id: string;
@@ -173,8 +186,38 @@ export interface EvaluateFvoInput {
   workHwmDrawdownBps: number;
   b1State: FundamentalEnvelopeState;
   attribution60dBps?: number | null;
+  /**
+   * 当前回撤控制口径；缺省按 v3.4.1 的渐进口径（只在 HARD_STEP_LOCK 下读真实峰值回撤）。
+   */
+  drawdownControlMode?: DrawdownControlMode;
+  /** L1 警戒回撤（bps）；缺省 800（v3.4.1 签发值）。 */
+  l1WarnDrawdownBps?: number;
   /** 可选直接注入（用于黄金夹具测试，不写库）。 */
   overrideOverlay?: Partial<ForwardViewOverlayRow> | null;
+}
+
+/**
+ * P0_L1_OR_LOCK 判定的唯一实现（对齐 v34_reference_engine.py:184）：
+ * - 熔断状态非 NORMAL；
+ * - 回撤口径为 HARD_STEP_LOCK 时：真实峰值回撤 >= L1 警戒线；
+ * - 其余口径（TWO_STAGE_GRADUAL / CPPI_F15_M5 / 未声明）：只用工作高水位回撤 >= L1 警戒线。
+ * 真实峰值永不重锚，只展示；绝不能让它单独把正向 FVO 永久锁死。
+ */
+export function isFvoPositiveZeroedByP0(input: {
+  circuitBreakerStatus: CircuitBreakerStatus;
+  hwmDrawdownBps: number;
+  workHwmDrawdownBps: number;
+  drawdownControlMode?: DrawdownControlMode;
+  l1WarnDrawdownBps?: number;
+}): boolean {
+  const l1Warn = Number.isFinite(input.l1WarnDrawdownBps as number)
+    ? Math.max(0, Number(input.l1WarnDrawdownBps))
+    : DEFAULT_L1_WARN_DRAWDOWN_BPS;
+  if (input.circuitBreakerStatus !== 'NORMAL') return true;
+  const drawdownBps = input.drawdownControlMode === 'HARD_STEP_LOCK'
+    ? input.hwmDrawdownBps
+    : input.workHwmDrawdownBps;
+  return Number.isFinite(drawdownBps) && drawdownBps >= l1Warn;
 }
 
 /**
@@ -242,9 +285,13 @@ export function evaluateForwardViewOverlay(input: EvaluateFvoInput): EvaluatedFv
 
   let eff = Math.max(-maxAbs, Math.min(maxAbs, raw));
   let zeroedReason: string | null = null;
-  const p0Hit = input.circuitBreakerStatus !== 'NORMAL'
-    || input.hwmDrawdownBps >= 800
-    || input.workHwmDrawdownBps >= 800;
+  const p0Hit = isFvoPositiveZeroedByP0({
+    circuitBreakerStatus: input.circuitBreakerStatus,
+    hwmDrawdownBps: input.hwmDrawdownBps,
+    workHwmDrawdownBps: input.workHwmDrawdownBps,
+    drawdownControlMode: input.drawdownControlMode,
+    l1WarnDrawdownBps: input.l1WarnDrawdownBps,
+  });
 
   if (eff > 0 && p0Hit) {
     eff = 0;

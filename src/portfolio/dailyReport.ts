@@ -22,6 +22,11 @@ import {
   type V3ActionEngineOutput,
 } from './actionEngine.js';
 import type { OrderExecutionGuard } from './executionGuard.js';
+import { computeFvoAttribution60dBps } from './fvoAttribution.js';
+import {
+  buildRightSideInflectionWatch,
+  type RightSideInflectionWatch,
+} from '../ashare/marketRegime.js';
 import { CASH_RESERVOIR_LABEL_ZH, loadApprovedV3Policy } from './v3Policy.js';
 
 /**
@@ -524,6 +529,8 @@ export interface V3CockpitSummary {
     zeroed_reason: string | null;
     summary_zh: string;
   };
+  /** 右侧修复档前瞻监控：冰点底座、次日触发门槛、目标权益与 FVO 解锁状态（只读诊断）。 */
+  right_side_inflection_watch?: RightSideInflectionWatch;
   three_pillar_cockpit?: {
     technical_zh: string;
     fundamental_zh: string;
@@ -1981,6 +1988,11 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
         ref_cost_milli: dilutedPerShare !== null ? Math.round(dilutedPerShare * 1000) : (snapPos?.ref_price_milli ?? null),
       };
     });
+    // v3.4.1 FVO 60 日归因：<= -150bps 时合法带宽自动减半至 ±500bps。
+    // 放在生产入口统一计算，禁止调用侧散落硬编码阈值特判。
+    const fvoAttribution60dBps = v3Policy.fvo_enabled
+      ? computeFvoAttribution60dBps({ portfolioDb, marketDb, accountId, asOf })
+      : null;
     engineOut = runActionEngine({
       portfolioDb,
       marketDb,
@@ -1995,6 +2007,7 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
       lastUserReconciledAt: accountEvaluation?.last_user_reconciled_at ?? null,
       candidates: screening,
       policy: v3Policy,
+      fvoAttribution60dBps,
     });
     if (engineOut.reconciliation_reminder.needs_reminder && engineOut.reconciliation_reminder.message_zh) {
       gateWarnings.push({
@@ -2385,6 +2398,29 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
           zeroed_reason: engineOut.router.fvo.zeroed_reason,
           summary_zh: engineOut.router.fvo.summary_zh,
         },
+        // 右侧修复档前瞻监控：只读诊断字段，不改变任何已签发阈值；
+        // 随 v3_cockpit 自动进入 dailyBrief，午间检查可直接消费。
+        ...(approvedPolicy.recovery_overlay_enabled
+          ? {
+              right_side_inflection_watch: buildRightSideInflectionWatch({
+                history: engineOut.market_regime.history,
+                regime: engineOut.market_regime.regime,
+                recoveryState: engineOut.market_regime.recovery_state ?? null,
+                icepointLookbackDays: approvedPolicy.recovery_icepoint_lookback_days,
+                icepointPctMa60Max: approvedPolicy.recovery_icepoint_pct_ma60_max_bps / 10000,
+                icepointPctMa20Max: approvedPolicy.recovery_icepoint_pct_ma20_max_bps / 10000,
+                thrustFloorPctMa20: approvedPolicy.recovery_thrust_floor_pct_ma20_bps / 10000,
+                thrustPctMa20Min: approvedPolicy.recovery_thrust_pct_ma20_min_bps / 10000,
+                thrust5dJumpMin: approvedPolicy.recovery_thrust_5d_jump_min_bps / 10000,
+                amountMa20Yi: engineOut.market_regime.breadth.amount_ma20_yi,
+                minAmountVsMa20: approvedPolicy.recovery_min_amount_vs_ma20_bps / 10000,
+                b1State: engineOut.fundamental_regime.b1_state,
+                workHwmDrawdownBps: engineOut.router.anchor_snapshot.work_hwm_drawdown_bps,
+                circuitBreakerStatus: engineOut.router.circuit_breaker_status,
+                fvo: engineOut.router.fvo,
+              }),
+            }
+          : {}),
         three_pillar_cockpit: (() => {
           const fr = engineOut.fundamental_regime;
           const fvo = engineOut.router.fvo;

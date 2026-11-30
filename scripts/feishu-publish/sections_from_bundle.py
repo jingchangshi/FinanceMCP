@@ -314,6 +314,44 @@ def _top_etf_alternative(bundle: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _right_side_watch_text(watch: Dict[str, Any]) -> str:
+    """右侧修复档前瞻监控的中文读数（只展示，不改变任何策略阈值）。"""
+    lookback = watch.get("icepoint_lookback_days")
+    lookback_txt = str(int(lookback)) if isinstance(lookback, (int, float)) else "10"
+    min60 = watch.get("min_pct_above_ma60_10d")
+    min20 = watch.get("min_pct_above_ma20_10d")
+    min60_txt = f"{min60 * 100:.1f}%" if isinstance(min60, (int, float)) else "待补充"
+    min20_txt = f"{min20 * 100:.1f}%" if isinstance(min20, (int, float)) else "待补充"
+    armed_txt = "已上膛" if bool(watch.get("icepoint_armed")) else "尚未上膛"
+    parts = [
+        f"冰点底座（近{lookback_txt}个交易日）：最低站上60日线 {min60_txt}、站上20日线 {min20_txt}，{armed_txt}"
+    ]
+    required_pct = watch.get("next_day_required_pct_above_ma20")
+    required_amount = watch.get("required_amount_yi")
+    target_pct = watch.get("recovery_target_equity_pct")
+    if isinstance(required_pct, (int, float)) or isinstance(required_amount, (int, float)):
+        need_bits: List[str] = []
+        if isinstance(required_pct, (int, float)):
+            need_bits.append(f"站上20日线 ≥ {required_pct * 100:.1f}%")
+        if isinstance(required_amount, (int, float)):
+            need_bits.append(f"全市场成交额 ≥ {required_amount:,.0f} 亿")
+        if isinstance(target_pct, (int, float)):
+            need_bits.append(f"触发后目标权益仓位 {target_pct:.0f}%")
+        parts.append("下一交易日触发复苏需 " + "、".join(need_bits))
+    gov = watch.get("fvo_governance") if isinstance(watch.get("fvo_governance"), dict) else {}
+    eff = gov.get("effective_delta_bps")
+    band = gov.get("allowed_band_bps")
+    eff_txt = f"{eff / 100.0:+.1f}%" if isinstance(eff, (int, float)) else "0.0%"
+    band_txt = f"±{band / 100.0:.1f}%" if isinstance(band, (int, float)) else "±10.0%"
+    if bool(gov.get("positive_fvo_unlocked")):
+        gov_txt = f"生效 {eff_txt}，允许带宽 {band_txt}，正向偏移已解锁"
+    else:
+        reason = str(gov.get("blocking_reason_zh") or "受风控约束")
+        gov_txt = f"生效 {eff_txt}，允许带宽 {band_txt}，正向偏移受阻：{reason}"
+    parts.append(f"前瞻偏移治理：{gov_txt}")
+    return "；".join(parts)
+
+
 def _build_v3_cockpit_sections(
     bundle: Dict[str, Any],
     cockpit: Dict[str, Any],
@@ -361,6 +399,8 @@ def _build_v3_cockpit_sections(
     focus_weight = focus.get("weight")
     focus_name = focus.get("name") or focus.get("ts_code") or "最大持仓"
     focus_code = focus.get("ts_code") or ""
+    watch_raw = cockpit.get("right_side_inflection_watch")
+    watch: Dict[str, Any] = watch_raw if isinstance(watch_raw, dict) else {}
 
     # 1. 今日判断
     first_section = portfolio.get("first_section") or {}
@@ -634,6 +674,7 @@ def _build_v3_cockpit_sections(
                 f"全市场站上60日线占比 {pct_ma60_txt}，成交量比 {amt_ratio_txt}；"
                 f"上涨 {up if up is not None else '—'} 家 / 下跌 {down if down is not None else '—'} 家，"
                 f"两市成交额 {f'{amt:.0f} 亿' if isinstance(amt, (int, float)) else '—'}。"
+                + (f" {_right_side_watch_text(watch)}。" if watch else "")
             ),
             "why": (
                 "大盘价值锚（沪深300）与成长弹性锚（中证500、创业板指）叠加全市场站上60日线占比和量比，共同决定进攻85%、结构60%、冰点复苏试探40%、防守25%四档总权益上限（含连续两日收盘防抖确认）。"
