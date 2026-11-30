@@ -50,7 +50,7 @@ import {
   type PortfolioSleeve,
 } from './sleeveClassifier.js';
 import { buildTargetPortfolio, type TargetPortfolioResult } from './targetPortfolio.js';
-import { loadApprovedV3Policy, type ApprovedV3Policy } from './v3Policy.js';
+import { CASH_RESERVOIR_LABEL_ZH, loadApprovedV3Policy, type ApprovedV3Policy } from './v3Policy.js';
 
 export interface StopTrackerRow {
   account_id: string;
@@ -138,6 +138,26 @@ export interface AlignSummaryView {
   post_action_risk_equity_bps: number;
   target_equity_cap_bps: number;
   chassis_target_count: number;
+  /** v3.4.1+ 防守蓄水池路由。 */
+  defensive_reservoir_mode: 'TREASURY_ETF' | 'CASH_EQUIVALENT';
+  /**
+   * 现金/天天宝模式的蓄水池勾稽（分）。恒等式：
+   * starting_cash + sell_proceeds_net - buy_outflow_net = ending_cash，
+   * reconciliation_error_cents 必须为 0。
+   */
+  cash_reservoir: {
+    target_cents: number;
+    starting_cash_cents: number;
+    sell_proceeds_net_cents: number;
+    buy_outflow_net_cents: number;
+    ending_cash_cents: number;
+    reconciliation_error_cents: number;
+    /** 本次全部动作腿的费用合计（供审计；不等于天天宝停泊费用）。 */
+    total_leg_fees_cents: number;
+    /** 天天宝/现金停泊本身不产生交易，费用与滑点恒为 0。 */
+    reservoir_fee_cents: number;
+    slippage_cents: number;
+  };
   target_slots: Array<{
     ts_code: string;
     sleeve: PortfolioSleeve;
@@ -751,13 +771,18 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
   const deconcentrationActive = policy.deconcentration_plan_enabled
     ? (input.deconcentrationActive ?? deconcControl.active)
     : false;
-  // 高水位/熔断只覆盖可投资净值（现金+证券）；理财 wealth 不计入 buildNavSeries 的单位化，
+  // 高水位/熔断只覆盖可投资净值（现金+证券）；理财 wealth 默认不计入 buildNavSeries 的单位化，
   // 因此从比较 NAV 中一并剔除，避免“证券+理财”与“证券+现金”两套口径互相打架。
+  // v3.4.1+ 若策略显式声明 treat_wealth_as_cash_equivalent（东财天天宝），则把 wealth
+  // 视同 T+1 现金等价物：并入可投资净值、购买力与高水位，而不是继续剔除。
   const wealthCents = input.wealthCents ?? 0;
-  const hwmNavCents = Math.max(0, input.totalAssetsCents - wealthCents);
+  const cashEquivalentFromWealthCents = policy.treat_wealth_as_cash_equivalent ? wealthCents : 0;
+  const riskWealthCents = Math.max(0, wealthCents - cashEquivalentFromWealthCents);
+  const cashReservoirMode = policy.defensive_reservoir_mode === 'CASH_EQUIVALENT';
+  const hwmNavCents = Math.max(0, input.totalAssetsCents - riskWealthCents);
   const hwmBaselineCents = input.baselineTotalAssetsCents === undefined
     ? undefined
-    : Math.max(0, input.baselineTotalAssetsCents - wealthCents);
+    : Math.max(0, input.baselineTotalAssetsCents - riskWealthCents);
   const fundamentalRegime: FundamentalRegimeResult = input.fundamentalRegime
     ?? (policy.fundamental_envelope_enabled
       ? evaluateFundamentalRegime(input.marketDb, input.asOf, {
@@ -882,7 +907,8 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
     };
   }
 
-  let workingCashCents = input.cashCents;
+  const startingCashReservoirCents = input.cashCents + cashEquivalentFromWealthCents;
+  let workingCashCents = startingCashReservoirCents;
   const workingQty = new Map<string, number>(input.holdings.map(h => [h.ts_code, h.quantity]));
   const workingSellable = new Map<string, number>(
     input.holdings.map(h => [h.ts_code, h.sellable_quantity ?? h.quantity]),
@@ -891,7 +917,7 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
   const feeFor = (code: string, kind: 'ETF' | 'STOCK') =>
     resolveFeeRules({ db: input.portfolioDb, accountId: input.accountId, code, kind, asOf: input.asOf });
 
-  const investableAssetsCents = Math.max(0, input.totalAssetsCents - wealthCents);
+  const investableAssetsCents = Math.max(0, input.totalAssetsCents - riskWealthCents);
   const minStockOrderCentsPre = policy.stock_min_order_cny * 100;
   const bp1ReverifyOk = (input.bp1Reverified ?? true)
     && (policy.stock_bp1_reverify_nav_cny <= 0 || hwmNavCents >= policy.stock_bp1_reverify_nav_cny * 100);
@@ -1199,7 +1225,7 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
           title: `触发${Math.round(triggerPct * 10) % 10 === 0 ? triggerPct.toFixed(0) : triggerPct.toFixed(1)}%账户熔断线：减仓 ${h.name}（${h.ts_code}）`,
           reasons: [
             `账户较动态高水位回撤已达 ${router.anchor_snapshot.hwm_drawdown_pct.toFixed(2)}%（≥ ${Math.round(triggerPct * 10) % 10 === 0 ? triggerPct.toFixed(0) : triggerPct.toFixed(1)}% 熔断红线），无条件压降风险权益仓位至 ${targetEquityPct.toFixed(0)}%${targetEquityPct === 0 ? '' : '以内'}（国债与现金基金保留防御席位）。`,
-            `卖出回款留作账户可用现金或国债逆回购，避免对非免五货基白交 10 元往返佣金。`,
+            `卖出回款留作账户可用现金或${cashReservoirMode ? CASH_RESERVOIR_LABEL_ZH : '国债逆回购'}，避免对非免五货基白交 10 元往返佣金。`,
           ],
           counter_evidence: ['若次日即刻深V反弹将放弃该段超额上涨参与度，但守住本金生命线优先。'],
           legs: [{
@@ -1266,7 +1292,7 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
           title: `触发渐进回撤降仓线（权益上限 ${capPct.toFixed(0)}%）：减仓 ${h.name}（${h.ts_code}）`,
           reasons: [
             `工作高水位回撤已达 ${router.anchor_snapshot.work_hwm_drawdown_pct.toFixed(2)}%，按两段渐进风控规则将风险权益上限压降至 ${capPct.toFixed(0)}%，提前降低继续回撤触及硬熔断线的概率。`,
-            `卖出回款留作账户可用现金或低票面国债蓄水池防御仓位。`,
+            `卖出回款留作账户可用现金或${cashReservoirMode ? CASH_RESERVOIR_LABEL_ZH : '低票面国债蓄水池防御仓位'}。`,
           ],
           counter_evidence: ['若市场即刻大幅反弹将阶段性降低高波弹性参与度，但可保护回撤生命线。'],
           legs: [{
@@ -1782,11 +1808,15 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
       }
     }
     const curBondForAlign = totalReservoirHeldCents() ?? 0;
-    const targetBondSlotCents = targetPortfolio.primaryBondCode
-      ? (targetPortfolio.slots.get(targetPortfolio.primaryBondCode)?.target_cents ?? 0)
-      : Math.max(0, targetDefensiveCents - cashBufferCents);
+    const targetBondSlotCents = cashReservoirMode
+      ? 0
+      : (targetPortfolio.primaryBondCode
+          ? (targetPortfolio.slots.get(targetPortfolio.primaryBondCode)?.target_cents ?? 0)
+          : Math.max(0, targetDefensiveCents - cashBufferCents));
     const bondDriftCents = Math.abs(targetBondSlotCents - curBondForAlign);
     const bondDriftBandCents = Math.round(investableAssetsCents * (policy.defensive_bond_reservoir_drift_band_bps / 10000));
+    // 现金/天天宝模式没有国债目标槽位：禁止仅因债券持仓为零/残留而每日重复触发对齐。
+    const bondDriftExceeded = !cashReservoirMode && bondDriftCents >= bondDriftBandCents;
 
     alignDue = input.alignDue !== undefined
       ? input.alignDue
@@ -1798,7 +1828,7 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
             || router.just_unlocked
             || p0Triggered
             || anySlotDriftExceeded
-            || bondDriftCents >= bondDriftBandCents
+            || bondDriftExceeded
           ),
         );
 
@@ -2028,16 +2058,18 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
       : Math.max(0, defensiveAssetsNow - targetDefensiveCents);
 
     const etfLegs: ActionEngineLeg[] = [];
+    const defensiveReservoirZh = cashReservoirMode ? CASH_RESERVOIR_LABEL_ZH : '国债蓄水池';
     const etfReasons: string[] = [
       policy.lowvol_core_permanent_share_bps > 0
-        ? `当前处于${regime.regime_label_zh}且${regime.style_label_zh}，保留 ${(policy.lowvol_core_permanent_share_bps / 100).toFixed(0)}% 永久红利低波核心并按声明桶顺序配置成长与价值底盘，防御资金转入国债蓄水池。`
-        : `当前处于${regime.regime_label_zh}且${regime.style_label_zh}，按组合目标差额配置底盘超级基金与国债蓄水池，严格控制风险权益总上限。`,
+        ? `当前处于${regime.regime_label_zh}且${regime.style_label_zh}，保留 ${(policy.lowvol_core_permanent_share_bps / 100).toFixed(0)}% 永久红利低波核心并按声明桶顺序配置成长与价值底盘，防御资金转入${defensiveReservoirZh}。`
+        : `当前处于${regime.regime_label_zh}且${regime.style_label_zh}，按组合目标差额配置底盘超级基金与${defensiveReservoirZh}，严格控制风险权益总上限。`,
     ];
     let etfFeesEstimated = false;
     let stockBuysAdded = 0;
     let stockFeesPaidCents = 0;
     let sectorBuysAdded = 0;
     let fundingActionIndex = -1;
+    let fundingSellRevert: { code: string; shares: number; netCents: number } | null = null;
 
     // 1) 计算 P3-BUY 候选队列（仅在非 L2 锁定、准入允许且风险权益仍有额度时）
     const chassisSlots = [...targetPortfolio.slots.values()]
@@ -2217,6 +2249,7 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
             workingQty.set(fundSellCode, sellBondQty - chosen.shares);
             workingSellable.set(fundSellCode, Math.max(0, (workingSellable.get(fundSellCode) ?? 0) - chosen.shares));
             workingCashCents += chosen.net;
+            fundingSellRevert = { code: fundSellCode, shares: chosen.shares, netCents: chosen.net };
             soldCodesToday.add(fundSellCode);
             etfFeesEstimated = etfFeesEstimated || Boolean(rules.fee_model?.estimated);
             fundingActionIndex = actions.length;
@@ -2471,7 +2504,9 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
     }
 
     // ---- 国债蓄水池买入（即使 L2_LOCKED 仍照常执行，严格避免同日先卖后买并按普通 ETF 真实费率计费）
+    // v3.4.1 CASH_EQUIVALENT：防守剩余仓位留在可用现金/东财天天宝，不再生成任何国债 ETF 买入腿。
     if (runtimeCanOpen) {
+      if (!cashReservoirMode) {
       const reservoirHeldNow = totalReservoirHeldCents();
       const buyCode = reservoirCodes.find(c => {
         if (soldCodesToday.has(c)) return false;
@@ -2531,9 +2566,17 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
           blockers.push('国债基金防御蓄水池待配置金额不足最低单腿门槛（最低佣金摊薄不经济），本次跳过。');
         }
       }
+      }
 
       if (fundingActionIndex >= 0 && stockBuysAdded === 0 && sectorBuysAdded === 0 && !etfLegs.some(leg => leg.side === 'BUY')) {
         actions.splice(fundingActionIndex, 1);
+        if (fundingSellRevert) {
+          workingQty.set(fundingSellRevert.code, (workingQty.get(fundingSellRevert.code) ?? 0) + fundingSellRevert.shares);
+          workingSellable.set(fundingSellRevert.code, (workingSellable.get(fundingSellRevert.code) ?? 0) + fundingSellRevert.shares);
+          workingCashCents -= fundingSellRevert.netCents;
+          soldCodesToday.delete(fundingSellRevert.code);
+          fundingSellRevert = null;
+        }
         blockers.push('本次未形成任何可执行的买入腿，已取消国债基金融资卖出。');
       }
 
@@ -2544,7 +2587,9 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
           code: 'P3-SUPER-ETF-REBALANCE',
           kind: 'ROTATE',
           rank: actions.length + 1,
-          title: `底盘超级基金与防御蓄水池配置：${buyLegs.length} 笔买入`,
+          title: cashReservoirMode
+            ? `底盘超级基金配置与${CASH_RESERVOIR_LABEL_ZH}：${buyLegs.length} 笔买入`
+            : `底盘超级基金与防御蓄水池配置：${buyLegs.length} 笔买入`,
           reasons: etfReasons.slice(0, 2),
           counter_evidence: ['若市场次日跌破风格锚，需随环境切档缩减仓位；严守单日风险权益总量上限。'],
           legs: etfLegs,
@@ -2552,7 +2597,9 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
           fees_estimated: etfFeesEstimated,
           triggers: etfLegs.map(leg => `${leg.side === 'SELL' ? '卖出' : '买入'} ${leg.quantity} 份 ${leg.ts_code}，参考价 ${(leg.price_milli / 1000).toFixed(3)} 元`),
           invalidation_conditions: ['次日高开超过 +2% 或跨境品种盘中溢价超 +2.5%'],
-          risk_impact: ['买入前已扣除尚未出清的非目标仓位占用的风险额度，防御闲置资金统一停泊于国债蓄水池'],
+          risk_impact: [cashReservoirMode
+            ? `买入前已扣除尚未出清的非目标仓位占用的风险额度，防御闲置资金按${CASH_RESERVOIR_LABEL_ZH}处理（0 佣金、0 滑点）`
+            : '买入前已扣除尚未出清的非目标仓位占用的风险额度，防御闲置资金统一停泊于国债蓄水池'],
         });
       }
     }
@@ -2592,6 +2639,20 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
       if (driftBps > maxSlotDriftBpsAfter) maxSlotDriftBpsAfter = driftBps;
     }
 
+    // v3.4.1 现金蓄水池勾稽：所有已生成腿的净现金流必须与工作现金完全一致。
+    // 恒等式与用户口径一致：现有现金 + 卖出回笼（净额） - 权益/ETF 买单（含费净额） = 结余天天宝资金。
+    let sellProceedsNetCents = 0;
+    let buyOutflowNetCents = 0;
+    let legFeesCents = 0;
+    for (const action of actions) {
+      for (const leg of action.legs) {
+        legFeesCents += leg.fees_cents;
+        if (leg.side === 'SELL') sellProceedsNetCents += leg.net_cents;
+        else buyOutflowNetCents += leg.net_cents;
+      }
+    }
+    const endingCashReservoirCents = startingCashReservoirCents + sellProceedsNetCents - buyOutflowNetCents;
+
     alignSummary = {
       enabled: true,
       align_due: alignDue,
@@ -2605,6 +2666,18 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
       post_action_risk_equity_bps: investableAssetsCents > 0 ? Math.round((postRiskEquityTotalCents / investableAssetsCents) * 10000) : 0,
       target_equity_cap_bps: routerEffectiveCapBps,
       chassis_target_count: targetPortfolio.chassisTargetCodes.size,
+      defensive_reservoir_mode: targetPortfolio.reservoirMode,
+      cash_reservoir: {
+        target_cents: targetPortfolio.cashReservoirTargetCents,
+        starting_cash_cents: startingCashReservoirCents,
+        sell_proceeds_net_cents: sellProceedsNetCents,
+        buy_outflow_net_cents: buyOutflowNetCents,
+        ending_cash_cents: endingCashReservoirCents,
+        reconciliation_error_cents: endingCashReservoirCents - workingCashCents,
+        total_leg_fees_cents: legFeesCents,
+        reservoir_fee_cents: 0,
+        slippage_cents: 0,
+      },
       target_slots: [...targetPortfolio.slots.values()]
         .map(s => {
           const qty = workingQty.get(s.ts_code) ?? 0;
@@ -2645,16 +2718,18 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
     );
 
     const etfLegs: ActionEngineLeg[] = [];
+    const legacyDefensiveReservoirZh = cashReservoirMode ? CASH_RESERVOIR_LABEL_ZH : '低票面国债蓄水池';
     const etfReasons: string[] = [
       policy.lowvol_core_permanent_share_bps > 0
-        ? `当前处于${regime.regime_label_zh}且${regime.style_label_zh}，保留 ${(policy.lowvol_core_permanent_share_bps / 100).toFixed(0)}% 永久红利低波核心并与成长/价值桶按目标差额配置，防御资金按低票面国债蓄水池优先级配置。`
-        : `当前处于${regime.regime_label_zh}且${regime.style_label_zh}，按目标持仓差额配置底盘超级 ETF 与防御蓄水池，不按新增现金均分、不单押一只。`,
+        ? `当前处于${regime.regime_label_zh}且${regime.style_label_zh}，保留 ${(policy.lowvol_core_permanent_share_bps / 100).toFixed(0)}% 永久红利低波核心并与成长/价值桶按目标差额配置，防御资金按${legacyDefensiveReservoirZh}配置。`
+        : `当前处于${regime.regime_label_zh}且${regime.style_label_zh}，按目标持仓差额配置底盘超级 ETF 与${legacyDefensiveReservoirZh}，不按新增现金均分、不单押一只。`,
     ];
     let etfFeesEstimated = false;
     let stockBuysAdded = 0;
     let stockFeesPaidCents = 0;
     let sectorBuysAdded = 0;
     let fundingActionIndex = -1;
+    let fundingSellRevert: { code: string; shares: number; netCents: number } | null = null;
 
     interface PendingBucketBuy { spec: SuperEtfBucketSpec; row: EtfCandidateRow; targetBuyCents: number }
     const pendingBuys: PendingBucketBuy[] = [];
@@ -2828,6 +2903,7 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
             workingQty.set(fundSellCode, sellBondQty - chosen.shares);
             workingSellable.set(fundSellCode, Math.max(0, (workingSellable.get(fundSellCode) ?? 0) - chosen.shares));
             workingCashCents += chosen.net;
+            fundingSellRevert = { code: fundSellCode, shares: chosen.shares, netCents: chosen.net };
             etfFeesEstimated = etfFeesEstimated || Boolean(rules.fee_model?.estimated);
             fundingActionIndex = actions.length;
             actions.push({
@@ -3079,6 +3155,8 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
       }
 
       // ---- 蓄水池买入：防御目标中尚未配置到国债 ETF 的部分（159649.SZ -> 511260.SH -> 511010.SH），含 10% 漂移带防频繁调仓。
+      // v3.4.1 CASH_EQUIVALENT：不生成任何国债 ETF 买入腿，防御余额保留为现金/天天宝。
+      if (!cashReservoirMode) {
       const reservoirHeldNow = totalReservoirHeldCents();
       const buyCode = reservoirCodes.find(c => {
         const q = quoteOfBond(c);
@@ -3134,10 +3212,17 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
           blockers.push('国债 ETF 防御蓄水池待配置金额不足最低单腿门槛（最低佣金摊薄不经济），本次跳过。');
         }
       }
+      }
 
       // 无买入腿不得空卖：撤销独立 funding action。
       if (fundingActionIndex >= 0 && stockBuysAdded === 0 && sectorBuysAdded === 0 && !etfLegs.some(leg => leg.side === 'BUY')) {
         actions.splice(fundingActionIndex, 1);
+        if (fundingSellRevert) {
+          workingQty.set(fundingSellRevert.code, (workingQty.get(fundingSellRevert.code) ?? 0) + fundingSellRevert.shares);
+          workingSellable.set(fundingSellRevert.code, (workingSellable.get(fundingSellRevert.code) ?? 0) + fundingSellRevert.shares);
+          workingCashCents -= fundingSellRevert.netCents;
+          fundingSellRevert = null;
+        }
         blockers.push('本次未形成任何可执行的买入腿，已取消国债 ETF 融资卖出。');
       }
 
@@ -3148,7 +3233,9 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
           code: 'P3-SUPER-ETF-REBALANCE',
           kind: 'ROTATE',
           rank: actions.length + 1,
-          title: `底盘超级 ETF 与防御蓄水池再平衡：${buyLegs.length} 笔买入`,
+          title: cashReservoirMode
+            ? `底盘超级 ETF 与${CASH_RESERVOIR_LABEL_ZH}再平衡：${buyLegs.length} 笔买入`
+            : `底盘超级 ETF 与防御蓄水池再平衡：${buyLegs.length} 笔买入`,
           reasons: etfReasons.slice(0, 2),
           counter_evidence: ['若市场次日跌破风格锚，需随环境切档缩减仓位；按目标差额买入不保证短期相对收益。'],
           legs: etfLegs,
@@ -3156,7 +3243,9 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
           fees_estimated: etfFeesEstimated,
           triggers: etfLegs.map(leg => `${leg.side === 'SELL' ? '卖出' : '买入'} ${leg.quantity} 份 ${leg.ts_code}，参考价 ${(leg.price_milli / 1000).toFixed(3)} 元`),
           invalidation_conditions: ['次日高开超过 +2% 或跨境品种盘中溢价超 +2.5%'],
-          risk_impact: ['按目标持仓差额而非新增现金均分，避免单一 ETF 被超额买入；蓄水池只使用防御桶资金'],
+          risk_impact: [cashReservoirMode
+            ? `按目标持仓差额而非新增现金均分，避免单一 ETF 被超额买入；防御剩余仓位按${CASH_RESERVOIR_LABEL_ZH}处理（0 佣金、0 滑点）`
+            : '按目标持仓差额而非新增现金均分，避免单一 ETF 被超额买入；蓄水池只使用防御桶资金'],
         });
       }
     }

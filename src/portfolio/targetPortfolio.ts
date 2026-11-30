@@ -9,7 +9,7 @@ import type { MarketRegimeResult, MarketRegimeTier, MarketStyleTier } from '../a
 import type { SectorPioneerCandidate } from '../ashare/sectorPioneer.js';
 import { classifyHoldingSleeve, type PortfolioSleeve } from './sleeveClassifier.js';
 import type { StrategyRouterResult } from './strategyRouter.js';
-import type { ApprovedV3Policy } from './v3Policy.js';
+import type { ApprovedV3Policy, DefensiveReservoirMode } from './v3Policy.js';
 
 export interface TargetHoldingInput {
   ts_code: string;
@@ -37,6 +37,13 @@ export interface TargetPortfolioResult {
   activeSectorPioneerCodes: Set<string>;
   chassisTargetCodes: Set<string>;
   unmanagedLegacyCodes: Set<string>;
+  /** v3.4.1+ 防守蓄水池路由（现金/天天宝 vs 场内国债 ETF）。 */
+  reservoirMode: DefensiveReservoirMode;
+  /**
+   * 现金/天天宝模式下的防御现金目标（分，等于完整防御预算；100 元日常现金缓冲已包含在内）。
+   * 国债 ETF 模式恒为 0，防御余额由 BOND_RESERVOIR 槽位表达。
+   */
+  cashReservoirTargetCents: number;
 }
 
 interface ChassisBucketSpec {
@@ -427,41 +434,53 @@ export function buildTargetPortfolio(input: BuildTargetPortfolioInput): TargetPo
     }
   }
 
-  // 3) Bond reservoir primary target (L2_LOCKED keeps bond reservoir active)
-  const orderedBonds: string[] = [];
-  for (const raw of [
-    policy.defensive_bond_reservoir_etf,
-    policy.defensive_bond_reservoir_fallback_etf,
-    policy.defensive_bond_reservoir_tertiary_etf,
-    '511010.SH',
-  ]) {
-    if (raw && !orderedBonds.includes(raw)) orderedBonds.push(raw);
-  }
-  const primaryBondCode = orderedBonds.find(code => {
-    const row = candidateByCode.get(code);
-    return Boolean(
-      row
-      && row.data?.latest_bar_date === asOf
-      && (row.data?.latest_close_milli ?? 0) > 0
-      && row.included
-      && !row.data?.buy_blocked,
-    );
-  }) ?? policy.defensive_bond_reservoir_etf;
-
+  // 3) Defensive reservoir target.
+  // v3.4.1+: CASH_EQUIVALENT keeps the defensive residual in available cash / Eastmoney
+  // Tian Tian Bao instead of a treasury ETF slot. No bond target means no daily bond
+  // drift trigger and no phantom buy orders when bond holdings are zero.
+  const reservoirMode: DefensiveReservoirMode = policy.defensive_reservoir_mode ?? 'TREASURY_ETF';
   const cashBufferCents = 10_000;
   const targetDefensiveCents = Math.round(investableAssetsCents * (router.targets.defensive_cash_bps / 10000));
-  const targetBondCents = Math.max(0, targetDefensiveCents - cashBufferCents);
-  if (primaryBondCode) {
-    const row = candidateByCode.get(primaryBondCode);
-    const buyBlocked = Boolean(row && (!row.included || row.data?.buy_blocked));
-    slots.set(primaryBondCode, {
-      ts_code: primaryBondCode,
-      sleeve: 'BOND_RESERVOIR',
-      target_bps: investableAssetsCents > 0 ? Math.round((targetBondCents / investableAssetsCents) * 10000) : 0,
-      target_cents: targetBondCents,
-      drift_band_bps: bondDriftBandBps,
-      buy_blocked: buyBlocked,
-    });
+  // 现金/天天宝模式下，100 元日常缓冲本身就在现金余额内，因此蓄水池目标=完整防御预算；
+  // 国债 ETF 模式才需要从目标中扣除缓冲，单独留作现金。
+  const cashReservoirTargetCents = reservoirMode === 'CASH_EQUIVALENT'
+    ? Math.max(0, targetDefensiveCents)
+    : 0;
+  let primaryBondCode: string | null = null;
+  if (reservoirMode === 'TREASURY_ETF') {
+    const orderedBonds: string[] = [];
+    for (const raw of [
+      policy.defensive_bond_reservoir_etf,
+      policy.defensive_bond_reservoir_fallback_etf,
+      policy.defensive_bond_reservoir_tertiary_etf,
+      '511010.SH',
+    ]) {
+      if (raw && !orderedBonds.includes(raw)) orderedBonds.push(raw);
+    }
+    primaryBondCode = orderedBonds.find(code => {
+      const row = candidateByCode.get(code);
+      return Boolean(
+        row
+        && row.data?.latest_bar_date === asOf
+        && (row.data?.latest_close_milli ?? 0) > 0
+        && row.included
+        && !row.data?.buy_blocked,
+      );
+    }) ?? policy.defensive_bond_reservoir_etf;
+
+    const targetBondCents = Math.max(0, targetDefensiveCents - cashBufferCents);
+    if (primaryBondCode) {
+      const row = candidateByCode.get(primaryBondCode);
+      const buyBlocked = Boolean(row && (!row.included || row.data?.buy_blocked));
+      slots.set(primaryBondCode, {
+        ts_code: primaryBondCode,
+        sleeve: 'BOND_RESERVOIR',
+        target_bps: investableAssetsCents > 0 ? Math.round((targetBondCents / investableAssetsCents) * 10000) : 0,
+        target_cents: targetBondCents,
+        drift_band_bps: bondDriftBandBps,
+        buy_blocked: buyBlocked,
+      });
+    }
   }
 
   // 4) Explicitly record remaining existing holdings in the target map
@@ -488,5 +507,7 @@ export function buildTargetPortfolio(input: BuildTargetPortfolioInput): TargetPo
     activeSectorPioneerCodes,
     chassisTargetCodes,
     unmanagedLegacyCodes,
+    reservoirMode,
+    cashReservoirTargetCents,
   };
 }

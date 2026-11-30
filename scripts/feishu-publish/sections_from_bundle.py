@@ -140,6 +140,11 @@ def humanize_tree(value: Any) -> Any:
 
 _KEEP_PER_OPTION = ("方案后现金", "假设费用", "声明式压力情景损失")
 
+# v3.4.1 defensive-reservoir routing: the real account parks idle defensive
+# cash in the Eastmoney Tian Tian Bao money fund instead of buying the legacy
+# 159649.SZ treasury ETF. Wording is fixed by the policy amendment.
+CASH_RESERVOIR_PHRASE = "东财天天宝自动货基停泊（0 佣金，周四可按需叠加 1 天期国债逆回购）"
+
 
 def dedupe_option_fragments(options: List[Dict[str, str]], min_count: int = 3) -> tuple:
     """Lift sentences repeated verbatim across options into one shared note.
@@ -333,6 +338,8 @@ def _build_v3_cockpit_sections(
     router = cockpit.get("router") or {}
     policy_rel = cockpit.get("policy_release") or {}
     policy_ver = str(policy_rel.get("version") or router.get("policy_version") or "").strip()
+    reservoir_mode = str(policy_rel.get("defensive_reservoir_mode") or "TREASURY_ETF")
+    is_cash_reservoir = reservoir_mode == "CASH_EQUIVALENT"
     is_gradual = (router.get("drawdown_control_mode") == "TWO_STAGE_GRADUAL")
     preemptive_active = bool(router.get("deconcentration_preemptive_active"))
     deconc = cockpit.get("deconcentration") or {}
@@ -406,7 +413,13 @@ def _build_v3_cockpit_sections(
     if deconc_cancelled:
         if align.get("enabled"):
             if int(align.get("unmanaged_legacy_after_cents") or 0) > 0:
-                deconc_next.append("次日继续按单日换手平滑上限出清剩余非目标持仓，并按目标权益上限分批配置底盘与国债蓄水池")
+                if is_cash_reservoir:
+                    deconc_next.append(
+                        "次日继续按单日换手平滑上限出清剩余非目标持仓，并按目标权益上限分批配置目标底盘，"
+                        f"防御剩余资金转入{CASH_RESERVOIR_PHRASE}"
+                    )
+                else:
+                    deconc_next.append("次日继续按单日换手平滑上限出清剩余非目标持仓，并按目标权益上限分批配置底盘与国债蓄水池")
             else:
                 deconc_next.append("风险权益权重偏离达到漂移带或市场双锚切换档位时触发组合双向对齐")
         else:
@@ -536,10 +549,16 @@ def _build_v3_cockpit_sections(
             "需双锚脱离同步空头且全市场站上60日线占比回升至 30% 以上并连续两日确认，方可升入震荡结构档（60%）；"
             "全面进攻档（85%）需至少一锚多头、站上60日线达 45% 以上且量比达 0.85 倍。"
         )
-        budget_rule_note = (
-            f"当前处于空头防守档（权益上限 15%），存量权益（{_fmt_pct(cur_eq_pct)}）仍高于档位上限，"
-            f"账上已释放的 {_fmt_money(cash_cents)} 现金留作防守安全垫（可参与盘后现金理财或国债逆回购），暂不新开权益仓位。"
-        )
+        if is_cash_reservoir:
+            budget_rule_note = (
+                f"当前处于空头防守档（权益上限 {_fmt_pct(target_eq_pct, 0)}），存量权益（{_fmt_pct(cur_eq_pct)}）仍高于档位上限，"
+                f"账上已释放的 {_fmt_money(cash_cents)} 现金转入{CASH_RESERVOIR_PHRASE}，暂不新开权益仓位。"
+            )
+        else:
+            budget_rule_note = (
+                f"当前处于空头防守档（权益上限 {_fmt_pct(target_eq_pct, 0)}），存量权益（{_fmt_pct(cur_eq_pct)}）仍高于档位上限，"
+                f"账上已释放的 {_fmt_money(cash_cents)} 现金留作防守安全垫（可参与盘后现金理财或国债逆回购），暂不新开权益仓位。"
+            )
     elif eff_regime == "OFFENSIVE":
         regime_rule_note = (
             "全面进攻档需持续保持至少一锚多头、另一锚非空头且全市场站上60日线占比不低于 45%、量比不低于 0.85 倍；"
@@ -561,10 +580,16 @@ def _build_v3_cockpit_sections(
             "若触及二阶段回撤熔断锁则立即退回 10% 生命线，否则待窗口期结束或升入复苏/结构档后再行调整。"
         )
         if isinstance(cur_eq_pct, float) and isinstance(target_eq_pct, (int, float)) and cur_eq_pct >= target_eq_pct:
-            budget_rule_note = (
-                f"当前存量权益（{_fmt_pct(cur_eq_pct)}）已达或高于本档目标上限（{_fmt_pct(target_eq_pct, 0)}），"
-                f"账上 {_fmt_money(cash_cents)} 现金与国债蓄水池保持防御配置。"
-            )
+            if is_cash_reservoir:
+                budget_rule_note = (
+                    f"当前存量权益（{_fmt_pct(cur_eq_pct)}）已达或高于本档目标上限（{_fmt_pct(target_eq_pct, 0)}），"
+                    f"账上 {_fmt_money(cash_cents)} 现金转入{CASH_RESERVOIR_PHRASE}。"
+                )
+            else:
+                budget_rule_note = (
+                    f"当前存量权益（{_fmt_pct(cur_eq_pct)}）已达或高于本档目标上限（{_fmt_pct(target_eq_pct, 0)}），"
+                    f"账上 {_fmt_money(cash_cents)} 现金与国债蓄水池保持防御配置。"
+                )
         else:
             budget_rule_note = (
                 f"当前权益占比 {_fmt_pct(cur_eq_pct)} 低于本档上限 {_fmt_pct(target_eq_pct, 0)}，"
@@ -719,10 +744,17 @@ def _build_v3_cockpit_sections(
         if is_actionable and cand.get("ts_code") in action_buy_codes:
             super_gap = "本期已生成可执行买入指令。"
         elif eff_regime == "DEFENSIVE":
-            super_gap = (
-                f"账户已有可用现金 {_fmt_money(cash_cents)}，但当前处于空头防守档"
-                f"（权益上限 15%，存量权益已占 {_fmt_pct(cur_eq_pct)}），防守期冻结权益新开仓，现金留作防守缓冲。"
-            )
+            if is_cash_reservoir:
+                super_gap = (
+                    f"账户已有可用现金 {_fmt_money(cash_cents)}，但当前处于空头防守档"
+                    f"（权益上限 {_fmt_pct(target_eq_pct, 0)}，存量权益已占 {_fmt_pct(cur_eq_pct)}），"
+                    f"防守期冻结权益新开仓，现金按{CASH_RESERVOIR_PHRASE}处理。"
+                )
+            else:
+                super_gap = (
+                    f"账户已有可用现金 {_fmt_money(cash_cents)}，但当前处于空头防守档"
+                    f"（权益上限 {_fmt_pct(target_eq_pct, 0)}，存量权益已占 {_fmt_pct(cur_eq_pct)}），防守期冻结权益新开仓，现金留作防守缓冲。"
+                )
         elif isinstance(cur_eq_pct, float) and isinstance(target_eq_pct, (int, float)) and cur_eq_pct >= target_eq_pct:
             super_gap = (
                 f"账户已有可用现金 {_fmt_money(cash_cents)}，但当前存量权益占比 {_fmt_pct(cur_eq_pct)} 高于本档上限 "

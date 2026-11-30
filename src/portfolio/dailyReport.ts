@@ -21,7 +21,7 @@ import {
   type ActionEnginePlan,
   type V3ActionEngineOutput,
 } from './actionEngine.js';
-import { loadApprovedV3Policy } from './v3Policy.js';
+import { CASH_RESERVOIR_LABEL_ZH, loadApprovedV3Policy } from './v3Policy.js';
 
 /**
  * D1 收盘日报：先给“下一交易日最值得做的 0–3 个动作及理由”。
@@ -448,6 +448,8 @@ export interface V3CockpitSummary {
       evaluated_as_of: string | null;
     };
     defensive_bond_reservoir_etf?: string;
+    defensive_reservoir_mode?: 'TREASURY_ETF' | 'CASH_EQUIVALENT';
+    treat_wealth_as_cash_equivalent?: boolean;
     drawdown_control_mode?: 'HARD_STEP_LOCK' | 'TWO_STAGE_GRADUAL' | 'CPPI_F15_M5';
     recovery_overlay_enabled?: boolean;
     sector_pioneer_enabled?: boolean;
@@ -2079,11 +2081,24 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
     } else if (engineOut.align_summary?.enabled) {
       if (engineOut.align_summary.unmanaged_legacy_after_cents > 0) {
         v3Triggers.push(
-          '组合双向对齐推进中：按单日换手平滑上限有序出清非目标持仓，待风控额度释放后分批配置目标底盘与国债蓄水池',
+          v3Policy.defensive_reservoir_mode === 'CASH_EQUIVALENT'
+            ? `组合双向对齐推进中：按单日换手平滑上限有序出清非目标持仓，待风控额度释放后分批配置目标底盘，防御剩余资金统一按“${CASH_RESERVOIR_LABEL_ZH}”处理`
+            : '组合双向对齐推进中：按单日换手平滑上限有序出清非目标持仓，待风控额度释放后分批配置目标底盘与国债蓄水池',
         );
       } else {
         v3Triggers.push(
           `组合双向对齐监控：当前目标风险权益上限 ${(engineOut.align_summary.target_equity_cap_bps / 100).toFixed(0)}%，持仓偏离达 ${(v3Policy.equity_align_drift_band_bps / 100).toFixed(0)}% 漂移带时触发双向再平衡`,
+        );
+      }
+    }
+    if (engineOut.align_summary?.defensive_reservoir_mode === 'CASH_EQUIVALENT') {
+      const cr = engineOut.align_summary.cash_reservoir;
+      if (cr) {
+        v3Triggers.push(
+          `东财天天宝现金蓄水池勾稽：目标 ${(cr.target_cents / 100).toFixed(2)} 元，`
+          + `期初现金 ${(cr.starting_cash_cents / 100).toFixed(2)} 元 + 卖出回笼（净额） ${(cr.sell_proceeds_net_cents / 100).toFixed(2)} 元`
+          + ` - 权益/ETF 买单（含费净额） ${(cr.buy_outflow_net_cents / 100).toFixed(2)} 元`
+          + ` = 结余 ${(cr.ending_cash_cents / 100).toFixed(2)} 元（勾稽误差 ${cr.reconciliation_error_cents} 分；停泊佣金/滑点 0）。`,
         );
       }
     }
@@ -2283,6 +2298,8 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
             runtime_can_open: approvedPolicy.runtime_can_open,
             runtime_admission: approvedPolicy.runtime_admission,
             defensive_bond_reservoir_etf: approvedPolicy.defensive_bond_reservoir_etf,
+            defensive_reservoir_mode: approvedPolicy.defensive_reservoir_mode,
+            treat_wealth_as_cash_equivalent: approvedPolicy.treat_wealth_as_cash_equivalent,
             drawdown_control_mode: approvedPolicy.drawdown_control_mode,
             recovery_overlay_enabled: approvedPolicy.recovery_overlay_enabled,
             sector_pioneer_enabled: approvedPolicy.sector_pioneer_enabled,

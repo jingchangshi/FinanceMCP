@@ -772,3 +772,105 @@ class TestV3CockpitSections(unittest.TestCase):
         self.assertIn("0 主观偏移，纯系统运行", md)
         self.assertEqual(check_forbidden(md), [])
         self.assertEqual(check_internal_tokens(md), [])
+
+    CASH_RESERVOIR_PHRASE = "东财天天宝自动货基停泊（0 佣金，周四可按需叠加 1 天期国债逆回购）"
+
+    def _v341_reservoir_bundle(self, *, mode, regime):
+        """Cancelled deconc plan + enabled align, with a v3.4.1 reservoir mode."""
+        bundle = self._v3_bundle(actionable=False)
+        cockpit = bundle["portfolio"]["v3_cockpit"]
+        policy_release = {"version": "v3.4.1"}
+        if mode is not None:
+            policy_release["defensive_reservoir_mode"] = mode
+        cockpit["policy_release"] = policy_release
+        cockpit["router"]["policy_version"] = "v3.4.1"
+        cockpit["deconcentration"].update({
+            "plan_present": False,
+            "plan_status": "CANCELLED",
+            "status_summary_zh": "集中度换马计划已终止，统一交由目标组合双向对齐引擎管理。",
+        })
+        cockpit["align_summary"] = {
+            "enabled": True,
+            "unmanaged_legacy_before_cents": 7180000,
+            "unmanaged_legacy_after_cents": 3500000,
+            "post_action_risk_equity_bps": 3500,
+            "target_equity_cap_bps": 1500,
+            "chassis_target_count": 2,
+        }
+        if regime == "DEFENSIVE":
+            cockpit["market_regime"].update({
+                "regime": "DEFENSIVE",
+                "regime_label_zh": "空头防守档（目标总仓位 15%）",
+                "target_equity_bps": 1500,
+                "target_equity_pct": 15,
+                "defensive_cash_bps": 8500,
+                "defensive_cash_pct": 85,
+            })
+            cockpit["router"]["effective_regime"] = "DEFENSIVE"
+        elif regime == "ICE_10":
+            cockpit["market_regime"].update({
+                "regime": "ICE_10",
+                "regime_label_zh": "冰点阻尼防守档（目标总仓位 35%）",
+                "target_equity_bps": 3500,
+                "target_equity_pct": 35,
+                "defensive_cash_bps": 6500,
+                "defensive_cash_pct": 65,
+            })
+            cockpit["router"]["effective_regime"] = "ICE_10"
+        return bundle
+
+    def test_v341_cash_equivalent_reservoir_uses_money_fund_phrase(self):
+        from feishu_render import check_forbidden, check_internal_tokens, check_markdown_leak, render_xml, strip_tags
+
+        phrase = self.CASH_RESERVOIR_PHRASE
+        for regime in ("DEFENSIVE", "ICE_10"):
+            with self.subTest(regime=regime):
+                bundle = self._v341_reservoir_bundle(mode="CASH_EQUIVALENT", regime=regime)
+                sections = build_sections(bundle, generated_at="2026-11-30 19:30")
+                self.assertEqual(validate_sections(sections), [])
+                items = sections["sections"]["三项主要证据"]["items"]
+                align_note = items[1]["rule_note"]
+                budget_note = items[2]["rule_note"]
+                self.assertIn(phrase, align_note)
+                self.assertNotIn("国债蓄水池", align_note)
+                self.assertIn(phrase, budget_note)
+                self.assertNotIn("国债蓄水池", budget_note)
+
+                conditions = sections["sections"]["下一交易日关注"]["conditions"]
+                self.assertIn(phrase, conditions[0])
+                self.assertNotIn("国债蓄水池", conditions[0])
+
+                vis = strip_tags(render_xml(sections))
+                self.assertEqual(check_forbidden(vis), [])
+                self.assertEqual(check_internal_tokens(vis), [])
+                self.assertEqual(check_markdown_leak(vis), [])
+                self.assertIn(phrase, vis)
+                self.assertNotIn("国债蓄水池", vis)
+
+        # Cash mode in the DEFENSIVE regime still forbids new equity buys.
+        defensive = build_sections(
+            self._v341_reservoir_bundle(mode="CASH_EQUIVALENT", regime="DEFENSIVE"),
+            generated_at="2026-11-30 19:30",
+        )
+        defensive_note = defensive["sections"]["三项主要证据"]["items"][2]["rule_note"]
+        self.assertIn("暂不新开权益仓位", defensive_note)
+
+    def test_v341_treasury_or_missing_mode_keeps_legacy_reservoir_wording(self):
+        from feishu_render import render_xml, strip_tags
+
+        for mode in (None, "TREASURY_ETF"):
+            for regime in ("DEFENSIVE", "ICE_10"):
+                with self.subTest(mode=mode, regime=regime):
+                    bundle = self._v341_reservoir_bundle(mode=mode, regime=regime)
+                    sections = build_sections(bundle, generated_at="2026-11-30 19:30")
+                    self.assertEqual(validate_sections(sections), [])
+                    items = sections["sections"]["三项主要证据"]["items"]
+                    self.assertIn("按目标权益上限分批配置底盘与国债蓄水池", items[1]["rule_note"])
+                    if regime == "DEFENSIVE":
+                        self.assertIn(
+                            "现金留作防守安全垫（可参与盘后现金理财或国债逆回购），暂不新开权益仓位",
+                            items[2]["rule_note"],
+                        )
+                    else:
+                        self.assertIn("现金与国债蓄水池保持防御配置", items[2]["rule_note"])
+                    self.assertNotIn(self.CASH_RESERVOIR_PHRASE, strip_tags(render_xml(sections)))

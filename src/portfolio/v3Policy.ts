@@ -5,6 +5,18 @@ import { validateStrategyRelease, type StrategyRelease } from '../ashare/strateg
 export const V3_POLICY_V3_1_0_HASH = 'eeacd72de68d463a045a1be1159bede7b3dbae13da92f9b05e68983995e4e008';
 export const V3_POLICY_EXPECTED_HASH = '05346a961e01f746055143e0bb5790caa9d6460aa579bb26c085cca20d77b55f';
 
+/**
+ * 防守期资金蓄水池路由（v3.4.1+）：
+ * - `TREASURY_ETF`：沿用 v3.4.0 场内国债 ETF 蓄水池（159649.SZ -> 511260.SH -> 511010.SH）。
+ * - `CASH_EQUIVALENT`：防御剩余仓位留在可用现金/东财天天宝，不再生成国债 ETF 目标与买入腿。
+ *
+ * 未配置时一律按 `TREASURY_ETF` 处理，保证 v3.1.0–v3.4.0 已签发布逐字节等价。
+ */
+export type DefensiveReservoirMode = 'TREASURY_ETF' | 'CASH_EQUIVALENT';
+
+/** 东财天天宝（闲置现金自动货基）在简报与执行清单中的统一文案。 */
+export const CASH_RESERVOIR_LABEL_ZH = '东财天天宝自动货基停泊（0 佣金，周四可按需叠加 1 天期国债逆回购）';
+
 /** 已批准的 V3 进攻型低频系统策略 ID（运行时覆盖文件必须与之一致）。 */
 export const V3_OFFENSIVE_STRATEGY_ID = 'V3_OFFENSIVE_LOW_FREQ_SYSTEM';
 
@@ -280,6 +292,10 @@ export interface ApprovedV3Policy {
   defensive_bond_reservoir_fallback_etf: string | null;
   defensive_bond_reservoir_tertiary_etf: string | null;
   defensive_bond_reservoir_drift_band_bps: number;
+  /** v3.4.1+ 防守蓄水池路由；旧发布缺省为 TREASURY_ETF。 */
+  defensive_reservoir_mode: DefensiveReservoirMode;
+  /** v3.4.1+ 是否把 `wealth_cents`（东财天天宝/理财）视同 T+1 现金等价物并入可投资资产。 */
+  treat_wealth_as_cash_equivalent: boolean;
   deconcentration_mode: 'STANDARD' | 'BOTTOM_GRIND_25';
   deconcentration_keep_weight_bps: number;
   deconcentration_support_breakdown_confirm_days: number;
@@ -414,6 +430,18 @@ export function isVersionAtLeast340(version: string): boolean {
   const minor = Number(m[2]);
   if (major !== 3) return major > 3;
   return minor >= 4;
+}
+
+export function isVersionAtLeast341(version: string): boolean {
+  const clean = version.trim().replace(/^v/i, '');
+  const m = /^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(clean);
+  if (!m) return false;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  const patch = Number(m[3]);
+  if (major !== 3) return major > 3;
+  if (minor !== 4) return minor > 4;
+  return patch >= 1;
 }
 
 function parseStrictInt(raw: string | undefined): number | null {
@@ -705,6 +733,31 @@ export function validateV340Parameters(params: Record<string, string>): string[]
   return errors;
 }
 
+/**
+ * v3.4.1 防守蓄水池路由修订 Schema：
+ * - 继承 v3.4.0 全部严格校验；
+ * - 必须显式声明 `defensive_reservoir_mode`（严禁静默回退）；
+ * - 现金/天天宝模式必须显式声明 `treat_wealth_as_cash_equivalent`，避免“理财”口径含糊。
+ */
+export function validateV341Parameters(params: Record<string, string>): string[] {
+  const errors = validateV340Parameters(params);
+  const mode = params.defensive_reservoir_mode?.trim();
+  if (mode !== 'TREASURY_ETF' && mode !== 'CASH_EQUIVALENT') {
+    errors.push(`invalid_enum:defensive_reservoir_mode:${mode ?? 'MISSING'}`);
+  }
+  const wealthAsCash = parseStrictBool(params.treat_wealth_as_cash_equivalent);
+  if (wealthAsCash === null) {
+    errors.push(`missing_or_invalid_bool:treat_wealth_as_cash_equivalent`);
+  }
+  if (mode === 'CASH_EQUIVALENT' && wealthAsCash === false) {
+    errors.push('invalid_bool:treat_wealth_as_cash_equivalent_must_be_true_for_cash_mode');
+  }
+  if (mode === 'CASH_EQUIVALENT' && parseStrictBool(params.regime_target_enforced_on_existing_holdings) !== true) {
+    errors.push('invalid_bool:regime_target_enforced_on_existing_holdings_must_be_true_for_cash_mode');
+  }
+  return errors;
+}
+
 function intParam(params: Record<string, string>, key: string, fallback: number): number {
   const n = Number(params[key]);
   return Number.isSafeInteger(n) ? n : fallback;
@@ -805,7 +858,17 @@ function tryLoadOverrideRelease(overridePath: string, embedded: StrategyRelease)
       blocksNewBuys: true,
     };
   }
-  if (isVersionAtLeast340(release.strategy.version)) {
+  if (isVersionAtLeast341(release.strategy.version)) {
+    const schemaErrors = validateV341Parameters(release.parameters);
+    if (schemaErrors.length > 0) {
+      return {
+        release: null,
+        hash: null,
+        diagnostics: schemaErrors.map(err => `v3_policy_override_schema_invalid:${err}`),
+        blocksNewBuys: true,
+      };
+    }
+  } else if (isVersionAtLeast340(release.strategy.version)) {
     const schemaErrors = validateV340Parameters(release.parameters);
     if (schemaErrors.length > 0) {
       return {
@@ -976,6 +1039,10 @@ export function loadApprovedV3Policy(options: { accountId?: string; asOf?: strin
     defensive_bond_reservoir_fallback_etf: p.defensive_bond_reservoir_fallback_etf?.trim() || null,
     defensive_bond_reservoir_tertiary_etf: p.defensive_bond_reservoir_tertiary_etf?.trim() || null,
     defensive_bond_reservoir_drift_band_bps: intParam(p, 'defensive_bond_reservoir_drift_band_bps', 0),
+    defensive_reservoir_mode: p.defensive_reservoir_mode?.trim() === 'CASH_EQUIVALENT'
+      ? 'CASH_EQUIVALENT'
+      : 'TREASURY_ETF',
+    treat_wealth_as_cash_equivalent: boolParam(p, 'treat_wealth_as_cash_equivalent', false),
     deconcentration_mode: deconcMode,
     deconcentration_keep_weight_bps: intParam(p, 'deconcentration_keep_weight_bps', 2500),
     deconcentration_support_breakdown_confirm_days: intParam(p, 'deconcentration_support_breakdown_confirm_days', 2),
