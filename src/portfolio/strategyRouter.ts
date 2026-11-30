@@ -14,6 +14,12 @@ import {
 } from './forwardViewOverlay.js';
 import { buildNavSeries, readBaseline } from './ledger.js';
 import { buildLedgerPriceTable } from './riskPolicy.js';
+import {
+  gradualDrawdownBuffers,
+  hwmDrawdown,
+  lifelineNavCents as computeLifelineNavCents,
+  resolveGradualDrawdownStage,
+} from './riskValuation.js';
 import { loadApprovedV3Policy, type ApprovedV3Policy } from './v3Policy.js';
 
 export type CircuitBreakerStatus = 'NORMAL' | 'L1_WARN' | 'L2_LOCKED';
@@ -746,11 +752,6 @@ export function evaluateStrategyRouter(input: EvaluateStrategyRouterInput): Stra
     ? r2(((initialPrincipalCents - displayNavCents) / displayNavCents) * 100)
     : 0;
 
-  const hwmDrawdownBps = effectiveHwmCents > 0
-    ? Math.max(0, Math.round(((effectiveHwmCents - comparisonNavCents) / effectiveHwmCents) * 10000))
-    : 0;
-  const hwmDrawdownPct = r2(hwmDrawdownBps / 100);
-
   const existingLockActive = Boolean(
     existing
     && input.asOf >= existing.updated_at
@@ -812,13 +813,20 @@ export function evaluateStrategyRouter(input: EvaluateStrategyRouterInput): Stra
       }
     }
   }
-  const workHwmDrawdownBps = workHwmNavCents > 0
-    ? Math.max(0, Math.round(((workHwmNavCents - comparisonNavCents) / workHwmNavCents) * 10000))
-    : 0;
-  const workHwmDrawdownPct = r2(workHwmDrawdownBps / 100);
+  // 回撤口径单一事实源：真实峰值只用于展示，风控统一比较工作高水位
+  // （work_hwm_nav_cents ?? hwm_nav_cents）；入场资金流由单位化份额折算，不摊薄回撤。
+  const drawdown = hwmDrawdown({
+    hwmNavCents: effectiveHwmCents,
+    workHwmNavCents,
+    comparisonNavCents,
+  });
+  const hwmDrawdownBps = drawdown.true_hwm_drawdown_bps;
+  const hwmDrawdownPct = drawdown.true_hwm_drawdown_pct;
+  const workHwmDrawdownBps = drawdown.work_hwm_drawdown_bps;
+  const workHwmDrawdownPct = drawdown.work_hwm_drawdown_pct;
 
   const lifelineRefHwmCents = v3Policy.drawdown_control_mode === 'HARD_STEP_LOCK' ? effectiveHwmCents : workHwmNavCents;
-  const lifelineNavCents = Math.round(lifelineRefHwmCents * (10000 - l2TriggerBps) / 10000);
+  const lifelineNavCents = computeLifelineNavCents(lifelineRefHwmCents, l2TriggerBps) ?? 0;
   const lifelineBufferCents = comparisonNavCents - lifelineNavCents;
   const lifelineBufferPct = lifelineRefHwmCents > 0
     ? r2(((comparisonNavCents - lifelineNavCents) / lifelineRefHwmCents) * 100)
@@ -834,21 +842,28 @@ export function evaluateStrategyRouter(input: EvaluateStrategyRouterInput): Stra
     drawdownControlStage = 'L2_LOCKED';
     lockedUntil = existing!.locked_until_trade_date;
   } else if (v3Policy.drawdown_control_mode === 'TWO_STAGE_GRADUAL') {
-    if (workHwmDrawdownBps >= l2TriggerBps) {
+    // 三档渐进控撤（SSOT）：-8% -> 权益上限 50%、-11% -> 25%、-13.5% -> 10% 熔断锁。
+    // 锁线跟随当前 L2 触发值（重仓换马期前置 12% 保护仍由 l2TriggerBps 表达）。
+    const buffers = gradualDrawdownBuffers(v3Policy);
+    const gradual = resolveGradualDrawdownStage(workHwmDrawdownBps, {
+      ...buffers,
+      lock: { trigger_bps: l2TriggerBps, cap_bps: postBreakerEquityBps },
+    });
+    if (gradual.stage === 'L2_LOCKED') {
       circuitBreakerStatus = 'L2_LOCKED';
       drawdownControlStage = 'L2_LOCKED';
       lockedUntil = nextOpenTradeDayAfterN(input.marketDb, input.asOf, v3Policy.l2_lock_trade_days);
       rampUntilTradeDate = null;
       shouldPersistAnchor = true;
-    } else if (workHwmDrawdownBps >= v3Policy.drawdown_stage2_bps) {
+    } else if (gradual.stage === 'STAGE2_CAP_25') {
       circuitBreakerStatus = 'L1_WARN';
       drawdownControlStage = 'STAGE2_CAP_25';
-      drawdownEquityCapBps = v3Policy.drawdown_stage2_cap_bps;
+      drawdownEquityCapBps = gradual.equity_cap_bps;
       if (existing && input.asOf >= existing.hwm_date) shouldPersistAnchor = true;
-    } else if (workHwmDrawdownBps >= v3Policy.drawdown_stage1_bps) {
+    } else if (gradual.stage === 'STAGE1_CAP_50') {
       circuitBreakerStatus = 'L1_WARN';
       drawdownControlStage = 'STAGE1_CAP_50';
-      drawdownEquityCapBps = v3Policy.drawdown_stage1_cap_bps;
+      drawdownEquityCapBps = gradual.equity_cap_bps;
       if (existing && input.asOf >= existing.hwm_date) shouldPersistAnchor = true;
     }
   } else if (v3Policy.drawdown_control_mode === 'CPPI_F15_M5') {

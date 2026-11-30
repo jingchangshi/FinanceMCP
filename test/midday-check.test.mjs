@@ -10,6 +10,7 @@ import { openPortfolioDb } from '../build/portfolio/db.js';
 import { initBaseline } from '../build/portfolio/ledger.js';
 import { buildIntradayMiddayCheck, MIDDAY_CHECK_SCHEMA, MIDDAY_CHECK_TOOL } from '../build/portfolio/middayCheck.js';
 import { writeDailyBrief, DAILY_BRIEF_SCHEMA } from '../build/portfolio/dailyBrief.js';
+import { loadApprovedV3Policy } from '../build/portfolio/v3Policy.js';
 import { dispatchTool, getAvailableToolList, getPrivateToolList } from '../build/dispatch.js';
 
 function quoteRow(over) {
@@ -278,4 +279,216 @@ test('endpoint isolation: private-only, readOnlyHint=true, no write scope', asyn
   assert.equal(privTool.annotations.readOnlyHint, true);
   assert.deepEqual(privTool.securitySchemes, [{ type: 'oauth2', scopes: ['portfolio:read'] }]);
   await assert.rejects(() => dispatchTool(MIDDAY_CHECK_TOOL, {}), /private_endpoint_required/);
+});
+
+// ---------------------------------------------------------------- v3.4.1 口径止血
+
+/** v3.4.1 已签参数口径（天天宝现金等价物 + TWO_STAGE_GRADUAL 三档控撤）。 */
+function tianTianBaoPolicy() {
+  const base = loadApprovedV3Policy();
+  return {
+    ...base,
+    version: 'v3.4.1',
+    defensive_reservoir_mode: 'CASH_EQUIVALENT',
+    treat_wealth_as_cash_equivalent: true,
+    drawdown_control_mode: 'TWO_STAGE_GRADUAL',
+    drawdown_stage1_bps: 800,
+    drawdown_stage1_cap_bps: 5000,
+    drawdown_stage2_bps: 1100,
+    drawdown_stage2_cap_bps: 2500,
+    drawdown_lock_trigger_bps: 1350,
+    l1_warn_drawdown_bps: 800,
+    l2_normal_trigger_drawdown_bps: 1350,
+    l2_normal_post_breaker_equity_bps: 1000,
+    l2_preemptive_deconcentration_trigger_drawdown_bps: 1200,
+    deconcentration_plan_enabled: false,
+  };
+}
+
+/** 把 fixture 改造成“大额天天宝 + 小额证券”的真实 v3.4.1 账户形态。 */
+function reshapeToTianTianBao(portfolioDb) {
+  portfolioDb.prepare(
+    'UPDATE account_snapshot SET cash_cents = ?, wealth_cents = ?, securities_mv_cents = ?, total_assets_cents = ? WHERE snapshot_id = ?',
+  ).run(400_000, 6_600_000, 3_000_000, 10_000_000, 'snap-1');
+  portfolioDb.prepare(
+    'UPDATE position SET quantity = ?, ref_price_milli = ?, ref_cost_milli = ?, market_value_cents = ? WHERE snapshot_id = ? AND ts_code = ?',
+  ).run(20_000, 1_000, 1_200, 2_000_000, 'snap-1', '159558.SZ');
+  portfolioDb.prepare(
+    'UPDATE position SET quantity = ?, ref_price_milli = ?, ref_cost_milli = ?, market_value_cents = ? WHERE snapshot_id = ? AND ts_code = ?',
+  ).run(10_000, 1_000, 1_000, 1_000_000, 'snap-1', '600001.SH');
+  portfolioDb.prepare('UPDATE account_baseline SET cash_cents = ? WHERE account_id = ?').run(400_000, 'acc-midday');
+  portfolioDb.prepare(
+    'UPDATE account_risk_anchor SET initial_principal_cents = ?, hwm_nav_cents = ?, hwm_date = ? WHERE account_id = ?',
+  ).run(10_000_000, 10_000_000, '20261113', 'acc-midday');
+  portfolioDb.prepare(
+    'UPDATE position_stop_tracker SET entry_price_milli = ?, initial_stop_milli = ?, current_stop_milli = ? WHERE account_id = ? AND ts_code = ?',
+  ).run(1_000, 920, 920, 'acc-midday', '600001.SH');
+}
+
+function anchorQuotes({ hs300Pct = 0.3, hs300Amount = 20_000_000 } = {}) {
+  return new Map([
+    ['000300.SH', quoteRow({ ts_code: '000300.SH', name: '沪深300', close: 3900 * (1 + hs300Pct / 100), pre_close: 3900, pct_chg: hs300Pct, amount: hs300Amount })],
+    ['000905.SH', quoteRow({ ts_code: '000905.SH', name: '中证500', close: 5900, pre_close: 5900, pct_chg: 0, amount: 12_000_000 })],
+    ['399006.SZ', quoteRow({ ts_code: '399006.SZ', name: '创业板指', close: 2200, pre_close: 2200, pct_chg: 0, amount: 8_000_000 })],
+  ]);
+}
+
+test('CASH_EQUIVALENT 天天宝大额余额并入可投资净值，不产生假回撤/L2 熔断', async t => {
+  const { marketDb, portfolioDb, briefDir } = setupFixture(t);
+  reshapeToTianTianBao(portfolioDb);
+  // 让持仓 MA20 与 1.0 元参考价一致，避免无关的均线跌破提示干扰本用例。
+  marketDb.prepare(
+    'UPDATE daily SET open = 1.0, high = 1.02, low = 0.98, close = 1.0, pre_close = 1.0 WHERE ts_code = ?',
+  ).run('600001.SH');
+
+  let polledCodes = [];
+  const res = await buildIntradayMiddayCheck({
+    portfolioDb,
+    marketDb,
+    accountId: 'acc-midday',
+    briefDir,
+    nowMs: Date.parse('2026-11-26T03:45:00Z'),
+    policy: tianTianBaoPolicy(),
+    fetchQuotes: async codes => {
+      polledCodes = [...codes];
+      return anchorQuotes();
+    },
+  });
+
+  assert.equal(res.status, 'OK');
+  // 天天宝 66,000.00 元按 T+1 现金等价物并入：4,000 + 66,000 + 30,000 = 100,000 元。
+  assert.equal(res.live_account.treat_wealth_as_cash_equivalent, true);
+  assert.equal(res.live_account.live_total_assets_cents, 10_000_000);
+  assert.equal(res.live_account.live_investable_nav_cents, 10_000_000);
+  assert.equal(res.live_account.nav_for_hwm_cents, 10_000_000);
+  assert.equal(res.live_account.live_hwm_drawdown_pct, 0);
+  assert.equal(res.live_account.live_work_hwm_drawdown_pct, 0);
+  assert.equal(res.live_account.drawdown_reference, 'WORK_HWM');
+  assert.equal(res.live_account.drawdown_control_stage, 'NORMAL');
+  assert.equal(res.live_account.live_breaker_alert, 'NORMAL', '大额天天宝余额不得制造假回撤/L2 警报');
+  assert.equal(res.live_account.l2_trigger_pct, 13.5);
+  assert.deepEqual(
+    res.live_account.gradual_drawdown_buffers.map(b => [b.trigger_drawdown_pct, b.equity_cap_pct]),
+    [[8, 50], [11, 25], [13.5, 10]],
+  );
+  assert.ok(!res.afternoon_checklist_zh.some(line => line.includes('实时工作高水位回撤') || line.includes('实时动态高水位回撤')));
+  // CASH_EQUIVALENT 不得轮询国债 ETF 代码。
+  for (const treasury of ['159649.SZ', '511260.SH', '511010.SH']) {
+    assert.equal(polledCodes.includes(treasury), false, `CASH_EQUIVALENT 不得轮询 ${treasury}`);
+  }
+});
+
+function writeSuspendSellBrief(briefDir, reason, executionGuard) {
+  writeDailyBrief(join(briefDir, '20261125.json'), {
+    schema: DAILY_BRIEF_SCHEMA,
+    report_id: 'BRIEF-20261125',
+    as_of_trade_date: '20261125',
+    expected_next_trade_date: '20261126',
+    status: 'ACTIONABLE',
+    actionable: true,
+    first_section: {
+      actions: [{
+        priority: 'P0',
+        code: 'P0-DRAWDOWN-CAP-SELL-600001.SH',
+        kind: 'REDUCE',
+        title: '触发渐进回撤降仓线：减仓 样本主板股',
+        legs: [{ side: 'SELL', ts_code: '600001.SH', name: '样本主板股', quantity: 2_000, price_milli: 10_000, reason, ...(executionGuard ? { execution_guard: executionGuard } : {}) }],
+      }],
+    },
+    v3_cockpit: {
+      market_regime: { regime: 'DEFENSIVE', regime_label_zh: '空头防守档' },
+      cross_border_monitor: [],
+      stock_swing_candidates: [],
+    },
+    holdings: [],
+  });
+}
+
+function suspendSellQuotes({ hs300Pct }) {
+  const quotes = anchorQuotes({ hs300Pct, hs300Amount: 40_000_000 });
+  // 600001.SH 盘中 10.50 元收复 20 日线（10.00 元）。
+  quotes.set('600001.SH', quoteRow({ ts_code: '600001.SH', name: '样本主板股', close: 10.50, pre_close: 10.0, pct_chg: 5.0 }));
+  return quotes;
+}
+
+test('防御性卖出腿在双锚放量推力反转且收复 20 日线时暂停（SUSPEND_SELL_ON_THRUST_REVERSAL）', async t => {
+  const { marketDb, portfolioDb, briefDir } = setupFixture(t);
+  writeSuspendSellBrief(briefDir, 'P0_DRAWDOWN_GRADUAL_CAP');
+  const nowMs = Date.parse('2026-11-26T03:45:00Z');
+
+  const thrust = await buildIntradayMiddayCheck({
+    portfolioDb,
+    marketDb,
+    accountId: 'acc-midday',
+    briefDir,
+    nowMs,
+    policy: tianTianBaoPolicy(),
+    fetchQuotes: async () => suspendSellQuotes({ hs300Pct: 2.2 }),
+  });
+  const thrustLeg = thrust.planned_actions_check[0].legs[0];
+  assert.equal(thrustLeg.execution_check, 'SUSPEND_SELL_ON_THRUST_REVERSAL');
+  assert.equal(thrustLeg.suspend_sell_on_thrust_reversal, true);
+  assert.equal(thrustLeg.reclaim_ma20, true);
+  assert.equal(thrustLeg.ma20_cny, 10);
+  assert.ok(thrustLeg.anchor_max_gain_pct >= 2.0);
+  assert.ok(thrustLeg.anchor_max_vol_pace >= 1.3);
+  assert.match(thrustLeg.suspend_reason_zh, /14:45–15:00/);
+  assert.equal(thrustLeg.execution_guard.sell.suspend_sell_on_reclaim.reclaim_ma20, true);
+  assert.ok(thrust.afternoon_checklist_zh.some(line => line.includes('防御性卖出') && line.includes('推力反转暂停')));
+
+  // 大盘推力不足（涨幅 < 2.0%）时必须回到正常卖出核对，不得无限期豁免。
+  const weak = await buildIntradayMiddayCheck({
+    portfolioDb,
+    marketDb,
+    accountId: 'acc-midday',
+    briefDir,
+    nowMs,
+    policy: tianTianBaoPolicy(),
+    fetchQuotes: async () => suspendSellQuotes({ hs300Pct: 0.5 }),
+  });
+  assert.equal(weak.planned_actions_check[0].legs[0].execution_check, 'SELL_CHECK_ORDER');
+
+  // 硬止损不享受“推力反转暂停”：纪律优先，照常执行。
+  writeSuspendSellBrief(briefDir, 'P1_HARD_STOP_8PCT');
+  const hardStop = await buildIntradayMiddayCheck({
+    portfolioDb,
+    marketDb,
+    accountId: 'acc-midday',
+    briefDir,
+    nowMs,
+    policy: tianTianBaoPolicy(),
+    fetchQuotes: async () => suspendSellQuotes({ hs300Pct: 2.2 }),
+  });
+  assert.equal(hardStop.planned_actions_check[0].legs[0].execution_check, 'SELL_CHECK_ORDER');
+  // 硬止损腿不声明防御卖出护栏：纪律优先，永不因盘中反抽而暂停。
+  assert.equal(hardStop.planned_actions_check[0].legs[0].execution_guard, null);
+
+  // L2 熔断清零同样不享受暂停。
+  writeSuspendSellBrief(briefDir, 'P0_CIRCUIT_BREAKER_15PCT');
+  const breaker = await buildIntradayMiddayCheck({
+    portfolioDb,
+    marketDb,
+    accountId: 'acc-midday',
+    briefDir,
+    nowMs,
+    policy: tianTianBaoPolicy(),
+    fetchQuotes: async () => suspendSellQuotes({ hs300Pct: 2.2 }),
+  });
+  assert.equal(breaker.planned_actions_check[0].legs[0].execution_check, 'SELL_CHECK_ORDER');
+
+  // 即使旧日报误把暂停护栏挂在硬止损腿上，纪律原因码仍必须压过护栏。
+  writeSuspendSellBrief(briefDir, 'P1_HARD_STOP_8PCT', {
+    sell: { suspend_sell_on_reclaim: { enabled: true, reclaim_ma20: true, anchor_min_gain_pct: 2.0, anchor_min_vol_pace: 1.3 } },
+  });
+  const hardened = await buildIntradayMiddayCheck({
+    portfolioDb,
+    marketDb,
+    accountId: 'acc-midday',
+    briefDir,
+    nowMs,
+    policy: tianTianBaoPolicy(),
+    fetchQuotes: async () => suspendSellQuotes({ hs300Pct: 2.2 }),
+  });
+  assert.equal(hardened.planned_actions_check[0].legs[0].execution_check, 'SELL_CHECK_ORDER');
+  assert.equal(hardened.planned_actions_check[0].legs[0].execution_guard, null);
 });

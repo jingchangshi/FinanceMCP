@@ -37,8 +37,15 @@ import {
   type DeconcentrationPlanMode,
 } from './deconcentrationPlan.js';
 import { calculateFees, resolveFeeRules } from './fees.js';
+import {
+  buyExecutionGuard,
+  sellExecutionGuardForReasonCode,
+  sellExecutionGuardForReasonCodes,
+  type OrderExecutionGuard,
+} from './executionGuard.js';
 import { isEtfCode } from './ledger.js';
 import { inferBoard, tradabilityOf } from './rules.js';
+import { investableNavCents } from './riskValuation.js';
 import {
   evaluateStrategyRouter,
   persistRiskAnchor,
@@ -80,6 +87,12 @@ export interface ActionEngineLeg {
   quote_trade_date: string | null;
   executable: boolean;
   reason: string | null;
+  /**
+   * v3.4.1+ 双向盘中执行护栏：买入防追高/溢价/净值滞后；防御与收敛卖出
+   * 在盘中推力反转（标的收复 20 日线 + 双锚涨幅与量能达标）时暂停并等收盘确认。
+   * 旧日报缺省该字段，午间检查按方向与原因码回退缺省阈值。
+   */
+  execution_guard?: OrderExecutionGuard;
 }
 
 export interface ActionEnginePlan {
@@ -233,6 +246,15 @@ const VALUE_PREFERRED_ETFS = ['159330.SZ', '530050.SH', '510140.SH', '159207.SZ'
 
 function roundCent(v: number): number {
   return Math.round(v);
+}
+
+/** 所有买入腿共享同一份 v3.4.1 双向护栏声明（防追高 +2%、溢价 +2.5%、净值滞后 3 日）。 */
+const BUY_LEG_EXECUTION_GUARD: OrderExecutionGuard = Object.freeze({ buy: Object.freeze(buyExecutionGuard()) });
+
+/** 防御/收敛卖出腿的“推力反转暂停”护栏；硬止损、熔断清零与状态机减仓返回 undefined。 */
+function sellLegExecutionGuard(reasonCode: string | null | undefined): OrderExecutionGuard | undefined {
+  const sell = sellExecutionGuardForReasonCode(reasonCode);
+  return sell ? { sell } : undefined;
 }
 
 /**
@@ -775,14 +797,23 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
   // 因此从比较 NAV 中一并剔除，避免“证券+理财”与“证券+现金”两套口径互相打架。
   // v3.4.1+ 若策略显式声明 treat_wealth_as_cash_equivalent（东财天天宝），则把 wealth
   // 视同 T+1 现金等价物：并入可投资净值、购买力与高水位，而不是继续剔除。
+  // 口径由 riskValuation.investableNavCents 单一实现，动作引擎不再手写第二份。
   const wealthCents = input.wealthCents ?? 0;
-  const cashEquivalentFromWealthCents = policy.treat_wealth_as_cash_equivalent ? wealthCents : 0;
-  const riskWealthCents = Math.max(0, wealthCents - cashEquivalentFromWealthCents);
+  const treatWealthAsCash = policy.treat_wealth_as_cash_equivalent;
+  const cashEquivalentFromWealthCents = treatWealthAsCash ? Math.max(0, wealthCents) : 0;
   const cashReservoirMode = policy.defensive_reservoir_mode === 'CASH_EQUIVALENT';
-  const hwmNavCents = Math.max(0, input.totalAssetsCents - riskWealthCents);
+  const hwmNavCents = investableNavCents({
+    totalAssetsCents: input.totalAssetsCents,
+    wealthCents,
+    treatWealthAsCashEquivalent: treatWealthAsCash,
+  });
   const hwmBaselineCents = input.baselineTotalAssetsCents === undefined
     ? undefined
-    : Math.max(0, input.baselineTotalAssetsCents - riskWealthCents);
+    : investableNavCents({
+        totalAssetsCents: input.baselineTotalAssetsCents,
+        wealthCents,
+        treatWealthAsCashEquivalent: treatWealthAsCash,
+      });
   const fundamentalRegime: FundamentalRegimeResult = input.fundamentalRegime
     ?? (policy.fundamental_envelope_enabled
       ? evaluateFundamentalRegime(input.marketDb, input.asOf, {
@@ -917,7 +948,7 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
   const feeFor = (code: string, kind: 'ETF' | 'STOCK') =>
     resolveFeeRules({ db: input.portfolioDb, accountId: input.accountId, code, kind, asOf: input.asOf });
 
-  const investableAssetsCents = Math.max(0, input.totalAssetsCents - riskWealthCents);
+  const investableAssetsCents = hwmNavCents;
   const minStockOrderCentsPre = policy.stock_min_order_cny * 100;
   const bp1ReverifyOk = (input.bp1Reverified ?? true)
     && (policy.stock_bp1_reverify_nav_cny <= 0 || hwmNavCents >= policy.stock_bp1_reverify_nav_cny * 100);
@@ -1309,6 +1340,7 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
             quote_trade_date: h.latest_bar_date,
             executable: true,
             reason: 'P0_DRAWDOWN_GRADUAL_CAP',
+            execution_guard: sellLegExecutionGuard('P0_DRAWDOWN_GRADUAL_CAP'),
           }],
           fees_cents: fees.total_cents,
           fees_estimated: Boolean(rules.fee_model?.estimated),
@@ -1480,6 +1512,7 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
             quote_trade_date: h.latest_bar_date,
             executable: true,
             reason: p1ReasonCode,
+            execution_guard: sellLegExecutionGuard(p1ReasonCode),
           }],
           fees_cents: fees.total_cents,
           fees_estimated: Boolean(rules.fee_model?.estimated),
@@ -1664,6 +1697,7 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
                 quote_trade_date: h159558?.latest_bar_date ?? input.asOf,
                 executable: true,
                 reason: 'P2_GRIND_OVERSOLD_RELOAD',
+                execution_guard: BUY_LEG_EXECUTION_GUARD,
               }],
               fees_cents: fees.total_cents,
               fees_estimated: Boolean(rules.fee_model?.estimated),
@@ -1983,6 +2017,8 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
       const mergedTitle = entry.titles.length === 1
         ? entry.titles[0]
         : `${entry.titles[0]}（合并减仓合计 ${totalShares} 份）`;
+      // 合并腿沿用各原因码的护栏集合：只要包含任一防御/收敛卖出，就声明推力反转暂停。
+      const mergedSellGuard = sellExecutionGuardForReasonCodes(entry.reason_codes);
       actions.push({
         priority: entry.highest_priority,
         code: actionCode,
@@ -2005,6 +2041,7 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
           quote_trade_date: entry.latest_bar_date,
           executable: true,
           reason: entry.reason_codes.join('+'),
+          execution_guard: mergedSellGuard ? { sell: mergedSellGuard } : undefined,
         }],
         fees_cents: fees.total_cents,
         fees_estimated: Boolean(rules.fee_model?.estimated),
@@ -2367,6 +2404,7 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
               quote_trade_date: cand.trade_date,
               executable: true,
               reason: 'P3_STOCK_SWING_PULLBACK_ENTRY',
+              execution_guard: BUY_LEG_EXECUTION_GUARD,
             }],
             fees_cents: sized.fees_cents,
             fees_estimated: Boolean(rules.fee_model?.estimated),
@@ -2435,6 +2473,7 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
               quote_trade_date: cand.as_of_trade_date,
               executable: true,
               reason: 'P3_SUPER_SECTOR_PIONEER',
+              execution_guard: BUY_LEG_EXECUTION_GUARD,
             }],
             fees_cents: sized.fees_cents,
             fees_estimated: Boolean(rules.fee_model?.estimated),
@@ -2492,6 +2531,7 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
               quote_trade_date: pending.row.data.latest_bar_date,
               executable: true,
               reason: `P3_SUPER_ETF_${pending.slot.sleeve}`,
+              execution_guard: BUY_LEG_EXECUTION_GUARD,
             });
           }
         }
@@ -2556,6 +2596,7 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
               quote_trade_date: buyQuote.quoteDate,
               executable: true,
               reason: 'P3_DEFENSIVE_BOND_RESERVOIR',
+              execution_guard: BUY_LEG_EXECUTION_GUARD,
             });
             etfReasons.push(`防御桶中尚未配置到国债基金的闲置资金转入 ${buyCode} 蓄水池，保留日常现金缓冲。`);
           }
@@ -3144,6 +3185,7 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
           quote_trade_date: pending.row.data.latest_bar_date,
           executable: true,
           reason: `P3_SUPER_ETF_BUCKET_${pending.spec.key.toUpperCase()}`,
+          execution_guard: BUY_LEG_EXECUTION_GUARD,
         });
         boughtBucketLegs += 1;
       }
@@ -3202,6 +3244,7 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
               quote_trade_date: buyQuote.quoteDate,
               executable: true,
               reason: 'P3_DEFENSIVE_BOND_RESERVOIR',
+              execution_guard: BUY_LEG_EXECUTION_GUARD,
             });
             etfReasons.push(`防御桶中尚未配置到国债 ETF 的闲置资金转入 ${buyCode} 蓄水池，保留日常现金缓冲。`);
           }

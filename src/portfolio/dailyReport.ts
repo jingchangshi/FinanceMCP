@@ -21,6 +21,7 @@ import {
   type ActionEnginePlan,
   type V3ActionEngineOutput,
 } from './actionEngine.js';
+import type { OrderExecutionGuard } from './executionGuard.js';
 import { CASH_RESERVOIR_LABEL_ZH, loadApprovedV3Policy } from './v3Policy.js';
 
 /**
@@ -132,6 +133,12 @@ export interface ActionLeg {
   executable: boolean;
   /** 不可执行原因码。 */
   reason: string | null;
+  /**
+   * v3.4.1+ 双向盘中执行护栏（随腿持久化到日报，午间检查直接消费）：
+   * 买入腿为防追高 +2%、跨境溢价 +2.5%、净值滞后 3 日；
+   * 防御/收敛卖出腿为“收复 20 日线 + 双锚推力”时暂停并等 14:45–15:00 收盘确认。
+   */
+  execution_guard?: OrderExecutionGuard;
 }
 
 export interface ActionPlan {
@@ -1762,6 +1769,7 @@ function buildActions(ctx: ActionContext): { actions: ActionPlan[]; blockers: st
       quote_trade_date: leg.quote_trade_date,
       executable: ctx.gateSatisfied ? Boolean(leg.executable) : false,
       reason: ctx.gateSatisfied ? leg.reason : (leg.reason ?? 'account_gate_not_satisfied'),
+      ...(leg.execution_guard ? { execution_guard: leg.execution_guard } : {}),
     })),
     illustrative: null,
     fees_cents: plan.fees_cents,
@@ -2497,6 +2505,7 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
             quote_trade_date: l.quote_trade_date,
             executable: l.executable,
             reason: l.reason,
+            ...(l.execution_guard ? { execution_guard: l.execution_guard } : {}),
           })),
           fees_cents: Number(act.fees_cents ?? 0),
         })),
