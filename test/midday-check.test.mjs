@@ -492,3 +492,292 @@ test('防御性卖出腿在双锚放量推力反转且收复 20 日线时暂停�
   assert.equal(hardened.planned_actions_check[0].legs[0].execution_check, 'SELL_CHECK_ORDER');
   assert.equal(hardened.planned_actions_check[0].legs[0].execution_guard, null);
 });
+
+// ---------------------------------------------------------------- V3.4.1 RC-1 / RC-2 / RC-3 根因修复
+
+function sellAction(code, tsCode, reason, { quantity = 1000, priceMilli = 1000, name = tsCode, executionGuard } = {}) {
+  return {
+    priority: 'P3',
+    code,
+    kind: 'REDUCE',
+    title: `卖出 ${tsCode}`,
+    legs: [{
+      side: 'SELL',
+      ts_code: tsCode,
+      name,
+      quantity,
+      price_milli: priceMilli,
+      reason,
+      ...(executionGuard ? { execution_guard: executionGuard } : {}),
+    }],
+  };
+}
+
+function buyAction(code, tsCode, quantity, priceMilli, name = tsCode) {
+  return {
+    priority: 'P3',
+    code,
+    kind: 'ROTATE',
+    title: `买入 ${tsCode}`,
+    legs: [{ side: 'BUY', ts_code: tsCode, name, quantity, price_milli: priceMilli }],
+  };
+}
+
+/** 同时携带完整 execution_plan 与被截断 first_section（<=3 条）的日报缓存。 */
+function writePlanBrief(briefDir, actions, { executionPlan = true, firstSection = true } = {}) {
+  writeDailyBrief(join(briefDir, '20261125.json'), {
+    schema: DAILY_BRIEF_SCHEMA,
+    report_id: 'BRIEF-20261125',
+    as_of_trade_date: '20261125',
+    expected_next_trade_date: '20261126',
+    status: 'ACTIONABLE',
+    actionable: true,
+    ...(firstSection
+      ? {
+          first_section: {
+            heading: '下一交易日最值得做的 0-3 个动作及理由',
+            count: Math.min(3, actions.length),
+            actions: actions.slice(0, 3),
+            no_action_reason: null,
+            observation_triggers: [],
+          },
+        }
+      : {}),
+    ...(executionPlan ? { execution_plan: { count: actions.length, actions } } : {}),
+    v3_cockpit: {
+      market_regime: { regime: 'DEFENSIVE', regime_label_zh: '空头防守档' },
+      cross_border_monitor: [],
+      stock_swing_candidates: [],
+    },
+    holdings: [],
+  });
+}
+
+/** 三大指数锚点行情；MIDDAY_BREAK 的量能折算系数为 0.55，锚点 20 日均额见 setupFixture。 */
+function anchorQuoteSet({
+  hs300Pct, hs300Amount,
+  csi500Pct = 0, csi500Amount = 12_000_000,
+  chinextPct = 0, chinextAmount = 8_000_000,
+}) {
+  return new Map([
+    ['000300.SH', quoteRow({ ts_code: '000300.SH', name: '沪深300', close: 3900 * (1 + hs300Pct / 100), pre_close: 3900, pct_chg: hs300Pct, amount: hs300Amount })],
+    ['000905.SH', quoteRow({ ts_code: '000905.SH', name: '中证500', close: 5900 * (1 + csi500Pct / 100), pre_close: 5900, pct_chg: csi500Pct, amount: csi500Amount })],
+    ['399006.SZ', quoteRow({ ts_code: '399006.SZ', name: '创业板指', close: 2200 * (1 + chinextPct / 100), pre_close: 2200, pct_chg: chinextPct, amount: chinextAmount })],
+  ]);
+}
+
+/** 11·27 真实形态：同锚 +2.6% / 1.45x（20 日均额：300=50,000,000、500=40,000,000、创业板=30,000,000）。 */
+function realShapeThrustAnchors() {
+  return anchorQuoteSet({
+    hs300Pct: 2.6,
+    hs300Amount: 39_875_000,
+    csi500Pct: 2.6,
+    csi500Amount: 31_900_000,
+    chinextPct: 2.6,
+    chinextAmount: 23_925_000,
+  });
+}
+
+/** 为 159558.SZ 播种 20 日 fund_daily，使 MA20 = 0.787 元（11·26 收盘后形态）。 */
+function seed159558Ma20(marketDb, ma20 = 0.787) {
+  const stmt = marketDb.prepare(
+    'INSERT INTO fund_daily (ts_code, trade_date, open, high, low, close, pre_close, change, pct_chg, vol, amount) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+  );
+  for (let d = 1; d <= 20; d++) {
+    const dt = `202611${String(d).padStart(2, '0')}`;
+    stmt.run('159558.SZ', dt, ma20, ma20, ma20, ma20, ma20, 0, 0, 100000, 1_000_000);
+  }
+}
+
+async function runMidday({ portfolioDb, marketDb, briefDir, quotes, nowMs = Date.parse('2026-11-26T03:45:00Z') }) {
+  return buildIntradayMiddayCheck({
+    portfolioDb,
+    marketDb,
+    accountId: 'acc-midday',
+    briefDir,
+    nowMs,
+    policy: tianTianBaoPolicy(),
+    fetchQuotes: async () => quotes,
+  });
+}
+
+test('RC-1: 完整 execution_plan 优先于截断的 first_section，第 4～6 条动作不再丢失', async t => {
+  const { marketDb, portfolioDb, briefDir } = setupFixture(t);
+  const actions = [
+    sellAction('P0-DRAWDOWN-CAP-SELL-600001.SH', '600001.SH', 'P0_DRAWDOWN_GRADUAL_CAP', { priceMilli: 10_000 }),
+    sellAction('P2-DECONCENTRATE-159558', '159558.SZ', 'P3_REGIME_ALIGN_TRIM_OVERWEIGHT', { quantity: 8200, priceMilli: 738 }),
+    buyAction('P3-BUY-CHASE', '510300.SH', 1000, 4000),
+    buyAction('P3-BUY-QDII', '159920.SZ', 1000, 1260),
+    sellAction('P3-REGIME-ALIGN-SELL-600001.SH', '600001.SH', 'P3_REGIME_ALIGN_CLEAR_NON_TARGET', { quantity: 500, priceMilli: 10_000 }),
+    sellAction('P1-MA20-EXIT-600001.SH', '600001.SH', 'P1_MA20_EXIT', { quantity: 500, priceMilli: 10_000 }),
+  ];
+  writePlanBrief(briefDir, actions);
+
+  const quotes = anchorQuotes();
+  quotes.set('600001.SH', quoteRow({ ts_code: '600001.SH', name: '样本主板股', close: 10.0, pre_close: 10.0, pct_chg: 0 }));
+  quotes.set('159558.SZ', quoteRow({ ts_code: '159558.SZ', name: '半导体设备ETF', close: 0.738, pre_close: 0.740, pct_chg: -0.27 }));
+  quotes.set('510300.SH', quoteRow({ ts_code: '510300.SH', name: '沪深300ETF', close: 4.12, pre_close: 4.0, pct_chg: 3.0 }));
+  quotes.set('159920.SZ', quoteRow({ ts_code: '159920.SZ', name: '恒生ETF', close: 1.30, pre_close: 1.26, pct_chg: 3.17 }));
+
+  const res = await runMidday({ portfolioDb, marketDb, briefDir, quotes });
+  assert.equal(res.planned_actions_source, 'execution_plan');
+  assert.equal(res.planned_actions_total_count, 6);
+  assert.equal(res.planned_actions_check.length, 6, '第 4～6 条计划动作必须全部进入核对，不得静默丢腿');
+  assert.deepEqual(res.planned_actions_check.map(a => a.code), actions.map(a => a.code));
+  // 第 4～6 条（first_section 截断之外）同样被完整核验。
+  assert.equal(res.planned_actions_check[3].legs[0].ts_code, '159920.SZ');
+  assert.equal(res.planned_actions_check[3].legs[0].execution_check, 'BLOCKED_ETF_PREMIUM_OR_STALE_NAV');
+  assert.equal(res.planned_actions_check[4].legs[0].ts_code, '600001.SH');
+  assert.equal(res.planned_actions_check[4].legs[0].sell_suspend_mode, 'PORTFOLIO_THRUST_HOLD_UNTIL_CLOSE');
+  assert.equal(res.planned_actions_check[5].legs[0].sell_suspend_mode, 'INSTRUMENT_RECLAIM_MA20');
+
+  // 旧日报无 execution_plan：退回 first_section 并如实标注来源。
+  writePlanBrief(briefDir, actions, { executionPlan: false });
+  const fallback = await runMidday({ portfolioDb, marketDb, briefDir, quotes });
+  assert.equal(fallback.planned_actions_source, 'first_section_fallback');
+  assert.equal(fallback.planned_actions_total_count, 3);
+  assert.equal(fallback.planned_actions_check.length, 3);
+
+  // 完全没有计划动作区块：来源必须显式为 none。
+  writePlanBrief(briefDir, [], { executionPlan: false, firstSection: false });
+  const none = await runMidday({ portfolioDb, marketDb, briefDir, quotes });
+  assert.equal(none.planned_actions_source, 'none');
+  assert.equal(none.planned_actions_total_count, 0);
+});
+
+test('RC-2: 跨锚涨幅/量能错配绝不拼成同锚放量突刺', async t => {
+  const { marketDb, portfolioDb, briefDir } = setupFixture(t);
+  writePlanBrief(briefDir, [
+    sellAction('P3-REGIME-ALIGN-SELL-600001.SH', '600001.SH', 'P3_REGIME_ALIGN_CLEAR_NON_TARGET', { priceMilli: 10_000 }),
+  ]);
+  // 沪深300 +2.2% 但缩量 0.95x；创业板 -2.5% 但放量 1.60x；中证500 +0.5% / 0.90x。
+  const quotes = anchorQuoteSet({
+    hs300Pct: 2.2,
+    hs300Amount: 26_125_000,
+    csi500Pct: 0.5,
+    csi500Amount: 19_800_000,
+    chinextPct: -2.5,
+    chinextAmount: 26_400_000,
+  });
+  // 标的已收复 MA20（10.20 >= 10.00）：唯一能阻止误暂停的就是“同锚相干”判定。
+  quotes.set('600001.SH', quoteRow({ ts_code: '600001.SH', name: '样本主板股', open: 10.10, close: 10.20, pre_close: 10.0, pct_chg: 2.0 }));
+
+  const res = await runMidday({ portfolioDb, marketDb, briefDir, quotes });
+  const leg = res.planned_actions_check[0].legs[0];
+  assert.equal(res.anchor_thrust.triggered, false);
+  assert.equal(res.anchor_thrust.qualifying_anchor_code, null);
+  assert.equal(leg.anchor_thrust.triggered, false);
+  assert.equal(leg.anchor_thrust.qualifying_anchor_code, null);
+  assert.equal(leg.anchor_max_gain_pct, null, '不得用沪深300涨幅拼创业板量能');
+  assert.equal(leg.anchor_max_vol_pace, null);
+  assert.deepEqual(
+    leg.anchor_thrust.strongest_coherent_pair,
+    { ts_code: '000300.SH', pct_chg: 2.2, midday_volume_pace_ratio: 0.95 },
+    '诊断只能暴露单锚完整观测',
+  );
+  assert.equal(leg.execution_check, 'SELL_CHECK_ORDER');
+  assert.equal(leg.suspend_sell_on_thrust_reversal, false);
+});
+
+test('RC-3: 11·27 真实反包形态——P3 组合收敛暂缓、P1_MA20_EXIT 仍核对、硬止损护栏为 null', async t => {
+  const { marketDb, portfolioDb, briefDir } = setupFixture(t);
+  seed159558Ma20(marketDb, 0.787);
+  writePlanBrief(briefDir, [
+    sellAction('P3-REGIME-ALIGN-CLEAR-159558.SZ', '159558.SZ', 'P3_REGIME_ALIGN_CLEAR_NON_TARGET', { quantity: 10000, priceMilli: 770 }),
+    sellAction('P1-MA20-EXIT-159558.SZ', '159558.SZ', 'P1_MA20_EXIT', { quantity: 10000, priceMilli: 770 }),
+    sellAction('P1-HARD-STOP-159558.SZ', '159558.SZ', 'P1_HARD_STOP_8PCT', { quantity: 10000, priceMilli: 770 }),
+    sellAction('MERGED-P3-P1-159558.SZ', '159558.SZ', 'P3_REGIME_ALIGN_TRIM_OVERWEIGHT+P1_MA20_EXIT', { quantity: 10000, priceMilli: 770 }),
+  ]);
+  const quotes = realShapeThrustAnchors();
+  // 昨收 0.720、MA20 0.787（偏离 -8.5%）；开盘 0.725、现价 0.770（+6.94% 真阳线，尚未收复 MA20）。
+  quotes.set('159558.SZ', quoteRow({
+    ts_code: '159558.SZ', name: '半导体设备ETF', open: 0.725, high: 0.775, low: 0.724,
+    close: 0.770, pre_close: 0.720, pct_chg: 6.94,
+  }));
+
+  const res = await runMidday({ portfolioDb, marketDb, briefDir, quotes });
+  const [p3, ma20Exit, hardStop, merged] = res.planned_actions_check.map(act => act.legs[0]);
+
+  assert.equal(res.anchor_thrust.triggered, true);
+  assert.equal(res.anchor_thrust.qualifying_anchor_code, '000300.SH');
+  assert.equal(res.anchor_thrust.qualifying_anchor_gain_pct, 2.6);
+  assert.equal(res.anchor_thrust.qualifying_anchor_vol_pace, 1.45);
+
+  // P3 组合/非目标收敛：低于 MA20 但日内真阳线反攻 => 暂缓 13:00 卖出，留待尾盘重算。
+  assert.equal(p3.sell_suspend_mode, 'PORTFOLIO_THRUST_HOLD_UNTIL_CLOSE');
+  assert.equal(p3.reclaim_ma20, false);
+  assert.equal(p3.instrument_counterattack_ok, true);
+  assert.equal(p3.execution_check, 'SUSPEND_SELL_ON_THRUST_REVERSAL');
+  assert.equal(p3.suspend_sell_on_thrust_reversal, true);
+  assert.match(p3.suspend_reason_zh, /13:00/);
+  assert.match(p3.suspend_reason_zh, /14:45–15:00/);
+  assert.match(p3.suspend_reason_zh, /M2_BREADTH_THRUST/);
+
+  // 标的趋势破位：同一价格未收复 MA20，仍按原计划核对（不享受组合缓卖豁免）。
+  assert.equal(ma20Exit.sell_suspend_mode, 'INSTRUMENT_RECLAIM_MA20');
+  assert.equal(ma20Exit.execution_check, 'SELL_CHECK_ORDER');
+
+  // 纪律红线：硬止损永不挂起，且护栏必须为 null。
+  assert.equal(hardStop.execution_guard, null);
+  assert.equal(hardStop.execution_check, 'SELL_CHECK_ORDER');
+  assert.equal(hardStop.suspend_sell_on_thrust_reversal, false);
+
+  // 合并腿同时含 P3 与 P1_MA20_EXIT：更严格的 INSTRUMENT 语义胜出。
+  assert.equal(merged.sell_suspend_mode, 'INSTRUMENT_RECLAIM_MA20');
+  assert.equal(merged.execution_check, 'SELL_CHECK_ORDER');
+});
+
+test('RC-3: 标的逆势走弱/假阳/高开低走时 P3 卖出不得盲目豁免', async t => {
+  const { marketDb, portfolioDb, briefDir } = setupFixture(t);
+  seed159558Ma20(marketDb, 0.787);
+  writePlanBrief(briefDir, [
+    sellAction('P3-REGIME-ALIGN-CLEAR-159558.SZ', '159558.SZ', 'P3_REGIME_ALIGN_CLEAR_NON_TARGET', { quantity: 10000, priceMilli: 770 }),
+  ]);
+
+  const runWithInstrument = async instrumentQuote => {
+    const quotes = realShapeThrustAnchors();
+    quotes.set('159558.SZ', quoteRow({ ts_code: '159558.SZ', name: '半导体设备ETF', ...instrumentQuote }));
+    return runMidday({ portfolioDb, marketDb, briefDir, quotes });
+  };
+
+  // (a) 逆势走弱：现价 0.715 低于昨收 0.720（虽有同锚放量突刺，标的未确认反攻）。
+  const weak = await runWithInstrument({ open: 0.712, close: 0.715, pre_close: 0.720, pct_chg: -0.69 });
+  assert.equal(weak.anchor_thrust.triggered, true);
+  assert.equal(weak.planned_actions_check[0].legs[0].instrument_counterattack_ok, false);
+  assert.equal(weak.planned_actions_check[0].legs[0].execution_check, 'SELL_CHECK_ORDER');
+
+  // (b) 高开低走收阴：open 0.760 -> live 0.740，涨幅 +2.78% 但现价低于开盘 => 假阳不豁免。
+  const highOpenLowClose = await runWithInstrument({ open: 0.760, close: 0.740, pre_close: 0.720, pct_chg: 2.78 });
+  assert.equal(highOpenLowClose.planned_actions_check[0].legs[0].instrument_counterattack_ok, false);
+  assert.equal(highOpenLowClose.planned_actions_check[0].legs[0].execution_check, 'SELL_CHECK_ORDER');
+
+  // (c) 明显下跌：-2.78%。
+  const falling = await runWithInstrument({ open: 0.722, close: 0.700, pre_close: 0.720, pct_chg: -2.78 });
+  assert.equal(falling.planned_actions_check[0].legs[0].instrument_counterattack_ok, false);
+  assert.equal(falling.planned_actions_check[0].legs[0].execution_check, 'SELL_CHECK_ORDER');
+});
+
+test('RC-3: 旧版持久化 execution_guard（无 mode / min_intraday_rebound_pct）向后兼容为组合语义与 2.5%', async t => {
+  const { marketDb, portfolioDb, briefDir } = setupFixture(t);
+  seed159558Ma20(marketDb, 0.787);
+  writePlanBrief(briefDir, [
+    sellAction('P3-REGIME-ALIGN-TRIM-159558.SZ', '159558.SZ', 'P3_REGIME_ALIGN_TRIM_OVERWEIGHT', {
+      quantity: 10000,
+      priceMilli: 770,
+      executionGuard: {
+        sell: { suspend_sell_on_reclaim: { enabled: true, reclaim_ma20: true, anchor_min_gain_pct: 2.0, anchor_min_vol_pace: 1.3 } },
+      },
+    }),
+  ]);
+  const quotes = realShapeThrustAnchors();
+  quotes.set('159558.SZ', quoteRow({
+    ts_code: '159558.SZ', name: '半导体设备ETF', open: 0.725, high: 0.775, low: 0.724,
+    close: 0.770, pre_close: 0.720, pct_chg: 6.94,
+  }));
+
+  const res = await runMidday({ portfolioDb, marketDb, briefDir, quotes });
+  const guard = res.planned_actions_check[0].legs[0].execution_guard.sell.suspend_sell_on_reclaim;
+  assert.equal(guard.mode, 'PORTFOLIO_THRUST_HOLD_UNTIL_CLOSE');
+  assert.equal(guard.min_intraday_rebound_pct, 2.5);
+  assert.equal(res.planned_actions_check[0].legs[0].execution_check, 'SUSPEND_SELL_ON_THRUST_REVERSAL');
+});
