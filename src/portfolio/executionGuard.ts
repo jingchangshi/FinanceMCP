@@ -7,12 +7,24 @@
  *
  * - 买入腿：参考价上方最大追价 +2.0%、跨境/场内 ETF 实时溢价上限 +2.5%、
  *   净值滞后上限 3 个交易日；
- * - 防御/收敛卖出腿（回撤压降、目标对齐、均线离场）：`suspend_sell_on_reclaim`
- *   —— 标的盘中收复 20 日线，且大盘双锚盘中涨幅与量能节奏同时达到推力阈值时，
- *   暂停卖出并等待 14:45–15:00 收盘确认，避免午间诱空误操作。
+ * - 卖出腿按原因码的经济语义正交拆分（不再一刀切要求收复 MA20）：
+ *   1. `DISCIPLINE_HARD_LINE`（P1_HARD_STOP_8PCT / P0_CIRCUIT_BREAKER*）：
+ *      永不暂停，返回 `null`；
+ *   2. `INSTRUMENT_TREND_EXIT`（P1_MA20_EXIT / P1_TRAILING_MA20_STOP）：
+ *      标的自身趋势破位离场，仅当同锚相干放量突刺且标的盘中收复 MA20
+ *      （`live >= ma20`）时才暂缓；
+ *   3. `PORTFOLIO_THRUST_HOLD_UNTIL_CLOSE`（P0_DRAWDOWN_GRADUAL_CAP /
+ *      P3_REGIME_ALIGN_TRIM_OVERWEIGHT / P3_REGIME_ALIGN_CLEAR_NON_TARGET）：
+ *      组合预算上限或非目标清退，非标的自身破位；当同锚相干放量突刺成立且
+ *      标的确认日内真反攻（收复 MA20 或“涨幅 >= 2.5% 且现价 >= 开盘且高于昨收”）
+ *      时暂缓 13:00 卖出，留待 14:45–15:00 尾盘与盘后 M2_BREADTH_THRUST
+ *      状态机重算确认。
+ *
+ * 推力判定必须是“同锚相干”：同一个指数锚点的涨幅与量能节奏必须成对达标，
+ * 绝不把 A 指数的缩量上涨与 B 指数的放量下跌拼成“放量上攻”。
  *
  * 所有阈值都随计划腿持久化到日报（`execution_guard`），午间检查直接消费，
- * 不再在多个文件里各写一套 magic number。缺少护栏字段的 v3.4.1 旧日报由
+ * 不再在多个文件里各写一套 magic number。缺少护栏字段的旧日报由
  * `executionGuardForLeg` 按方向与原因码回退缺省值，保证向后兼容。
  */
 
@@ -25,13 +37,21 @@ export interface BuyExecutionGuard {
   max_nav_lag_trade_days: number;
 }
 
+export type SellSuspendMode =
+  | 'INSTRUMENT_RECLAIM_MA20'
+  | 'PORTFOLIO_THRUST_HOLD_UNTIL_CLOSE';
+
 export interface SuspendSellOnReclaimGuard {
   enabled: boolean;
-  /** 是否要求标的盘中收复 20 日线。 */
+  /** 暂停语义（正交）：标的趋势破位 vs 组合预算/非目标收敛。 */
+  mode: SellSuspendMode;
+  /** 旧版兼容字段：显式 false 时整条暂停护栏视为未启用（保持旧行为）。 */
   reclaim_ma20: boolean;
-  /** 大盘双锚盘中最大涨幅阈值（%）。 */
+  /** PORTFOLIO 模式下未收复 MA20 时，要求标的日内真阳线反攻的最小涨幅（%）。 */
+  min_intraday_rebound_pct: number;
+  /** 同锚相干放量突刺的涨幅阈值（%）。 */
   anchor_min_gain_pct: number;
-  /** 大盘双锚盘中最大量能节奏阈值（预估全天成交额 / 20 日均额，倍）。 */
+  /** 同锚相干放量突刺的量能节奏阈值（预估全天成交额 / 20 日均额，倍）。 */
   anchor_min_vol_pace: number;
 }
 
@@ -44,6 +64,33 @@ export interface OrderExecutionGuard {
   sell?: SellExecutionGuard;
 }
 
+/** 同锚相干突刺的原始观测：涨幅与量能节奏必须来自同一个锚点。 */
+export interface AnchorIntradaySample {
+  ts_code: string;
+  name?: string;
+  pct_chg: number | null;
+  midday_volume_pace_ratio: number | null;
+}
+
+export interface CoherentAnchorThrustSummary {
+  triggered: boolean;
+  /** 同时满足涨幅与量能节奏阈值的领涨锚点代码；未触发时为 null。 */
+  qualifying_anchor_code: string | null;
+  qualifying_anchor_gain_pct: number | null;
+  qualifying_anchor_vol_pace: number | null;
+  /** 诊断展示保留：各锚点中具有完整涨跌+量能的最大单锚观测。 */
+  strongest_coherent_pair: {
+    ts_code: string;
+    pct_chg: number;
+    midday_volume_pace_ratio: number;
+  } | null;
+}
+
+export interface CoherentAnchorThrustThresholds {
+  minGainPct: number;
+  minVolPace: number;
+}
+
 /** v3.4.1 签发基线：买入防追高 +2.0%、跨境溢价 +2.5%、净值滞后 3 个交易日。 */
 export const DEFAULT_BUY_EXECUTION_GUARD: Readonly<BuyExecutionGuard> = Object.freeze({
   max_ref_gap_pct: 2.0,
@@ -51,21 +98,32 @@ export const DEFAULT_BUY_EXECUTION_GUARD: Readonly<BuyExecutionGuard> = Object.f
   max_nav_lag_trade_days: 3,
 });
 
-/** v3.4.1 签发基线：双锚推力反转阈值（涨幅 2.0%、量能节奏 1.30 倍）。 */
+/** v3.4.1 签发基线：同锚推力反转阈值（涨幅 2.0%、量能节奏 1.30 倍、真阳线 2.5%）。 */
 export const DEFAULT_SUSPEND_SELL_ON_RECLAIM: Readonly<SuspendSellOnReclaimGuard> = Object.freeze({
   enabled: true,
+  mode: 'PORTFOLIO_THRUST_HOLD_UNTIL_CLOSE',
   reclaim_ma20: true,
+  min_intraday_rebound_pct: 2.5,
   anchor_min_gain_pct: 2.0,
   anchor_min_vol_pace: 1.30,
 });
 
-/** 防御性/收敛型卖出原因码：只对这些卖出做“推力反转暂停”，硬止损与熔断清零不豁免。 */
-export const DEFENSIVE_CONVERGENCE_SELL_REASON_CODES: readonly string[] = Object.freeze([
+/** 纪律红线类：硬止损与 L2 熔断清零永不因盘中反抽暂停。 */
+export const DISCIPLINE_HARD_LINE_SELL_REASON_CODES: readonly string[] = Object.freeze([
+  'P1_HARD_STOP_8PCT',
+]);
+
+/** 标的趋势破位类：昨收跌破 MA20 / 移动止损，只在标的盘中真正收复 MA20 时暂缓。 */
+export const INSTRUMENT_TREND_EXIT_SELL_REASON_CODES: readonly string[] = Object.freeze([
+  'P1_MA20_EXIT',
+  'P1_TRAILING_MA20_STOP',
+]);
+
+/** 组合预算/非目标收敛类：源于静态仓位上限或非目标清退，而非标的自身破位。 */
+export const PORTFOLIO_THRUST_HOLD_SELL_REASON_CODES: readonly string[] = Object.freeze([
   'P0_DRAWDOWN_GRADUAL_CAP',
   'P3_REGIME_ALIGN_TRIM_OVERWEIGHT',
   'P3_REGIME_ALIGN_CLEAR_NON_TARGET',
-  'P1_MA20_EXIT',
-  'P1_TRAILING_MA20_STOP',
 ]);
 
 /**
@@ -73,7 +131,43 @@ export const DEFENSIVE_CONVERGENCE_SELL_REASON_CODES: readonly string[] = Object
  * 合并腿只要包含任一此类原因码，整条腿都不得套用暂停护栏。
  */
 export function isDisciplineOnlySellReasonCode(reasonCode: string): boolean {
-  return reasonCode === 'P1_HARD_STOP_8PCT' || reasonCode.startsWith('P0_CIRCUIT_BREAKER');
+  return DISCIPLINE_HARD_LINE_SELL_REASON_CODES.includes(reasonCode)
+    || reasonCode.startsWith('P0_CIRCUIT_BREAKER');
+}
+
+/**
+ * 同锚相干放量突刺评估：必须存在同一个锚点同时满足涨幅与量能节奏阈值。
+ * 数据缺失（任一字段为 null/非有限数）的锚点不参与判定；绝不跨锚拼凑。
+ */
+export function evaluateCoherentAnchorThrust(
+  anchors: readonly AnchorIntradaySample[],
+  thresholds: CoherentAnchorThrustThresholds,
+): CoherentAnchorThrustSummary {
+  let strongest: CoherentAnchorThrustSummary['strongest_coherent_pair'] = null;
+  let qualifying: CoherentAnchorThrustSummary['strongest_coherent_pair'] = null;
+  for (const anchor of anchors) {
+    const gain = numberOrNull(anchor.pct_chg);
+    const pace = numberOrNull(anchor.midday_volume_pace_ratio);
+    if (gain === null || pace === null) continue;
+    const pair = { ts_code: anchor.ts_code, pct_chg: gain, midday_volume_pace_ratio: pace };
+    if (!strongest || pair.pct_chg > strongest.pct_chg
+      || (pair.pct_chg === strongest.pct_chg && pair.midday_volume_pace_ratio > strongest.midday_volume_pace_ratio)) {
+      strongest = pair;
+    }
+    if (gain >= thresholds.minGainPct && pace >= thresholds.minVolPace) {
+      if (!qualifying || gain > qualifying.pct_chg
+        || (gain === qualifying.pct_chg && pace > qualifying.midday_volume_pace_ratio)) {
+        qualifying = pair;
+      }
+    }
+  }
+  return {
+    triggered: qualifying !== null,
+    qualifying_anchor_code: qualifying?.ts_code ?? null,
+    qualifying_anchor_gain_pct: qualifying?.pct_chg ?? null,
+    qualifying_anchor_vol_pace: qualifying?.midday_volume_pace_ratio ?? null,
+    strongest_coherent_pair: strongest,
+  };
 }
 
 export function buyExecutionGuard(overrides: Partial<BuyExecutionGuard> = {}): BuyExecutionGuard {
@@ -86,18 +180,48 @@ export function suspendSellOnReclaimGuard(
   return { ...DEFAULT_SUSPEND_SELL_ON_RECLAIM, ...overrides };
 }
 
+function splitSellReasonCodes(reasonCodes: readonly string[]): string[] {
+  return reasonCodes
+    .flatMap(code => String(code ?? '').split('+'))
+    .map(code => code.trim())
+    .filter(Boolean);
+}
+
+/**
+ * 按原因码经济语义推导暂停模式：
+ * - 含纪律红线码 → null（整条腿永不暂停）；
+ * - 含标的趋势破位码 → INSTRUMENT_RECLAIM_MA20（合并腿同时含 P3 时以更严格者为准）；
+ * - 仅含组合预算/非目标收敛码 → PORTFOLIO_THRUST_HOLD_UNTIL_CLOSE；
+ * - 其余非防御卖出 → null。
+ */
+export function sellSuspendModeForReasonCodes(reasonCodes: readonly string[]): SellSuspendMode | null {
+  const codes = splitSellReasonCodes(reasonCodes);
+  if (codes.some(isDisciplineOnlySellReasonCode)) return null;
+  if (codes.some(code => INSTRUMENT_TREND_EXIT_SELL_REASON_CODES.includes(code))) {
+    return 'INSTRUMENT_RECLAIM_MA20';
+  }
+  if (codes.some(code => PORTFOLIO_THRUST_HOLD_SELL_REASON_CODES.includes(code))) {
+    return 'PORTFOLIO_THRUST_HOLD_UNTIL_CLOSE';
+  }
+  return null;
+}
+
+const SELL_SUSPEND_MODE_STRICTNESS: Readonly<Record<SellSuspendMode, number>> = Object.freeze({
+  PORTFOLIO_THRUST_HOLD_UNTIL_CLOSE: 1,
+  INSTRUMENT_RECLAIM_MA20: 2,
+});
+
+/** 合并腿/持久化护栏与原因码冲突时取更严格的暂停模式。 */
+export function stricterSellSuspendMode(a: SellSuspendMode, b: SellSuspendMode): SellSuspendMode {
+  return SELL_SUSPEND_MODE_STRICTNESS[a] >= SELL_SUSPEND_MODE_STRICTNESS[b] ? a : b;
+}
+
 /** 防御/收敛卖出腿的标准护栏；非防御卖出（含硬止损与熔断清零）返回 null。 */
 export function sellExecutionGuardForReasonCodes(
   reasonCodes: readonly string[],
 ): SellExecutionGuard | null {
-  const codes = reasonCodes
-    .flatMap(code => String(code ?? '').split('+'))
-    .map(code => code.trim())
-    .filter(Boolean);
-  // 纪律优先：合并腿只要含硬止损/熔断清零，就整条腿不暂停。
-  if (codes.some(isDisciplineOnlySellReasonCode)) return null;
-  const defensive = codes.some(code => DEFENSIVE_CONVERGENCE_SELL_REASON_CODES.includes(code));
-  return defensive ? { suspend_sell_on_reclaim: suspendSellOnReclaimGuard() } : null;
+  const mode = sellSuspendModeForReasonCodes(reasonCodes);
+  return mode ? { suspend_sell_on_reclaim: suspendSellOnReclaimGuard({ mode }) } : null;
 }
 
 export function sellExecutionGuardForReasonCode(reasonCode: string | null | undefined): SellExecutionGuard | null {
@@ -107,6 +231,11 @@ export function sellExecutionGuardForReasonCode(reasonCode: string | null | unde
 /**
  * 读取并校验日报腿上的 `execution_guard`（容忍旧 JSON / 非法值）。
  * 返回 null 表示没有可用护栏，调用方再按方向与原因码回退缺省值。
+ *
+ * 向后兼容：旧版持久化 JSON 没有 `mode` / `min_intraday_rebound_pct` 时，
+ * 缺省按组合预算/非目标语义（PORTFOLIO_THRUST_HOLD_UNTIL_CLOSE）与 2.5% 处理；
+ * 无法识别的 `mode` 字符串收敛到更严格的 INSTRUMENT_RECLAIM_MA20，防止畸形
+ * 护栏放松卖出纪律。
  */
 export function normalizeExecutionGuard(raw: unknown): OrderExecutionGuard | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -132,12 +261,16 @@ export function normalizeExecutionGuard(raw: unknown): OrderExecutionGuard | nul
     const reclaim = s.suspend_sell_on_reclaim;
     if (reclaim && typeof reclaim === 'object') {
       const r = reclaim as Record<string, unknown>;
+      const mode = parsePersistedSellSuspendMode(r.mode);
+      const minRebound = numberOrNull(r.min_intraday_rebound_pct);
       const minGain = numberOrNull(r.anchor_min_gain_pct);
       const minPace = numberOrNull(r.anchor_min_vol_pace);
       out.sell = {
         suspend_sell_on_reclaim: suspendSellOnReclaimGuard({
           enabled: r.enabled !== false,
+          ...(mode !== null ? { mode } : {}),
           reclaim_ma20: r.reclaim_ma20 !== false,
+          ...(minRebound !== null ? { min_intraday_rebound_pct: minRebound } : {}),
           ...(minGain !== null ? { anchor_min_gain_pct: minGain } : {}),
           ...(minPace !== null ? { anchor_min_vol_pace: minPace } : {}),
         }),
@@ -149,6 +282,15 @@ export function normalizeExecutionGuard(raw: unknown): OrderExecutionGuard | nul
   return out.buy || out.sell ? out : null;
 }
 
+function parsePersistedSellSuspendMode(value: unknown): SellSuspendMode | null {
+  if (value === null || value === undefined) return null;
+  const raw = String(value).trim();
+  if (!raw) return null;
+  if (raw === 'PORTFOLIO_THRUST_HOLD_UNTIL_CLOSE') return 'PORTFOLIO_THRUST_HOLD_UNTIL_CLOSE';
+  // 包括未识别的历史/未来枚举值：一律收敛到更严格的标的收复 MA20 语义。
+  return 'INSTRUMENT_RECLAIM_MA20';
+}
+
 export interface LegGuardHints {
   side: 'SELL' | 'BUY';
   reason?: string | null;
@@ -158,16 +300,32 @@ export interface LegGuardHints {
 /**
  * 计划腿生效护栏：
  * 1. 卖出腿若含硬止损/熔断清零原因码，一律不声明暂停护栏（纪律优先，即使旧数据误带）；
- * 2. 优先使用日报持久化的 `execution_guard`；
+ * 2. 优先使用日报持久化的 `execution_guard`；若原因码语义更严格（如合并腿含
+ *    P1_MA20_EXIT），收敛到更严格的暂停模式，绝不放宽卖出纪律；
  * 3. 缺失时，买入腿套用缺省买入护栏；
- * 4. 缺失时，防御/收敛卖出原因码套用缺省“推力反转暂停”护栏；
+ * 4. 缺失时，防御/收敛卖出原因码按经济语义套用缺省护栏；
  * 5. 其余（熔断清零、状态机减仓、国债融资）不暂停。
  */
 export function executionGuardForLeg(leg: LegGuardHints): OrderExecutionGuard | null {
-  const codes = String(leg.reason ?? '').split('+').map(code => code.trim()).filter(Boolean);
+  const codes = splitSellReasonCodes([leg.reason ?? '']);
   if (leg.side === 'SELL' && codes.some(isDisciplineOnlySellReasonCode)) return null;
+  const derivedMode = leg.side === 'SELL' ? sellSuspendModeForReasonCodes(codes) : null;
   const normalized = normalizeExecutionGuard(leg.execution_guard);
-  if (normalized) return normalized;
+  if (normalized) {
+    const persisted = normalized.sell?.suspend_sell_on_reclaim;
+    if (derivedMode && persisted) {
+      return {
+        ...normalized,
+        sell: {
+          suspend_sell_on_reclaim: {
+            ...persisted,
+            mode: stricterSellSuspendMode(persisted.mode, derivedMode),
+          },
+        },
+      };
+    }
+    return normalized;
+  }
   if (leg.side === 'BUY') return { buy: buyExecutionGuard() };
   const sell = sellExecutionGuardForReasonCodes(codes);
   return sell ? { sell } : null;
@@ -236,68 +394,96 @@ export interface SuspendSellGuardInput {
   livePriceCny: number | null;
   /** 标的最近收盘口径 20 日均线（元）。 */
   ma20Cny: number | null;
-  /** 大盘双锚盘中最大涨幅（%）。 */
-  anchorMaxGainPct: number | null;
-  /** 大盘双锚盘中最大量能节奏（预估全天成交额 / 20 日均额，倍）。 */
-  anchorMaxVolPace: number | null;
+  /** 标的今日开盘价（元）；缺失时不认定日内强势反攻。 */
+  openCny?: number | null;
+  /** 标的昨收价（元）。 */
+  preCloseCny?: number | null;
+  /** 标的日内涨跌幅（%）。 */
+  instrumentPctChg?: number | null;
+  /** 大盘锚点盘中样本；同一锚点的涨幅与量能节奏必须成对达标。 */
+  anchors?: readonly AnchorIntradaySample[];
   guard?: SellExecutionGuard | null;
 }
 
 export interface SuspendSellGuardResult {
   status: SellExecutionCheckStatus;
   suspended: boolean;
+  /** 生效的暂停语义；未声明护栏时为 null。 */
+  mode: SellSuspendMode | null;
+  /** 标的是否盘中收复 20 日线（事实口径）。 */
   reclaim_ma20: boolean;
-  anchor_gain_ok: boolean;
-  anchor_volume_pace_ok: boolean;
-  anchor_max_gain_pct: number | null;
-  anchor_max_vol_pace: number | null;
+  /** 标的是否确认日内真反攻（收复 MA20 或强势真阳线反攻）。 */
+  instrument_counterattack_ok: boolean;
+  /** 同锚相干突刺评估（含诊断用的最强单锚完整观测）。 */
+  anchor_thrust: CoherentAnchorThrustSummary;
   /** 中文执行提示；未暂停时为 null。 */
   instruction_zh: string | null;
 }
 
 /**
- * 防御/收敛卖出腿的推力反转暂停判定：
- * 标的收复 20 日线 且 双锚涨幅达到阈值 且 双锚量能节奏达到阈值 → 暂停卖出。
- * 量能数据缺失时不做暂停（不臆造盘中推力），直接按原计划核对。
+ * 防御/收敛卖出腿的同锚推力反转暂停判定（按原因码经济语义正交）：
+ * - INSTRUMENT_RECLAIM_MA20：同锚相干放量突刺 且 标的盘中收复 MA20；
+ * - PORTFOLIO_THRUST_HOLD_UNTIL_CLOSE：同锚相干放量突刺 且 标的确认日内真反攻
+ *   （收复 MA20，或日内涨幅 >= 2.5% 的真阳线：现价 >= 开盘且高于昨收）。
+ * 未触发/数据缺失一律按原计划核对，绝不跨锚拼凑或盲目豁免。
  */
 export function evaluateSuspendSellGuard(input: SuspendSellGuardInput): SuspendSellGuardResult {
   const guard = input.guard?.suspend_sell_on_reclaim ?? null;
-  const live = input.livePriceCny;
-  const ma20 = input.ma20Cny;
-  const reclaim = Boolean(
-    guard?.enabled
-    && guard.reclaim_ma20
-    && live !== null && live > 0
-    && ma20 !== null && ma20 > 0
-    && live >= ma20,
+  const active = Boolean(guard?.enabled && guard.reclaim_ma20);
+  const live = positiveOrNull(input.livePriceCny);
+  const ma20 = positiveOrNull(input.ma20Cny);
+  const open = positiveOrNull(input.openCny);
+  const preClose = positiveOrNull(input.preCloseCny);
+  const pctChg = numberOrNull(input.instrumentPctChg);
+
+  const anchorThrust = evaluateCoherentAnchorThrust(input.anchors ?? [], {
+    minGainPct: guard?.anchor_min_gain_pct ?? DEFAULT_SUSPEND_SELL_ON_RECLAIM.anchor_min_gain_pct,
+    minVolPace: guard?.anchor_min_vol_pace ?? DEFAULT_SUSPEND_SELL_ON_RECLAIM.anchor_min_vol_pace,
+  });
+  const reclaim = Boolean(live !== null && ma20 !== null && live >= ma20);
+  const minReboundPct = guard?.min_intraday_rebound_pct
+    ?? DEFAULT_SUSPEND_SELL_ON_RECLAIM.min_intraday_rebound_pct;
+  const strongRally = Boolean(
+    live !== null && open !== null && preClose !== null && pctChg !== null
+    && pctChg >= minReboundPct
+    && live >= open
+    && live > preClose,
   );
-  const gainOk = Boolean(
-    guard?.enabled
-    && input.anchorMaxGainPct !== null
-    && input.anchorMaxGainPct >= guard.anchor_min_gain_pct,
+  const instrumentCounterattackOk = reclaim || strongRally;
+  const mode = guard?.mode ?? null;
+
+  const suspended = active && anchorThrust.triggered && (
+    mode === 'INSTRUMENT_RECLAIM_MA20' ? reclaim : instrumentCounterattackOk
   );
-  const paceOk = Boolean(
-    guard?.enabled
-    && input.anchorMaxVolPace !== null
-    && input.anchorMaxVolPace >= guard.anchor_min_vol_pace,
-  );
-  const suspended = Boolean(guard?.enabled) && reclaim && gainOk && paceOk;
-  const instruction = suspended
-    ? `盘中价 ${fmtPrice(live)} 元已收复 20 日线（${fmtPrice(ma20)} 元），大盘双锚盘中最大涨幅 ${input.anchorMaxGainPct?.toFixed(2)}%、`
-      + `量能节奏 ${input.anchorMaxVolPace?.toFixed(2)} 倍达推力反转阈值：防御性卖出暂缓，请等待 14:45–15:00 收盘确认后再执行，避免午间诱空卖在低点。`
-    : null;
+
+  let instruction: string | null = null;
+  if (suspended && guard && mode) {
+    const anchorCode = anchorThrust.qualifying_anchor_code ?? '—';
+    const gainText = fmtPct(anchorThrust.qualifying_anchor_gain_pct);
+    const paceText = fmtPace(anchorThrust.qualifying_anchor_vol_pace);
+    if (mode === 'INSTRUMENT_RECLAIM_MA20') {
+      instruction = `盘中价 ${fmtPrice(live)} 元已收复 20 日线（${fmtPrice(ma20)} 元），同锚 ${anchorCode} 盘中涨幅 ${gainText}、`
+        + `量能节奏 ${paceText}达放量突刺阈值：标的趋势离场卖单暂缓，请等待 14:45–15:00 收盘确认后再执行，避免午间诱空卖在低点。`;
+    } else {
+      const confirmText = reclaim
+        ? `已收复 20 日线（${fmtPrice(ma20)} 元）`
+        : `日内涨幅 ${fmtPct(pctChg)} 的真阳线反攻（现价 ${fmtPrice(live)} 元尚未收复 20 日线 ${fmtPrice(ma20)} 元）`;
+      instruction = `同锚 ${anchorCode} 盘中放量突刺（涨幅 ${gainText}、量能节奏 ${paceText}），且标的${confirmText}：`
+        + `组合预算/非目标收敛卖出暂缓 13:00 卖出，留待 14:45–15:00 尾盘与盘后 M2_BREADTH_THRUST 状态机重算确认，避免把筹码卖在反转起点。`;
+    }
+  }
+
   let status: SellExecutionCheckStatus;
-  if (live === null || !(live > 0)) status = 'QUOTE_MISSING';
+  if (live === null) status = 'QUOTE_MISSING';
   else if (suspended) status = 'SUSPEND_SELL_ON_THRUST_REVERSAL';
   else status = 'SELL_CHECK_ORDER';
   return {
     status,
     suspended,
+    mode,
     reclaim_ma20: reclaim,
-    anchor_gain_ok: gainOk,
-    anchor_volume_pace_ok: paceOk,
-    anchor_max_gain_pct: input.anchorMaxGainPct,
-    anchor_max_vol_pace: input.anchorMaxVolPace,
+    instrument_counterattack_ok: instrumentCounterattackOk,
+    anchor_thrust: anchorThrust,
     instruction_zh: instruction,
   };
 }
@@ -311,7 +497,21 @@ function numberOrNull(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
+function positiveOrNull(value: number | null | undefined): number | null {
+  return value !== null && value !== undefined && Number.isFinite(value) && value > 0 ? value : null;
+}
+
 function fmtPrice(value: number | null): string {
   if (value === null || !Number.isFinite(value)) return '—';
   return value.toFixed(3);
+}
+
+function fmtPct(value: number | null): string {
+  if (value === null || !Number.isFinite(value)) return '—';
+  return `${value >= 0 ? '+' : ''}${value.toFixed(2)}%`;
+}
+
+function fmtPace(value: number | null): string {
+  if (value === null || !Number.isFinite(value)) return '—';
+  return `${value.toFixed(2)} 倍`;
 }

@@ -11,9 +11,12 @@ import { openPortfolioDb, portfolioDbPath, portfolioEnabled, portfolioTableExist
 import {
   buyExecutionGuard,
   DEFAULT_BUY_EXECUTION_GUARD,
+  DEFAULT_SUSPEND_SELL_ON_RECLAIM,
   evaluateBuyExecutionGuard,
+  evaluateCoherentAnchorThrust,
   evaluateSuspendSellGuard,
   executionGuardForLeg,
+  type AnchorIntradaySample,
 } from './executionGuard.js';
 import {
   gradualDrawdownBuffers,
@@ -281,7 +284,17 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
   for (const pos of state.snapshot.positions) {
     if (pos.quantity > 0 && VALID_TS_CODE.test(pos.ts_code)) codeSet.add(pos.ts_code);
   }
-  const plannedActions: Array<Record<string, any>> = Array.isArray(brief?.first_section?.actions) ? brief.first_section.actions : [];
+  // RC-1：执行清单（execution_plan）是完整动作源；first_section 只是一页摘要（<=3 条），
+  // 绝不能拿截断摘要当作执行核对清单，否则第 4 条及之后的买卖腿会被静默丢弃。
+  const executionPlanActions: Array<Record<string, any>> | null = Array.isArray(brief?.execution_plan?.actions)
+    ? brief!.execution_plan.actions
+    : null;
+  const firstSectionActions: Array<Record<string, any>> | null = Array.isArray(brief?.first_section?.actions)
+    ? brief!.first_section.actions
+    : null;
+  const plannedActions: Array<Record<string, any>> = executionPlanActions ?? firstSectionActions ?? [];
+  const plannedActionsSource: 'execution_plan' | 'first_section_fallback' | 'none' =
+    executionPlanActions !== null ? 'execution_plan' : firstSectionActions !== null ? 'first_section_fallback' : 'none';
   for (const act of plannedActions) {
     for (const leg of Array.isArray(act?.legs) ? act.legs : []) {
       const c = String(leg?.ts_code ?? '').trim().toUpperCase();
@@ -370,15 +383,18 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
   const chinextPct = marketAnchors[2]?.pct_chg ?? null;
   const extremeCrashWarning = hs300Pct !== null && hs300Pct <= -3.5
     && ((csi500Pct !== null && csi500Pct <= -3.5) || (chinextPct !== null && chinextPct <= -3.5));
-  // 双锚推力反转的盘中代理：取三大锚盘中最大涨幅与最大量能节奏（数据缺失不回填）。
-  const anchorGainValues = marketAnchors
-    .map(anchor => anchor.pct_chg)
-    .filter((value): value is number => value !== null && Number.isFinite(value));
-  const anchorPaceValues = marketAnchors
-    .map(anchor => anchor.midday_volume_pace_ratio)
-    .filter((value): value is number => value !== null && Number.isFinite(value));
-  const anchorMaxGainPct = anchorGainValues.length > 0 ? Math.max(...anchorGainValues) : null;
-  const anchorMaxVolPace = anchorPaceValues.length > 0 ? Math.max(...anchorPaceValues) : null;
+  // RC-2：推力判定必须同锚相干（同一指数的涨幅与量能节奏成对达标），
+  // 绝不把 A 指数的缩量上涨与 B 指数的放量下跌拼成“放量上攻”。
+  const anchorSamples: AnchorIntradaySample[] = marketAnchors.map(anchor => ({
+    ts_code: anchor.ts_code,
+    name: anchor.name,
+    pct_chg: anchor.pct_chg,
+    midday_volume_pace_ratio: anchor.midday_volume_pace_ratio,
+  }));
+  const anchorThrust = evaluateCoherentAnchorThrust(anchorSamples, {
+    minGainPct: DEFAULT_SUSPEND_SELL_ON_RECLAIM.anchor_min_gain_pct,
+    minVolPace: DEFAULT_SUSPEND_SELL_ON_RECLAIM.anchor_min_vol_pace,
+  });
 
   // 2. 按最新市价重估账户资产
   const cashCents = summary.totals.cash_cents;
@@ -527,17 +543,26 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
           })
         : null;
       let sellMa20Cny: number | null = null;
+      let sellPreCloseCny: number | null = null;
+      let sellInstrumentPctChg: number | null = null;
+      let sellInstrumentCounterattackOk = false;
       const sellEval = side === 'SELL' && guard?.sell
         ? (() => {
             const eod = readEodRefMetrics(opts.marketDb, tsCode, clock.date_ymd, false);
             sellMa20Cny = eod.ma20_cny;
-            return evaluateSuspendSellGuard({
+            sellPreCloseCny = q?.pre_close ?? eod.last_close_cny;
+            sellInstrumentPctChg = q?.pct_chg ?? pctDiff(livePrice, sellPreCloseCny);
+            const evaluated = evaluateSuspendSellGuard({
               livePriceCny: livePrice,
               ma20Cny: eod.ma20_cny,
-              anchorMaxGainPct,
-              anchorMaxVolPace,
+              openCny: q?.open ?? null,
+              preCloseCny: sellPreCloseCny,
+              instrumentPctChg: sellInstrumentPctChg,
+              anchors: anchorSamples,
               guard: guard.sell,
             });
+            sellInstrumentCounterattackOk = evaluated.instrument_counterattack_ok;
+            return evaluated;
           })()
         : null;
 
@@ -574,9 +599,16 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
         ...(side === 'SELL'
           ? {
               ma20_cny: sellMa20Cny,
+              pre_close_cny: sellPreCloseCny,
+              instrument_pct_chg: sellInstrumentPctChg,
               reclaim_ma20: sellEval?.reclaim_ma20 ?? false,
-              anchor_max_gain_pct: sellEval?.anchor_max_gain_pct ?? anchorMaxGainPct,
-              anchor_max_vol_pace: sellEval?.anchor_max_vol_pace ?? anchorMaxVolPace,
+              instrument_counterattack_ok: sellInstrumentCounterattackOk,
+              sell_suspend_mode: sellEval?.mode ?? null,
+              anchor_thrust: sellEval?.anchor_thrust ?? anchorThrust,
+              // 旧字段名保留为“同锚合格观测”的诊断值：只有同一锚点涨幅+量能同时达标才非空，
+              // 绝不跨锚各取最大值拼凑。
+              anchor_max_gain_pct: (sellEval?.anchor_thrust ?? anchorThrust).qualifying_anchor_gain_pct,
+              anchor_max_vol_pace: (sellEval?.anchor_thrust ?? anchorThrust).qualifying_anchor_vol_pace,
               suspend_sell_on_thrust_reversal: sellEval?.suspended ?? false,
               suspend_reason_zh: sellEval?.instruction_zh ?? null,
             }
@@ -775,6 +807,7 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
     latest_brief_regime: brief?.v3_cockpit?.market_regime?.regime ?? null,
     latest_brief_regime_label_zh: brief?.v3_cockpit?.market_regime?.regime_label_zh ?? null,
     market_anchors: marketAnchors,
+    anchor_thrust: anchorThrust,
     extreme_crash_warning: extremeCrashWarning,
     live_account: {
       live_holdings_value_cents: liveHoldingsCents,
@@ -809,6 +842,8 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
       to_principal_return_needed_pct: toPrincipalReturnPct,
     },
     planned_actions_check: plannedActionsCheck,
+    planned_actions_source: plannedActionsSource,
+    planned_actions_total_count: plannedActions.length,
     holdings_check: holdingsCheck,
     cross_border_check: crossBorderCheck,
     extra_watch: extraWatch,
@@ -819,7 +854,7 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
         ? '11:30 午盘只是执行与风控检查窗口；MA20 离场线与 0.780 箱体支撑以 14:45–15:00 收盘确认为准，防止午间诱空误操作。'
         : '11:30 午盘只是执行与风控检查窗口；MA20 离场线与档位回撤检查均以 14:45–15:00 收盘确认为准，防止午间诱空误操作。',
       '拟买入标的实时涨超昨夜参考价 +2% 一律放弃追高；跨境 ETF 实时溢价 > +2.5% 或净值滞后 > 3 日一律拦截。',
-      '防御性卖出（回撤压降、目标对齐、均线离场）若盘中收复 20 日线且双锚放量推力反转，暂缓至 14:45–15:00 收盘确认，避免午间诱空卖在低点；硬止损与熔断清零不适用该暂停。',
+      '卖出缓卖按原因码语义正交：均线离场/移动止损仅在窄基同锚放量突刺且标的盘中收复 20 日线时暂缓；回撤压降与目标对齐/非目标清退在同锚放量突刺且标的确认日内真反攻（收复 20 日线或涨 >=2.5% 真阳线）时暂缓 13:00 卖出、留待 14:45–15:00 尾盘与盘后 M2_BREADTH_THRUST 重算；硬止损与熔断清零永不暂停。',
       policy.treat_wealth_as_cash_equivalent
         ? '理财/东财天天宝余额按 T+1 现金等价物并入可投资净值与高水位比较；闲置防御资金不再自动买入国债 ETF。'
         : '理财不计入可投资净值与高水位比较；防御闲置资金按策略蓄水池模式处理。',
