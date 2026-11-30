@@ -21,7 +21,7 @@ import { defaultTradeDate, runResearchSummaryCommand } from './researchCli.js';
 import { listConfiguredAccounts, resolveAccountId, resolveAccountSnapshot, resolveAccountState } from './accounts.js';
 import { evaluateAccountStatus } from './decision.js';
 import { buildDailyReport } from './dailyReport.js';
-import { buildDailyBrief, DAILY_BRIEF_SCHEMA, writeDailyBrief } from './dailyBrief.js';
+import { buildDailyBrief, DAILY_BRIEF_SCHEMA, dailyBriefPath, latestDailyBriefDate, writeDailyBrief } from './dailyBrief.js';
 import { renderDailyReport } from './reportRenderer.js';
 import { screenEtfCandidates } from '../ashare/etfUniverse.js';
 import { buildLayeredScreen } from '../ashare/layeredScreen.js';
@@ -127,8 +127,9 @@ ${RISK_POLICY_USAGE}
                                                        修改锚定价必须同时给出价格基准交易日
   portfolio-fvo <set|revoke|list> --account ID [--delta BPS] [--expires YYYYMMDD]
         [--created YYYYMMDD] [--invalidation JSON] [--thesis TEXT] [--overlay-id ID]
-        [--active-only] [--market-db PATH] [--db PATH]
-                                                       录入/撤销/查询 v3.4.0 纯标量前瞻主观叠加层（±1000bps，TTL <= 20 交易日）
+        [--active-only] [--market-db PATH] [--db PATH] [--no-refresh-brief]
+                                                       录入/撤销/查询 v3.4.0 纯标量前瞻主观叠加层（±1000bps，TTL <= 20 交易日）；
+                                                       set/revoke 成功后若已有最新日报简报缓存则原子重算刷新（--no-refresh-brief 跳过）
 
   收盘日报与研究候选（D1/C2/C6）：
   portfolio-daily-report --account ID [--date YYYYMMDD] [--snapshot ID] [--max-actions 0..3] [--format json|user|technical|both|brief] [--output PATH]
@@ -243,6 +244,39 @@ function loadSnapshot(db: DatabaseSync, id: string | undefined) {
   const snapshot = id ? readSnapshot(db, id) : latestSnapshot(db);
   if (!snapshot) throw new Error(id ? `账户快照 ${id} 不存在` : '账户库中没有任何快照，请先运行 portfolio-import');
   return snapshot;
+}
+
+/**
+ * FVO 录入/撤销后同步最新一份日报简报缓存（RC-5 缓存陈旧陷阱）。
+ *
+ * `portfolio-fvo set|revoke` 只写叠加层表；若不同步刷新盘后预生成的
+ * `YYYYMMDD.json`，次日早盘/午盘的私有 MCP 工具仍会读到旧的目标仓位与买单。
+ * 只有“最新缓存存在 + 市场库可读”时才重算；任何失败都不回滚已提交的 FVO，
+ * 但必须在 CLI JSON 中显式披露 `daily_brief_refresh_error`，绝不静默吞掉。
+ */
+function refreshLatestDailyBriefAfterFvoMutation(options: {
+  portfolioDb: DatabaseSync;
+  dbPath: string;
+  accountId: string;
+  marketDb: DatabaseSync | null;
+}): { refreshedDate: string | null; error: string | null } {
+  const latest = latestDailyBriefDate(options.dbPath);
+  if (!latest) return { refreshedDate: null, error: null };
+  if (!options.marketDb) return { refreshedDate: null, error: 'market_db_unavailable' };
+  try {
+    const resolved = resolveAccountSnapshot(options.portfolioDb, options.accountId, undefined);
+    const report = buildDailyReport({
+      portfolioDb: options.portfolioDb,
+      marketDb: options.marketDb,
+      accountId: options.accountId,
+      asOfTradeDate: latest,
+      snapshotId: resolved.snapshot_id,
+    });
+    writeDailyBrief(dailyBriefPath(latest, options.dbPath), buildDailyBrief(report));
+    return { refreshedDate: latest, error: null };
+  } catch (err) {
+    return { refreshedDate: null, error: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 function positiveNumber(raw: string | undefined, label: string): number | undefined {
@@ -954,11 +988,28 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
         return true;
       }
       const db = openPortfolioDb(h.arg('db'));
+      const dbPath = h.arg('db') ?? portfolioDbPath();
       try {
         const resolvedAcc = resolveAccountId(db, accountId).account_id;
         if (sub === 'revoke') {
           const res = revokeForwardViewOverlay(db, { accountId: resolvedAcc, overlayId: h.arg('overlay-id') });
-          h.print({ ...res, account_id: resolvedAcc, db: portfolioDbPath() });
+          const market = h.flag('no-refresh-brief') ? null : openMarketCache(h.arg('market-db') ?? ashareDbPath());
+          try {
+            const refresh = h.flag('no-refresh-brief')
+              ? { refreshedDate: null, error: null }
+              : refreshLatestDailyBriefAfterFvoMutation({
+                  portfolioDb: db, dbPath, accountId: resolvedAcc, marketDb: market,
+                });
+            h.print({
+              ...res,
+              account_id: resolvedAcc,
+              refreshed_daily_brief_date: refresh.refreshedDate,
+              ...(refresh.error ? { daily_brief_refresh_error: refresh.error } : {}),
+              db: portfolioDbPath(),
+            });
+          } finally {
+            market?.close();
+          }
           return true;
         }
         const deltaBps = intArg(requireArg(h, 'delta'), '--delta')!;
@@ -979,7 +1030,18 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
             invalidationRuleJson,
             thesisSummary,
           }, market);
-          h.print({ ...created, db: portfolioDbPath() });
+          const refresh = h.flag('no-refresh-brief')
+            ? { refreshedDate: null, error: null }
+            : refreshLatestDailyBriefAfterFvoMutation({
+                portfolioDb: db, dbPath, accountId: resolvedAcc, marketDb: market,
+              });
+          h.print({
+            ...created,
+            account_id: resolvedAcc,
+            refreshed_daily_brief_date: refresh.refreshedDate,
+            ...(refresh.error ? { daily_brief_refresh_error: refresh.error } : {}),
+            db: portfolioDbPath(),
+          });
         } finally {
           market?.close();
         }

@@ -934,6 +934,11 @@ export function evaluateStrategyRouter(input: EvaluateStrategyRouterInput): Stra
           b1State,
           attribution60dBps: input.fvoAttribution60dBps ?? null,
           overrideOverlay: input.fvoOverride,
+          // RC-4：与 v34_reference_engine.py 对齐——HARD_STEP_LOCK 读真实峰值；
+          // v3.4.1 TWO_STAGE_GRADUAL / CPPI_F15_M5 只读工作高水位，避免历史深亏
+          // 把正向 FVO 永久锁死。策略加载器已校验 l1_warn == stage1 别名。
+          drawdownControlMode: v3Policy.drawdown_control_mode,
+          l1WarnDrawdownBps: v3Policy.l1_warn_drawdown_bps,
         })
       : {
           active_row: null,

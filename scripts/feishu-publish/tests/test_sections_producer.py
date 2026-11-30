@@ -422,6 +422,52 @@ class TestV3CockpitSections(unittest.TestCase):
             else:
                 self.assertIn("已过 8 个交易日", sections["sections"]["账户与风险"]["narrative"])
 
+    def test_v3_cockpit_right_side_inflection_watch_is_rendered_in_chinese(self):
+        from feishu_render import check_forbidden, check_internal_tokens, check_markdown_leak, render_xml, strip_tags
+
+        bundle = self._v3_bundle(actionable=False)
+        cockpit = bundle["portfolio"]["v3_cockpit"]
+        cockpit["right_side_inflection_watch"] = {
+            "icepoint_lookback_days": 10,
+            "min_pct_above_ma60_10d": 0.12,
+            "min_pct_above_ma20_10d": 0.10,
+            "icepoint_armed": True,
+            "next_day_required_pct_above_ma20": 0.40,
+            "required_amount_yi": 9200,
+            "recovery_target_equity_pct": 40,
+            "fvo_governance": {
+                "effective_delta_bps": 500,
+                "allowed_band_bps": 1000,
+                "positive_fvo_unlocked": True,
+                "blocking_reason_zh": None,
+            },
+        }
+        sections = build_sections(bundle, generated_at="2026-11-30 19:30")
+        self.assertEqual(validate_sections(sections), [])
+        xml = render_xml(sections)
+        vis = strip_tags(xml)
+        self.assertEqual(check_forbidden(vis), [])
+        self.assertEqual(check_internal_tokens(vis), [])
+        self.assertEqual(check_markdown_leak(vis), [])
+        self.assertIn("冰点底座", vis)
+        self.assertIn("已上膛", vis)
+        self.assertIn("站上20日线 ≥ 40.0%", vis)
+        self.assertIn("9,200 亿", vis)
+        self.assertIn("触发后目标权益仓位 40%", vis)
+        self.assertIn("正向偏移已解锁", vis)
+
+        cockpit["right_side_inflection_watch"]["fvo_governance"] = {
+            "effective_delta_bps": 0,
+            "allowed_band_bps": 500,
+            "positive_fvo_unlocked": False,
+            "blocking_reason_zh": "工作高水位回撤已达到 8% 警戒线，正向偏移暂不解锁",
+        }
+        blocked = strip_tags(render_xml(build_sections(bundle, generated_at="2026-11-30 19:30")))
+        self.assertEqual(check_forbidden(blocked), [])
+        self.assertEqual(check_internal_tokens(blocked), [])
+        self.assertIn("正向偏移受阻", blocked)
+        self.assertIn("±5.0%", blocked)
+
     def test_v3_cockpit_defensive_cash_and_stale_report_model_isolation(self):
         from feishu_render import check_forbidden, check_internal_tokens, check_markdown_leak, render_xml, strip_tags
 

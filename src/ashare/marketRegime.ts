@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import type { FundamentalEnvelopeState } from './fundamentalRegime.js';
 import { scanMarket } from './analysis.js';
 import { recentTradeDays } from './ingest.js';
 import { marketBreadth } from './market.js';
@@ -123,6 +124,22 @@ export interface EvaluateMarketRegimeOptions {
 const STATE_LOOKBACK_DAYS = 60;
 
 /**
+ * 复苏叠加启用时市场扫描必须覆盖的交易日数（纯函数 SSOT）：
+ * 至少覆盖状态机回溯，并保证 (icepointLookbackDays + 15) 个交易日内有真实的
+ * MA60/MA20 广度（冰点窗口 + 冷却期 + 边界），否则 V 型反转首日可能因缺数
+ * 无法确认宽度推力（RC-6）。
+ */
+export function rightSideScanLookbackDays(
+  stateLookback: number,
+  icepointLookbackDays: number | undefined,
+  overlayEnabled: boolean,
+): number {
+  const base = Math.max(0, Math.trunc(Number.isFinite(stateLookback) ? stateLookback : 0));
+  if (!overlayEnabled) return base;
+  return Math.max(base, (icepointLookbackDays ?? 10) + 15);
+}
+
+/**
  * 状态机的总回溯上限（交易日）。更早的日期只读已发布 report 的广度（外加 index_daily /
  * daily / stk_limit 的廉价查询），不再触发全市场 scanMarket；因此 >60 天的交替 raw 也能靠
  * report 历史找到最近的决定性事件。超出该上限仍无确认事件时才回到窗口首日 raw（残余风险）。
@@ -156,6 +173,164 @@ export const STYLE_LABELS_ZH: Record<MarketStyleTier, string> = {
   VALUE_LEADING: '价值红利占优',
   BALANCED: '大小盘均衡',
 };
+
+/** 正向 FVO 解锁所需的工作高水位回撤上限（bps）：v3.4.1 签发 -8% 警戒线。 */
+const RIGHT_SIDE_FVO_L1_WARN_DRAWDOWN_BPS = 800;
+
+export interface RightSideFvoGovernance {
+  /** 当前生效的 FVO 标量偏移（bps）。 */
+  effective_delta_bps: number;
+  /** 当前允许带宽（bps）：法定 ±1000；近 60 日归因 <= -150bps 后减半至 ±500。 */
+  allowed_band_bps: number;
+  /** 正向 FVO 是否解锁：工作高水位回撤 < 8% 且熔断状态正常且估值非极端泡沫。 */
+  positive_fvo_unlocked: boolean;
+  /** 正向 FVO 受阻原因（中文，可能多因并列）；已解锁时为 null。 */
+  blocking_reason_zh: string | null;
+}
+
+/**
+ * 右侧修复档前瞻监控（纯结构，不参与任何策略阈值计算）。
+ *
+ * 它把 v3.4.0/v3.4.1 原生已有的 M2 冰点宽度推力门槛与 FVO 解锁条件翻译成
+ * 可读的前瞻读数：冰点底座是否上膛、下一交易日触发复苏所需的广度/成交额、
+ * 触发后的目标权益仓位，以及当前正向 FVO 是否被 P0/泡沫约束阻塞。
+ * 只做展示与午间提示，绝不修改任何已签发参数。
+ */
+export interface RightSideInflectionWatch {
+  icepoint_lookback_days: number;
+  /** 近 N 日最低的全市场站上 MA60 占比（0..1）。 */
+  min_pct_above_ma60_10d: number | null;
+  /** 近 N 日最低的全市场站上 MA20 占比（0..1）。 */
+  min_pct_above_ma20_10d: number | null;
+  /** 冰点底座是否上膛：近 N 日同时出现 MA60 与 MA20 冰点且当前不在冷却期。 */
+  icepoint_armed: boolean;
+  /** 防守档且冰点已上膛时，下一交易日触发 RECOVERY 所需的 pct_above_ma20 门槛。 */
+  next_day_required_pct_above_ma20: number | null;
+  /** 触发 1.15x 量能所需的全市场成交额（亿元）。 */
+  required_amount_yi: number | null;
+  /** 触发 M2_BREADTH_THRUST 后跃迁的目标权益仓位（常态 40%、B1 极端低估 50%）。 */
+  recovery_target_equity_pct: number;
+  fvo_governance: RightSideFvoGovernance;
+}
+
+export interface RightSideInflectionWatchInput {
+  /** 按时间升序的日度广度历史（最后一项为 asOf 当日）。 */
+  history: Array<Pick<DailyRegimePoint, 'trade_date' | 'pct_above_ma60' | 'pct_above_ma20'>>;
+  /** 当前确认档位。 */
+  regime: MarketRegimeTier;
+  /** 复苏叠加状态；缺省视为不在冷却期。 */
+  recoveryState?: Pick<RecoveryOverlayState, 'in_cooldown'> | null;
+  icepointLookbackDays?: number;
+  icepointPctMa60Max?: number;
+  icepointPctMa20Max?: number;
+  thrustFloorPctMa20?: number;
+  thrustPctMa20Min?: number;
+  thrust5dJumpMin?: number;
+  amountMa20Yi?: number | null;
+  minAmountVsMa20?: number;
+  b1State?: FundamentalEnvelopeState;
+  workHwmDrawdownBps?: number;
+  circuitBreakerStatus?: 'NORMAL' | 'L1_WARN' | 'L2_LOCKED';
+  fvo?: {
+    effective_delta_bps?: number;
+    max_abs_delta_bps?: number;
+    band_halved?: boolean;
+  } | null;
+}
+
+function finiteNumberOr(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+/**
+ * 纯函数：把当日广度历史、复苏叠加状态与 FVO 评估结果投影为右侧修复档前瞻监控。
+ * 不读库、不取时钟；所有阈值缺省即 v3.4.1 签发值。
+ */
+export function buildRightSideInflectionWatch(input: RightSideInflectionWatchInput): RightSideInflectionWatch {
+  const lookback = Math.max(1, Math.trunc(finiteNumberOr(input.icepointLookbackDays, 10)));
+  const icepointMa60Max = finiteNumberOr(input.icepointPctMa60Max, 0.15);
+  const icepointMa20Max = finiteNumberOr(input.icepointPctMa20Max, 0.15);
+  const thrustFloor = finiteNumberOr(input.thrustFloorPctMa20, 0.40);
+  const thrustMin = finiteNumberOr(input.thrustPctMa20Min, 0.45);
+  const thrustJump = finiteNumberOr(input.thrust5dJumpMin, 0.30);
+  const minAmountRatio = finiteNumberOr(input.minAmountVsMa20, 1.15);
+
+  const window = input.history.slice(Math.max(0, input.history.length - lookback));
+  let minMa60: number | null = null;
+  let minMa20: number | null = null;
+  let sawIce60 = false;
+  let sawIce20 = false;
+  for (const point of window) {
+    const p60 = point.pct_above_ma60;
+    if (typeof p60 === 'number' && Number.isFinite(p60)) {
+      minMa60 = minMa60 === null ? p60 : Math.min(minMa60, p60);
+      if (p60 < icepointMa60Max) sawIce60 = true;
+    }
+    const p20 = point.pct_above_ma20;
+    if (typeof p20 === 'number' && Number.isFinite(p20)) {
+      minMa20 = minMa20 === null ? p20 : Math.min(minMa20, p20);
+      if (p20 < icepointMa20Max) sawIce20 = true;
+    }
+  }
+  const inCooldown = Boolean(input.recoveryState?.in_cooldown);
+  const icepointArmed = sawIce60 && sawIce20 && !inCooldown;
+
+  // 下一交易日是 idx = last + 1；5 日跳升基准是 idx - 5 = last - 4 的 pct_above_ma20。
+  const lastIdx = input.history.length - 1;
+  const basePoint = lastIdx - 4 >= 0 ? input.history[lastIdx - 4] : null;
+  const base20 = basePoint && typeof basePoint.pct_above_ma20 === 'number' && Number.isFinite(basePoint.pct_above_ma20)
+    ? basePoint.pct_above_ma20
+    : null;
+  const nextDayRequired = input.regime === 'DEFENSIVE' && icepointArmed
+    ? r2(Math.max(thrustFloor, Math.min(thrustMin, (base20 ?? 1) + thrustJump)), 4)
+    : null;
+
+  const amountMa20 = typeof input.amountMa20Yi === 'number' && Number.isFinite(input.amountMa20Yi) && input.amountMa20Yi > 0
+    ? input.amountMa20Yi
+    : null;
+  const requiredAmount = amountMa20 === null ? null : r2(minAmountRatio * amountMa20, 2);
+
+  const b1State = input.b1State ?? 'NEUTRAL';
+  const workDd = finiteNumberOr(input.workHwmDrawdownBps, 0);
+  const breaker = input.circuitBreakerStatus ?? 'NORMAL';
+  const blocking: string[] = [];
+  if (!(workDd < RIGHT_SIDE_FVO_L1_WARN_DRAWDOWN_BPS)) blocking.push('工作高水位回撤已达到 8% 警戒线');
+  if (breaker !== 'NORMAL') blocking.push('账户处于回撤预警或熔断状态');
+  if (b1State === 'EXTREME_BUBBLE') blocking.push('估值处于历史极端泡沫区间');
+  const fvo = input.fvo ?? null;
+  const effectiveDelta = Math.trunc(finiteNumberOr(fvo?.effective_delta_bps, 0));
+  const allowedBand = typeof fvo?.max_abs_delta_bps === 'number' && Number.isFinite(fvo.max_abs_delta_bps)
+    ? Math.abs(fvo.max_abs_delta_bps)
+    : (fvo?.band_halved ? 500 : 1000);
+
+  return {
+    icepoint_lookback_days: lookback,
+    min_pct_above_ma60_10d: minMa60 === null ? null : r2(minMa60, 4),
+    min_pct_above_ma20_10d: minMa20 === null ? null : r2(minMa20, 4),
+    icepoint_armed: icepointArmed,
+    next_day_required_pct_above_ma20: nextDayRequired,
+    required_amount_yi: requiredAmount,
+    recovery_target_equity_pct: b1State === 'EXTREME_UNDERVAL' ? 50 : 40,
+    fvo_governance: {
+      effective_delta_bps: effectiveDelta,
+      allowed_band_bps: allowedBand,
+      positive_fvo_unlocked: blocking.length === 0,
+      blocking_reason_zh: blocking.length === 0 ? null : `${blocking.join('；')}，正向偏移暂不解锁`,
+    },
+  };
+}
+
+/**
+ * 午间盘中提示（纯文本）：冰点底座已上膛且午盘同锚放量突刺时，明确提示下午严禁低位清仓。
+ * 未满足条件时返回 null，由调用方保持原清单不变。
+ */
+export function rightSideInflectionWatchHintZh(
+  watch: RightSideInflectionWatch,
+  opts: { middayCoherentThrust?: boolean } = {},
+): string | null {
+  if (!watch.icepoint_armed || !opts.middayCoherentThrust) return null;
+  return '冰点底座已就绪且盘中放量反攻，今晚盘后若广度达标将直接跨越滞后 MA60 切入右侧修复档（40%/50%），下午严禁低位清仓。';
+}
 
 function tableExists(db: DatabaseSync | null | undefined, name: string): boolean {
   if (!db) return false;
@@ -440,8 +615,17 @@ export function evaluateMarketRegime(
     ).all(asOf, eventLookback) as { trade_date: string }[]).map(row => row.trade_date).reverse();
   }
   if (!dates.length) dates = [asOf];
-  const marketScanFrom = Math.max(0, dates.length - stateLookback);
   const overlayEnabled = Boolean(opts.recoveryOverlay?.enabled);
+  // 复苏叠加状态机需要在最后 (icepointLookbackDays + 15) 个交易日内拿到真实的
+  // MA60/MA20 广度（冰点窗口 + 冷却期 + 边界），因此 marketScanFrom 必须同时覆盖
+  // 状态机回溯与复苏窗口；否则早期冰点日只能靠已发布 report 广度，V 型反转首日
+  // 的宽度推力可能因缺数而无法确认（RC-6）。
+  const overlayScanLookback = rightSideScanLookbackDays(
+    stateLookback,
+    opts.recoveryOverlay?.icepointLookbackDays,
+    overlayEnabled,
+  );
+  const marketScanFrom = Math.max(0, dates.length - overlayScanLookback);
 
   const notes: string[] = [];
   const history: DailyRegimePoint[] = [];

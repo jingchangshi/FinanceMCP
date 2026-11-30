@@ -18,7 +18,7 @@ import {
   evaluateFundamentalRegime,
   type FundamentalRegimeResult,
 } from '../ashare/fundamentalRegime.js';
-import type { ForwardViewOverlayRow } from './forwardViewOverlay.js';
+import type { EvaluatedFvoState, ForwardViewOverlayRow } from './forwardViewOverlay.js';
 import {
   screenSectorPioneerCandidates,
   type SectorPioneerCandidate,
@@ -617,6 +617,11 @@ interface RegimeStylePoint {
   regime: string;
   style: string;
   eff_budget_bps?: number;
+  /**
+   * 当日生效的 FVO 有效偏移（bps）。fvoChanged 幂等判定与跨仓对齐
+   * （v34_reference_engine.py:626,711）依赖该前值；旧格式记录缺省 undefined。
+   */
+  fvo_eff_bps?: number;
 }
 
 interface PersistedRegimeStyleHistory {
@@ -642,6 +647,25 @@ function parseRegimeStyleHistory(raw: string): PersistedRegimeStyleHistory | nul
     return { curr: { date: parts[0], regime: parts[1], style: parts[2] } };
   }
   return null;
+}
+
+/**
+ * FVO 变化判定（对齐 v34_reference_engine.py:626,711，并保证同日重跑幂等）：
+ * - 账本已有前值（`fvo_eff_bps` 已持久化）：前值 !== 当日有效偏移即视为变化；
+ * - 旧格式账本没有前值（无法证明历史 FVO）：只有“当日新录入（active_row.created_date
+ *   === asOf）且生效偏移非零”时才判定变化——升级后的首次同日重跑不得凭空触发对齐。
+ */
+function resolveFvoChanged(
+  refPoint: RegimeStylePoint | null,
+  fvo: EvaluatedFvoState,
+  asOf: string,
+): boolean {
+  const effective = fvo.effective_delta_bps;
+  const createdToday = fvo.active_row?.created_date === asOf;
+  if (!refPoint || refPoint.fvo_eff_bps === undefined) {
+    return effective !== 0 && createdToday;
+  }
+  return refPoint.fvo_eff_bps !== effective;
 }
 
 function resolveInitialEntryFromLedger(
@@ -1776,39 +1800,41 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
   };
 
   let inferredRegimeOrStyleChanged = false;
-  if (input.regimeOrStyleChanged === undefined) {
-    let matchedMeta = false;
-    if (input.portfolioDb && portfolioTableExists(input.portfolioDb, 'account_meta')) {
-      try {
-        const meta = input.portfolioDb.prepare('SELECT value FROM account_meta WHERE key = ?')
-          .get(`v3_last_regime_style:${input.accountId}`) as { value?: string } | undefined;
-        const parsed = meta?.value ? parseRegimeStyleHistory(String(meta.value)) : null;
-        if (parsed) {
-          const refPoint = parsed.curr.date < input.asOf
-            ? parsed.curr
-            : (parsed.curr.date === input.asOf && parsed.prev && parsed.prev.date < input.asOf ? parsed.prev : null);
-          if (refPoint) {
-            matchedMeta = true;
-            inferredRegimeOrStyleChanged = policy.align_trigger_mode === 'REGIME_ONLY'
-              ? (refPoint.regime !== router.effective_regime
-                  || (refPoint.eff_budget_bps !== undefined && refPoint.eff_budget_bps !== router.targets.target_equity_bps))
-              : (refPoint.regime !== router.effective_regime || refPoint.style !== regime.style);
-          }
+  // 供 fvoChanged 判定使用的“上一交易日”参照点（同日重跑时必须回到 prev，绝不覆盖）。
+  let regimeStyleRefPoint: RegimeStylePoint | null = null;
+  if (input.portfolioDb && portfolioTableExists(input.portfolioDb, 'account_meta')) {
+    try {
+      const meta = input.portfolioDb.prepare('SELECT value FROM account_meta WHERE key = ?')
+        .get(`v3_last_regime_style:${input.accountId}`) as { value?: string } | undefined;
+      const parsed = meta?.value ? parseRegimeStyleHistory(String(meta.value)) : null;
+      if (parsed) {
+        const refPoint = parsed.curr.date < input.asOf
+          ? parsed.curr
+          : (parsed.curr.date === input.asOf && parsed.prev && parsed.prev.date < input.asOf ? parsed.prev : null);
+        regimeStyleRefPoint = refPoint;
+        if (refPoint) {
+          inferredRegimeOrStyleChanged = policy.align_trigger_mode === 'REGIME_ONLY'
+            ? (refPoint.regime !== router.effective_regime
+                || (refPoint.eff_budget_bps !== undefined && refPoint.eff_budget_bps !== router.targets.target_equity_bps))
+            : (refPoint.regime !== router.effective_regime || refPoint.style !== regime.style);
         }
-      } catch { /* 只读或无记录则回退 history 推断 */ }
-    }
-    if (!matchedMeta) {
-      const prevPt = regime.history.length >= 2 ? regime.history[regime.history.length - 2] : null;
-      inferredRegimeOrStyleChanged = Boolean(
-        regime.recovery_state?.triggered_today
-        || regime.recovery_state?.stopped_today
-        || (prevPt && prevPt.confirmed_regime !== regime.regime),
-      );
-    }
+      }
+    } catch { /* 只读或无记录则回退 history 推断 */ }
   }
+  let inferredRegimeOrStyleChangedFallback = false;
+  if (!regimeStyleRefPoint) {
+    const prevPt = regime.history.length >= 2 ? regime.history[regime.history.length - 2] : null;
+    inferredRegimeOrStyleChangedFallback = Boolean(
+      regime.recovery_state?.triggered_today
+      || regime.recovery_state?.stopped_today
+      || (prevPt && prevPt.confirmed_regime !== regime.regime),
+    );
+  }
+  // fvoChanged 是与 regime/style 正交的独立对齐触发器（v3.4.1 原生语义）。
+  const fvoChanged = resolveFvoChanged(regimeStyleRefPoint, router.fvo, input.asOf);
   const regimeOrStyleChanged = input.regimeOrStyleChanged !== undefined
     ? input.regimeOrStyleChanged
-    : inferredRegimeOrStyleChanged;
+    : (regimeStyleRefPoint ? inferredRegimeOrStyleChanged : inferredRegimeOrStyleChangedFallback);
   const p0Triggered = p0SoldCents > 0;
 
   // -------------------------------- V3 执行架构 2.0：P3-SELL 双向目标对齐卖出（含无状态 2 日收敛 + P0 协同）与卖出腿合并
@@ -1859,6 +1885,7 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
           && (
             hasNonTargetRisk
             || regimeOrStyleChanged
+            || fvoChanged
             || router.just_unlocked
             || p0Triggered
             || anySlotDriftExceeded
@@ -3335,7 +3362,10 @@ export function syncAccountV3State(
         regime: output.router.effective_regime,
         style: output.market_regime.style,
         eff_budget_bps: output.router.targets.target_equity_bps,
+        fvo_eff_bps: output.router.fvo.effective_delta_bps,
       };
+      // 同日重跑（old.curr.date === asOf）时保留 old.prev（上一交易日）不动，
+      // 否则会用当日记录覆盖前值，导致 fvoChanged/regime 变化判定失去锚点。
       let nextPrev: RegimeStylePoint | undefined;
       if (old) {
         if (old.curr.date < output.as_of_trade_date) {
