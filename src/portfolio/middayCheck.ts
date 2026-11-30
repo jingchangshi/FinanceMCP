@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { ashareDbPath, getAshareDb } from '../ashare/db.js';
+import { rightSideInflectionWatchHintZh } from '../ashare/marketRegime.js';
 import { fetchTencentQuotes, type TencentQuoteRow } from '../ashare/providers/tencentClient.js';
 import { isExchangeFundCode, parseTsCode, roundTo } from '../ashare/providers/types.js';
 import { accountSummary } from './account.js';
@@ -395,6 +396,16 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
     minGainPct: DEFAULT_SUSPEND_SELL_ON_RECLAIM.anchor_min_gain_pct,
     minVolPace: DEFAULT_SUSPEND_SELL_ON_RECLAIM.anchor_min_vol_pace,
   });
+  // RC-6：昨日盘后日报已把 10 日冰点底座、次日复苏门槛与 FVO 治理写入 v3_cockpit；
+  // 午间只叠加“同锚相干放量突刺”实时事实，给出下午严禁低位清仓提示。
+  // 旧日报没有该字段时保持 null，不臆造、不改任何已签发阈值。
+  const rightSideWatch: Record<string, any> | null = brief?.v3_cockpit?.right_side_inflection_watch
+    && typeof brief.v3_cockpit.right_side_inflection_watch === 'object'
+    ? brief.v3_cockpit.right_side_inflection_watch as Record<string, any>
+    : null;
+  const rightSideHintZh = rightSideWatch
+    ? rightSideInflectionWatchHintZh(rightSideWatch as any, { middayCoherentThrust: anchorThrust.triggered })
+    : null;
 
   // 2. 按最新市价重估账户资产
   const cashCents = summary.totals.cash_cents;
@@ -751,6 +762,9 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
   if (extremeCrashWarning) {
     checklist.push(`⚠️ 大盘触发单日暴跌预警（沪深300 ${hs300Pct}% / 中证500 ${csi500Pct}% / 创业板指 ${chinextPct}%），暂停主动新增风险仓位，尾盘优先控险。`);
   }
+  if (rightSideHintZh) {
+    checklist.push(`🎯 ${rightSideHintZh}`);
+  }
   if (liveBreakerAlert === 'BREACHED_L2' || liveBreakerAlert === 'NEAR_L2') {
     checklist.push(`⚠️ 实时${useWorkHwmComparison ? '工作高水位' : '动态高水位'}回撤 ${liveReferenceDrawdownPct}%（当前 L2 熔断线 ${l2TriggerPct}%），请紧盯生命线 ¥${lifelineNavCents !== null ? (lifelineNavCents / 100).toFixed(2) : '-'}。`);
   } else if (liveBreakerAlert === 'BREACHED_L1' || liveBreakerAlert === 'NEAR_L1') {
@@ -808,6 +822,15 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
     latest_brief_regime_label_zh: brief?.v3_cockpit?.market_regime?.regime_label_zh ?? null,
     market_anchors: marketAnchors,
     anchor_thrust: anchorThrust,
+    ...(rightSideWatch
+      ? {
+          right_side_inflection_watch: {
+            ...rightSideWatch,
+            midday_coherent_thrust: anchorThrust.triggered,
+            midday_hint_zh: rightSideHintZh,
+          },
+        }
+      : {}),
     extreme_crash_warning: extremeCrashWarning,
     live_account: {
       live_holdings_value_cents: liveHoldingsCents,
