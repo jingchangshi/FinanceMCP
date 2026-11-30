@@ -416,7 +416,7 @@ def _build_v3_cockpit_sections(
                 if is_cash_reservoir:
                     deconc_next.append(
                         "次日继续按单日换手平滑上限出清剩余非目标持仓，并按目标权益上限分批配置目标底盘，"
-                        f"防御剩余资金转入{CASH_RESERVOIR_PHRASE}"
+                        f"防御剩余资金转入{CASH_RESERVOIR_PHRASE}（已持有国债 ETF 不强卖、不补仓）"
                     )
                 else:
                     deconc_next.append("次日继续按单日换手平滑上限出清剩余非目标持仓，并按目标权益上限分批配置底盘与国债蓄水池")
@@ -462,7 +462,7 @@ def _build_v3_cockpit_sections(
         reasons.append(str(rem["message_zh"]))
 
     hwm_dd = router.get("hwm_drawdown_pct")
-    gradual_risk_suffix = "；启用两段渐进控撤（8%压至50%、11%压至25%、13.5%熔断）" if is_gradual else ""
+    gradual_risk_suffix = "；启用两段渐进控撤三档缓冲（工作高水位回撤 8% 权益上限压至 50%、11% 压至 25%、13.5% 熔断锁仓并压至 10% 生命线；真实峰值永不重锚）" if is_gradual else ""
     max_risk = (
         f"第一风险源：{focus_name}（{focus_code}）占比 {_fmt_pct((focus_weight or 0) * 100)}；"
         f"动态高水位 {_fmt_money(router.get('hwm_nav_cents'))} 对应 {active_l2_txt} 熔断生命线 {_fmt_money(router.get('lifeline_nav_cents'))}"
@@ -598,7 +598,7 @@ def _build_v3_cockpit_sections(
     elif eff_regime == "RECOVERY":
         regime_rule_note = (
             "当前处于冰点复苏试探档（40%）：连续下跌触发深跌超卖后右侧企稳并获次日量能确认，可分批试探配置；"
-            "若重回高波动破位将退守防守档（15%），若双锚走强且站上60日线达 30% 以上将升入震荡结构档（60%）。"
+            "若重回高波动破位将退守防守档（25%），若双锚走强且站上60日线达 30% 以上将升入震荡结构档（60%）。"
         )
         if isinstance(cur_eq_pct, float) and isinstance(target_eq_pct, (int, float)) and cur_eq_pct >= target_eq_pct:
             budget_rule_note = (
@@ -613,7 +613,7 @@ def _build_v3_cockpit_sections(
     else:
         regime_rule_note = (
             "当前处于震荡结构档（60%）：若双锚任一走强且全市场站上60日线达 45% 以上、量比达 0.85 倍并连续两日确认可升入进攻档（85%）；"
-            "若双锚转空或站上60日线跌破 30% 将退守防守档（15%）。"
+            "若双锚转空或站上60日线跌破 30% 将退守防守档（25%）。"
         )
         if isinstance(cur_eq_pct, float) and isinstance(target_eq_pct, (int, float)) and cur_eq_pct >= target_eq_pct:
             budget_rule_note = (
@@ -636,7 +636,7 @@ def _build_v3_cockpit_sections(
                 f"两市成交额 {f'{amt:.0f} 亿' if isinstance(amt, (int, float)) else '—'}。"
             ),
             "why": (
-                "大盘价值锚（沪深300）与成长弹性锚（中证500、创业板指）叠加全市场站上60日线占比和量比，共同决定进攻85%、结构60%、冰点复苏试探40%、防守15%四档总权益上限（含连续两日收盘防抖确认）。"
+                "大盘价值锚（沪深300）与成长弹性锚（中证500、创业板指）叠加全市场站上60日线占比和量比，共同决定进攻85%、结构60%、冰点复苏试探40%、防守25%四档总权益上限（含连续两日收盘防抖确认）。"
                 if (policy_rel.get("recovery_overlay_enabled") or is_gradual)
                 else "大盘价值锚（沪深300）与成长弹性锚（中证500、创业板指）叠加全市场站上60日线占比和量比，共同决定进攻85%、结构60%、防守15%三档总权益上限（含连续两日收盘防抖确认）。"
             ),
@@ -804,11 +804,11 @@ def _build_v3_cockpit_sections(
 
     # 6. 下一交易日关注
     next_date = str(portfolio.get("expected_next_trade_date") or "")
-    gradual_guard_note = "两段渐进护栏：回撤达 8% 权益上限压至 50%，达 11% 压至 25%。" if is_gradual else ""
+    gradual_guard_note = "两段渐进护栏：工作高水位回撤达 8% 权益上限压至 50%，达 11% 压至 25%，达 13.5% 熔断锁仓并压至 10% 生命线。" if is_gradual else ""
     lifeline_text = (
         f"{_ymd(next_date)}：重仓换马未完成期间启用 12% 前置熔断清零高波动权益（国债与货基豁免），同时盯防 {hard_l2_txt} 硬生命线 {_fmt_money(router.get('lifeline_nav_cents'))}。{gradual_guard_note}"
         if preemptive_active
-        else f"{_ymd(next_date)}：盯防动态高水位 {active_l2_txt} 熔断生命线 {_fmt_money(router.get('lifeline_nav_cents'))}，破线无条件压仓至 15% 以下。{gradual_guard_note}"
+        else f"{_ymd(next_date)}：盯防动态高水位 {active_l2_txt} 熔断生命线 {_fmt_money(router.get('lifeline_nav_cents'))}，破线无条件压仓至 {'10%' if is_gradual else '15%'} 以下。{gradual_guard_note}"
     )
     deconc_cond_prefix = (
         "组合双向对齐跟踪——"
@@ -818,7 +818,7 @@ def _build_v3_cockpit_sections(
     conditions: List[str] = [
         f"{_ymd(next_date)}：{deconc_cond_prefix}" + ("；".join(deconc_next) if deconc_next else "待触发") + "。",
         lifeline_text,
-        f"{_ymd(next_date)}：新建个股统一遵循单笔 -8% 硬止损、+15% 提至保本及 20 日均线移动止盈，跨境买入严禁超过 +2.5% 溢价。",
+        f"{_ymd(next_date)}：新建个股统一遵循单笔 -8% 硬止损、+15% 提至保本及 20 日均线移动止盈，跨境买入严禁超过 +2.5% 溢价；防御性卖出若盘中收复 20 日线且双锚放量推力反转，须等 14:45–15:00 收盘确认，硬止损与熔断清零除外。",
     ]
 
     policy_ver_clause = f"（{policy_ver}）" if policy_ver else ""

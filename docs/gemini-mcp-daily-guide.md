@@ -1,4 +1,4 @@
-# Gemini 网页版自定义 MCP 应用接入与定时日报实施指南（V3.4.0）
+# Gemini 网页版自定义 MCP 应用接入与定时日报实施指南（V3.4.1）
 
 > **定位**：与本机 `19:30` 自动数据同步管线协同的每日研究与决策终端；完全复用生产级 `/private/mcp` 私有账户端点与 OAuth 2.1 授权服务器，不新建平行服务，不暴露任何敏感明文凭证。
 
@@ -34,7 +34,7 @@
     └─ /ashare/mcp* （14 个公开市场只读工具）    ──► 127.0.0.1:8130
            │
            ▼
-  FinanceMCP（finance-mcp-ashare 容器，v3.4.0 Tri-Pillar）
+  FinanceMCP（finance-mcp-ashare 容器，v3.4.1 Tri-Pillar + 东财天天宝防守蓄水池）
     ├─ 盘后快路径：`ashare_portfolio_daily_brief` + `ashare_portfolio_summary`
     ├─ 午间实时检查：`ashare_intraday_midday_check`
     └─ 可选只追加留痕：`ashare_chatgpt_research_record_append` (source='gemini')
@@ -62,9 +62,9 @@
 
 | 工具名 | 权限 Scope | 精确参数 | 定位与调用建议 |
 |---|---|---|---|
-| `ashare_portfolio_daily_brief` | `portfolio:read` | `account_id?`, `as_of_trade_date?` | **晚间定时任务首调（毫秒级）**：直接读取预生成的 `v3.4.0` 紧凑日报，含三支柱诊断（`v3_cockpit.three_pillar_cockpit` / `market_regime` / `fundamental_regime` / `fvo`）、`router` 熔断水位、`principal`、`first_section`、`execution_plan`（含整手股数与实算佣金）、`holdings`、`cross_border_monitor`、`stock_swing_candidates`、`align_summary` 与 `data_quality` |
+| `ashare_portfolio_daily_brief` | `portfolio:read` | `account_id?`, `as_of_trade_date?` | **晚间定时任务首调（毫秒级）**：直接读取预生成的 `v3.4.1` 紧凑日报，含三支柱诊断（`v3_cockpit.three_pillar_cockpit` / `market_regime` / `fundamental_regime` / `fvo`）、`router` 熔断水位、`principal`、`first_section`、`execution_plan`（含整手股数与实算佣金）、`holdings`、`cross_border_monitor`、`stock_swing_candidates`、`align_summary` 与 `data_quality` |
 | `ashare_portfolio_summary` | `portfolio:read` | `account_id?`, `as_of_trade_date?`, `snapshot_id?`, `include_checks?` | **晚间必调补充（轻量只读）**：读取 `real-main` 真实持仓、可用现金（`cash_cents`）、理财（`wealth_cents`）、总资产及对账核验明细，用于校验 T+1 资金与 `daily_brief` 未就绪时兜底 |
-| `ashare_intraday_midday_check` | `portfolio:read` | `account_id?`, `extra_codes?` (最多10只) | **午间/盘中检查专用（纯只读）**：实时拉取腾讯行情，核对沪深300/中证500/创业板指温度、实时净值与 `L1/L2` 熔断距离、昨夜买单高开防追（`>+2%` 放弃）、跨境 ETF 实时溢价红灯（`>+2.5%` 或净值滞后 `>3` 日禁买）及持仓止损线 |
+| `ashare_intraday_midday_check` | `portfolio:read` | `account_id?`, `extra_codes?` (最多10只) | **午间/盘中检查专用（纯只读）**：实时拉取腾讯行情，核对沪深300/中证500/创业板指温度、按工作高水位计算的实时净值与三档回撤缓冲（`-8%/-11%/-13.5%`）、昨夜买单高开防追（`>+2%` 放弃）、跨境 ETF 实时溢价红灯（`>+2.5%` 或净值滞后 `>3` 日禁买）、双向盘中护栏（防御性卖出在收复 20 日线且双锚放量推力反转时标记“推力反转暂停”，等 `14:45–15:00` 收盘确认）及持仓止损线 |
 | `ashare_research_snapshot_get` | `portfolio:read` | `account_id?`, `record_id?`, `as_of_trade_date?` | **只读查询持久化 VPS 快照**：无参调用仅返回元数据清单（含 `bundle_id` 如 `BUNDLE-YYYYMMDD-...`，轻量不超时）；传入 `as_of_trade_date` 或 `record_id` 会同时返回完整 `frozen_payload` |
 | `ashare_investment_research_bundle` | `portfolio:read` | `account_id?`, `as_of_trade_date?`, `max_candidates?` (`1..20`) | 全量投资研究事实包（含 `report_id`、`persisted_snapshot`、`etf_penetration`、`hotspot_research` 等，实时重算且体积较大，常规定时任务避免首调以免超时） |
 | `ashare_portfolio_daily_report` | `portfolio:read` | `account_id?`, `as_of_trade_date?`, `snapshot_id?`, `max_actions?` (`0..3`), `categories?` | 实时重算完整收盘日报（全市场库上耗时数分钟，聊天/定时任务优先用 `ashare_portfolio_daily_brief`） |
@@ -112,19 +112,19 @@ docker exec finance-mcp-ashare node build/ashare/cli.js oauth-client-create \
    - 若 Gemini 自动走 OAuth Discovery / DCR，可直接点击连接并在弹出的授权页输入部署密码（对应容器环境变量 `ASHARE_OAUTH_LOGIN_PASSWORD`）完成授权；
    - 若界面要求手动填写凭证，展开 **Additional settings > Show more**，填入 `gemini-oauth-client.json` 中的 `client_id` 与 `client_secret`；
    - **Scope**：`portfolio:read research:append`（如需纯只读可仅填 `portfolio:read`，但只读授权无法回写 Gemini 独立研究判断）。
-5. 授权成功后，在对话中用 `@<你的应用名称>` 调用 `ashare_portfolio_daily_brief` 与 `ashare_portfolio_summary` 校验可正常读取 `v3.4.0` 快照与 `real-main` 持仓。
+5. 授权成功后，在对话中用 `@<你的应用名称>` 调用 `ashare_portfolio_daily_brief` 与 `ashare_portfolio_summary` 校验可正常读取 `v3.4.1` 快照与 `real-main` 持仓。
 
 ---
 
-## 四、Gemini Scheduled Actions（盘后定时日报，v3.4.0）提示词模板
+## 四、Gemini Scheduled Actions（盘后定时日报，v3.4.1）提示词模板
 
 在 Gemini 网页版侧边栏 **Scheduled Actions** 新建每日排程：
-- **建议时间**：每个交易日 **`20:15` Asia/Shanghai**（说明：本机 `19:30` 自动流水线同步完当日多源收盘、场内基金净值与 40 季预热慢变量，并约于 `19:45–20:10` 完成紧凑简报缓存生成；`20:15` 触发可毫秒级直读最新 `v3.4.0` 简报）。
+- **建议时间**：每个交易日 **`20:15` Asia/Shanghai**（说明：本机 `19:30` 自动流水线同步完当日多源收盘、场内基金净值与 40 季预热慢变量，并约于 `19:45–20:10` 完成紧凑简报缓存生成；`20:15` 触发可毫秒级直读最新 `v3.4.1` 简报）。
 
 直接复制以下提示词粘贴至 **Scheduled Action**：
 
 ```text
-请通过已连接的 FinanceMCP 私有 MCP 应用，严格按 V3.4 三支柱策略体系完成今日 A 股账户盘后复盘并输出纯中文日报：
+请通过已连接的 FinanceMCP 私有 MCP 应用，严格按 V3.4.1 三支柱策略体系完成今日 A 股账户盘后复盘并输出纯中文日报：
 
 【一、强制工具调用顺序（严禁编造数据与不存在的工具）】
 1. 首调 `ashare_portfolio_daily_brief`（省略 account_id，默认最近已收盘交易日），获取三支柱诊断、档位路由、目标对齐、执行清单与数据质量。
@@ -134,9 +134,9 @@ docker exec finance-mcp-ashare node build/ashare/cli.js oauth-client-create \
    - 若任一工具调用报错或超时，必须如实说明具体失败环节，仅陈述已成功获取的事实，严禁补猜数字。
    - 正常定时任务无需调用耗时的全量研究包或重算日报工具；仅当需要回写研究留痕且已取得写入授权时，先无参调用 `ashare_research_snapshot_get` 获取当日持久化快照编号。
 
-【二、V3.4 策略规则核验基线（用于校验数字与逻辑，禁止改写服务端计算结果）】
+【二、V3.4.1 策略规则核验基线（用于校验数字与逻辑，禁止改写服务端计算结果）】
 1. 仓位结构（40% 全天候核心 + 60% 动态卫星）：
-   - 40% 核心底盘：15% 免五红利低波（159549.SZ 与 159207.SZ 各 7.5%）+ 10% 被动实物黄金（518880.SH，启用 ±4% 宽容忍带即 6%–14% 且主动调仓单腿需达 5,000 元以上）+ 15% 战略国债（159649.SZ，备选 511260.SH/511010.SH，±10% 漂移带且主动买入单腿需达 5,000 元以上）。
+   - 40% 核心底盘：15% 免五红利低波（159549.SZ 与 159207.SZ 各 7.5%）+ 10% 被动实物黄金（518880.SH，启用 ±4% 宽容忍带即 6%–14% 且主动调仓单腿需达 5,000 元以上）+ 15% 防御蓄水池（v3.4.1 起默认停泊东财天天宝等 T+1 现金等价物，按 0 佣金、0 滑点计；159649.SZ 国债 ETF 自动买入已关闭，已持有国债 ETF 不强卖亦不补仓；如需恢复场内国债蓄水池须显式切换为国债 ETF 模式）。
    - 60% 动态卫星：全面进攻满配下最高 60%，价值桶（159330.SZ > 530050.SH > 510140.SH）与成长桶（159205.SZ > 159337.SZ > 589850.SH > 159290.SZ > 589060.SH > 589330.SH）各选 1 只且仅向高优先级升级粘性保留；达标后叠加主板个股。
 2. 三支柱与控撤规则：
    - 技术面五档水位：全面进攻 85% / 震荡结构 60% / 宽度推力复苏 40% / 极寒 15 日阻尼地板 35%（全市场站上 60 日线低于 10% 触发 15 日窗口）/ 常态空头防守 25%（严禁非冰点半山腰接飞刀）。注意以返回中的目标权益比例为准，不要误读旧标签文字。
@@ -168,7 +168,7 @@ docker exec finance-mcp-ashare node build/ashare/cli.js oauth-client-create \
 
 ---
 
-## 五、午间盘中定时检查任务（下午执行与风控核对，v3.4.0）
+## 五、午间盘中定时检查任务（下午执行与风控核对，v3.4.1）
 
 与晚间 `20:15` 盘后正式日报互补，可在 Gemini 网页版 **Scheduled Actions** 新增一条午间排程：
 - **建议时间**：每个交易日 **`11:45` 或 `12:30` Asia/Shanghai**（此时早盘已收盘、腾讯午盘快照已固定，留出 30～75 分钟思考下午挂单）；
@@ -178,15 +178,15 @@ docker exec finance-mcp-ashare node build/ashare/cli.js oauth-client-create \
 粘贴以下提示词到午间 Scheduled Action：
 
 ```text
-请通过已连接的 FinanceMCP 私有 MCP 应用执行今日 A 股 V3.4 午间盘中检查，用于指导下午交易与尾盘风控（全程纯中文输出，禁止暴露任何英文状态码或蛇形命名字段名）：
+请通过已连接的 FinanceMCP 私有 MCP 应用执行今日 A 股 V3.4.1 午间盘中检查，用于指导下午交易与尾盘风控（全程纯中文输出，禁止暴露任何英文状态码或蛇形命名字段名）：
 
 1. 直接调用 `ashare_intraday_midday_check`（省略 account_id）。
 2. 若返回显示今日为非交易日，仅简短回复“今日非交易日，下一交易日为 YYYY年MM月DD日，下午无操作”即可结束。
 3. 若返回显示实时行情获取失败或工具报错，诚实说明具体原因，严禁自行编造午盘价位或涨跌幅。
 4. 当状态正常时，严格基于工具返回的真实数据输出简明午间中文决策简报，依次回答四件事：
    - **大盘温度与下午总原则**：沪深 300 / 中证 500 / 创业板指午盘涨跌与预估全天量能比，是否触发单日极端暴跌预警（双锚跌幅超 3.5%）。
-   - **账户实时安全垫**：按午盘价重估后的可投资净值与总资产、实时工作高水位回撤、距两段渐进控撤线（第一级 -8% 压仓线 / -11% 二段线 / 第二级 -13.5% 熔断生命线）的缓冲空间。
-   - **昨夜预案下午执行判定**：逐笔核对昨夜计划单——凡买入标的相对昨夜参考价涨幅 > +2% 一律标明“放弃追高”，跨境基金实时溢价 > +2.5% 或净值滞后 > 3 日一律标明“溢价红灯禁买”；若存在先卖后买调仓单，按午盘现价估算回笼资金并提醒先卖后买顺序与整手门槛（普通/沪市品种单腿需达 5,000 元以上）。
-   - **尾盘防线预演（14:45 重点盯盘价位）**：逐只列出持仓当前的风控参考价（如个股 -8% 硬止损位与 20 日均线位、组合第二级熔断生命线净值）。明确提示：常规均线或支撑位破位需等 14:45–15:00 收盘前确认，不在 13:00 盲目市价情绪化止损。
+   - **账户实时安全垫**：按午盘价重估后的可投资净值与总资产（东财天天宝等理财在现金等价物口径下并入可投资净值，不得再单独剔除）、实时工作高水位回撤（工作峰值缺失时才回退真实峰值）、距两段渐进控撤三档缓冲（第一档 -8% 权益上限压至 50% / 第二档 -11% 压至 25% / 第三档 -13.5% 熔断锁仓并压至 10% 生命线）的缓冲空间；同时披露真实峰值回撤作为展示口径。
+   - **昨夜预案下午执行判定（双向盘中护栏）**：逐笔核对昨夜计划单——凡买入标的相对昨夜参考价涨幅 > +2% 一律标明“放弃追高”，跨境基金实时溢价 > +2.5% 或净值滞后 > 3 日一律标明“溢价红灯禁买”；防御性卖出（回撤压降、目标对齐、均线离场）若返回“推力反转暂停”状态，必须明确写出“等 14:45–15:00 收盘确认后再执行”，不得在午间按现价直接卖出；硬止损与熔断清零不适用该暂停。若存在先卖后买调仓单，按午盘现价估算回笼资金并提醒先卖后买顺序与整手门槛（普通/沪市品种单腿需达 5,000 元以上）。
+   - **尾盘防线预演（14:45 重点盯盘价位）**：逐只列出持仓当前的风控参考价（如个股 -8% 硬止损位与 20 日均线位、组合第二级熔断生命线净值）。明确提示：常规均线或支撑位破位、防御性卖出与推力反转暂停均需等 14:45–15:00 收盘前确认，不在 13:00 盲目市价情绪化止损，也不在午间诱空时卖在日内低点。
 5. 午间检查**严禁**调用任何写入或追加类工具写入正式研究日志或联合判断记录（留待晚间盘后正式日报）。
 ```
