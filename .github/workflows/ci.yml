@@ -31,8 +31,12 @@ jobs:
         run: node scripts/sync_tacticore_contracts.mjs --check
       - name: build
         run: npm run build
-      - name: test
+      - name: test (excludes slow diagnosis suite)
         env:
           ASHARE_V3_POLICY_RELEASE_PATH: ./submodules/TactiCore/research/ashare/releases/v3_offensive_policy_release_v3.2.0.json
           ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES: 05346a961e01f746055143e0bb5790caa9d6460aa579bb26c085cca20d77b55f
-        run: node --test test/*.test.mjs
+        run: |
+          mapfile -t TEST_FILES < <(find test -maxdepth 1 -type f -name '*.test.mjs' ! -name 'ashare-research-diagnosis.test.mjs' -print | sort)
+          node --test "${TEST_FILES[@]}"
+      - name: test (slow diagnosis suite, hard 240s cap)
+        run: timeout 240s node --test --test-timeout=180000 test/ashare-research-diagnosis.test.mjs

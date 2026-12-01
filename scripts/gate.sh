@@ -64,7 +64,14 @@ node scripts/check-secrets.mjs --tracked
     # contract. v3.4.1-focused files explicitly clear or override these vars.
     export ASHARE_V3_POLICY_RELEASE_PATH="$REPO_ROOT/submodules/TactiCore/research/ashare/releases/v3_offensive_policy_release_v3.2.0.json"
     export ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES='05346a961e01f746055143e0bb5790caa9d6460aa579bb26c085cca20d77b55f'
-    node --max-old-space-size=4096 --test --test-concurrency=1 test/*.test.mjs
+    # The diagnosis acceptance file is a slow suite (~70s) and runs as its own
+    # step below, under a hard timeout. Excluding it here keeps a normal full
+    # gate from inheriting its cost while still requiring it to pass.
+    mapfile -t FAST_TESTS < <(find test -maxdepth 1 -type f -name '*.test.mjs' ! -name 'ashare-research-diagnosis.test.mjs' -print | sort)
+    node --max-old-space-size=4096 --test --test-concurrency=1 "${FAST_TESTS[@]}"
+    # Slow suite: a timeout is a gate failure, never a silent skip.
+    echo "== slow suite: ashare-research-diagnosis.test.mjs (hard cap 240s) =="
+    timeout 240s node --test --test-timeout=180000 test/ashare-research-diagnosis.test.mjs
   fi
 }
 
