@@ -1,4 +1,4 @@
-import { NewsItem } from '../financeNews.js';
+import type { NewsItem } from '../../contracts/news.js';
 
 // 百度新闻搜索爬虫
 export async function searchBaiduNews(keywords: string[]): Promise<NewsItem[]> {
