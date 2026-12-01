@@ -123,7 +123,7 @@ test('i. a missing non-live research path keeps the not-found error', () => {
 });
 
 test('j. the CLI exits non-zero with the guard error for an aliased --db', () => {
-  const run = spawnSync(process.execPath, [join(ROOT, 'build', 'ashare', 'cli.js'), 'research-snapshot', '--date', DATE, '--db', 'ashare.sqlite'], {
+  const run = spawnSync(process.execPath, [join(ROOT, 'build', 'cli', 'ashareCli.js'), 'research-snapshot', '--date', DATE, '--db', 'ashare.sqlite'], {
     cwd: dir, env: process.env, encoding: 'utf8',
   });
   assert.equal(run.status, 1, run.stderr);

@@ -4,7 +4,10 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 const dir = mkdtempSync(join(tmpdir(), 'ashare-v331-'));
 process.env.ASHARE_DATA_DIR = dir;
@@ -148,7 +151,21 @@ function makeRegime(asOf, regime = 'DEFENSIVE', style = 'BALANCED', extra = {}) 
 }
 
 function makeV331Policy(overrides = {}) {
-  const base = loadApprovedV3Policy();
+  const legacyPath = join(dir, 'v331-legacy-v320.json');
+  writeFileSync(legacyPath, JSON.stringify(V3_OFFENSIVE_POLICY_RELEASE_V3_2_0));
+  const savedPath = process.env.ASHARE_V3_POLICY_RELEASE_PATH;
+  const savedAllowed = process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
+  process.env.ASHARE_V3_POLICY_RELEASE_PATH = legacyPath;
+  process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = '05346a961e01f746055143e0bb5790caa9d6460aa579bb26c085cca20d77b55f';
+  let base;
+  try {
+    base = loadApprovedV3Policy();
+  } finally {
+    if (savedPath === undefined) delete process.env.ASHARE_V3_POLICY_RELEASE_PATH;
+    else process.env.ASHARE_V3_POLICY_RELEASE_PATH = savedPath;
+    if (savedAllowed === undefined) delete process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
+    else process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = savedAllowed;
+  }
   return {
     ...base,
     version: 'v3.3.1',
@@ -179,6 +196,15 @@ function makeV331Policy(overrides = {}) {
     stock_bp1_min_investable_nav_cny: 100_000,
     stock_bp1_block_during_deconcentration: true,
     deconcentration_plan_enabled: false,
+    defensive_reservoir_mode: 'TREASURY_ETF',
+    treat_wealth_as_cash_equivalent: false,
+    gold_core_share_bps: 0,
+    strategic_bond_core_share_bps: 0,
+    lowvol_core_mode: 'LEGACY',
+    align_trigger_mode: 'STANDARD',
+    quality_core_version: 'v1',
+    fundamental_envelope_enabled: false,
+    ice10_floor_enabled: false,
     regime_target_enforced_on_existing_holdings: true,
     align_glide_carryover_bps: 3500,
     equity_align_drift_band_bps: 500,
@@ -780,7 +806,7 @@ test('T1_SELLABLE_LT_QTY + PARTIAL_FILL_DAY2 + idempotency + QUOTE_NOT_READY ear
   db.close();
 
   const cliOut = JSON.parse(execFileSync('node', [
-    'build/ashare/cli.js',
+    'build/cli/ashareCli.js',
     'portfolio-deconcentration-calibrate',
     '--db', pdbPath,
     '--account', 'real-main',
@@ -788,7 +814,7 @@ test('T1_SELLABLE_LT_QTY + PARTIAL_FILL_DAY2 + idempotency + QUOTE_NOT_READY ear
     '--cancel',
     '--confirm',
     '--reason', 'V3_3_1_UNCONDITIONAL_ALIGN',
-  ], { cwd: '/home/jcshi/workspace/FinanceMCP', encoding: 'utf8' }));
+  ], { cwd: REPO_ROOT, encoding: 'utf8' }));
   assert.equal(cliOut.cancelled, true);
   assert.equal(cliOut.updated_count, 1);
 

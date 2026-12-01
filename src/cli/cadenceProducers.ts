@@ -46,13 +46,13 @@
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync } from 'node:fs';
 import { realpathSync } from 'node:fs';
-import { ashareDbPath, ashareResearchDbPath } from './db.js';
-import { diagnoseWatchlist } from './researchDiagnosis.js';
+import { ashareDbPath, ashareResearchDbPath } from '../ashare/db.js';
+import { diagnoseWatchlist } from '../ashare/researchDiagnosis.js';
 import { openMarketCache } from '../portfolio/quotes.js';
 import { buildForwardReview } from '../portfolio/forwardReview.js';
 import { journalFeeEstimator } from '../portfolio/researchJournal.js';
 import { openPortfolioDb, portfolioDbPath } from '../portfolio/db.js';
-import { runResearchCadence, type CadenceRunResult, type CadenceSkipReason, type ResearchCadence } from './researchCadence.js';
+import { runResearchCadence, type CadenceRunResult, type CadenceSkipReason, type ResearchCadence } from '../ashare/researchCadence.js';
 
 export type { CadenceRunResult, CadenceSkipReason, ResearchCadence };
 

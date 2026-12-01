@@ -4,7 +4,7 @@ import { upsertRows } from './db.js';
 import { addDays, isTradeDay, latestTradeDay, previousTradeDay, shanghaiToday, syncTradeCal, tradeDaysBetween } from './ingest.js';
 import { adjustmentRatio, AdjustMode, DataQueryError, parseYmd } from './data.js';
 import { ETF_CANDIDATE_DECLARATIONS, ETF_UNIVERSE } from './etfDeclarations.js';
-import { BASKET_CODES } from '../portfolio/benchmarkDefinitions.js';
+import { BASKET_CODES } from '../contracts/benchmarkDefinitions.js';
 import { discoverEtfUniverse, ETF_DYNAMIC_SYNC_LIMIT } from './etfResearch.js';
 
 /**

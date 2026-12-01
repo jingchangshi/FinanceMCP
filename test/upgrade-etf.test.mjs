@@ -12,7 +12,7 @@ const { discoverEtfUniverse, buildEtfOpportunity, etfIdentity } = await import(p
 const { screenEtfCandidates } = await import(pathToFileURL(resolve(root, 'ashare/etfUniverse.js')).href);
 const { openAshareDb } = await import(pathToFileURL(resolve(root, 'ashare/db.js')).href);
 const { syncEtfForDaily, ETF_PIPELINE_CODES } = await import(pathToFileURL(resolve(root, 'ashare/etf.js')).href);
-const { clearFreeProviderCache } = await import(pathToFileURL(resolve(root, 'ashare/providers/freeProviderRouter.js')).href);
+const { clearFreeProviderCache } = await import(pathToFileURL(resolve(root, 'ashare/freeProviderRouter.js')).href);
 function fixture() {
   const db = new DatabaseSync(':memory:');
   db.exec(`CREATE TABLE fund_basic(ts_code TEXT PRIMARY KEY,name TEXT,fund_type TEXT,invest_type TEXT,type TEXT,benchmark TEXT,status TEXT,list_date TEXT,delist_date TEXT,market TEXT);

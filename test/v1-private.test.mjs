@@ -21,7 +21,7 @@ const TOKEN = 'v1-private-test-token-0123456789abcdef';
 
 const V1_TOOLS = ['ashare_portfolio_daily_report', 'ashare_etf_candidates', 'ashare_portfolio_benchmarks'];
 
-const imported = spawnSync(process.execPath, [join(ROOT, 'build', 'ashare', 'cli.js'), 'portfolio-import'], {
+const imported = spawnSync(process.execPath, [join(ROOT, 'build', 'cli', 'ashareCli.js'), 'portfolio-import'], {
   cwd: dir,
   env: { ...process.env, ASHARE_DATA_DIR: dir, ASHARE_DB_PATH: MARKET_DB, ASHARE_PORTFOLIO_DB_PATH: PORTFOLIO_DB },
   encoding: 'utf8',

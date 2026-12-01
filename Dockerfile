@@ -1,5 +1,5 @@
 # Builder stage
-FROM node:lts-alpine AS builder
+FROM node:22-alpine AS builder
 WORKDIR /app
 
 # Install all dependencies (including dev) and build
@@ -9,7 +9,7 @@ RUN npm ci
 RUN npm run build
 
 # Production stage
-FROM node:lts-alpine AS runner
+FROM node:22-alpine AS runner
 WORKDIR /app
 
 # 创建非 root 用户和用户组

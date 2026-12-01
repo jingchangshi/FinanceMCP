@@ -46,7 +46,7 @@ process.env.ASHARE_TDX_HOSTS = '127.0.0.1:1';
 
 const { openAshareDb } = await import('../build/ashare/db.js');
 const { runCommand } = await import('../build/ashare/commands.js');
-const { clearFreeProviderCache } = await import('../build/ashare/providers/freeProviderRouter.js');
+const { clearFreeProviderCache } = await import('../build/ashare/freeProviderRouter.js');
 const { weekdays, seedReferenceUniverse } = await import('./ashare-fixture.mjs');
 
 const CALENDAR = weekdays('20240102', 40);
@@ -278,7 +278,7 @@ test('a market cache that exists but is not a database is an outage, not an empt
   writeFileSync(junk, 'this is not a sqlite database', 'utf8');
   t.after(() => { try { require('node:fs').unlinkSync(junk); } catch {} });
 
-  const { runRealCadence } = await import('../build/ashare/cadenceProducers.js');
+  const { runRealCadence } = await import('../build/cli/cadenceProducers.js');
   const result = await runRealCadence('weekly', {
     asOf: AS_OF, env: { RESEARCH_CADENCE_ENABLED: '1' },
     marketDbPath: junk, portfolioDbPath: join(dir, 'p-absent.sqlite'),

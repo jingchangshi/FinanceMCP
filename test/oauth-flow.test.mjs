@@ -35,7 +35,7 @@ const ACCOUNT_TOOLS = [
 ];
 
 // 合成账户库（演示快照，不是用户真实账户）。
-const imported = spawnSync(process.execPath, [join(ROOT, 'build', 'ashare', 'cli.js'), 'portfolio-import'], {
+const imported = spawnSync(process.execPath, [join(ROOT, 'build', 'cli', 'ashareCli.js'), 'portfolio-import'], {
   cwd: dir,
   env: { ...process.env, ASHARE_DATA_DIR: dir, ASHARE_DB_PATH: MARKET_DB, ASHARE_PORTFOLIO_DB_PATH: PORTFOLIO_DB },
   encoding: 'utf8',
@@ -815,7 +815,7 @@ test('O11 元数据路径、CORS Mcp-Protocol-Version、协议版本协商与 OA
     const created = spawnSync(
       process.execPath,
       [
-        join(ROOT, 'build', 'ashare', 'cli.js'),
+        join(ROOT, 'build', 'cli', 'ashareCli.js'),
         'oauth-client-create',
         '--name', 'Gemini CLI Test',
         '--redirect-uri', 'https://oauth-redirect.googleusercontent.com/r/*',
@@ -831,7 +831,7 @@ test('O11 元数据路径、CORS Mcp-Protocol-Version、协议版本协商与 OA
 
     const listed = spawnSync(
       process.execPath,
-      [join(ROOT, 'build', 'ashare', 'cli.js'), 'oauth-client-list', '--db', cliDb],
+      [join(ROOT, 'build', 'cli', 'ashareCli.js'), 'oauth-client-list', '--db', cliDb],
       { cwd: ROOT, encoding: 'utf8' },
     );
     assert.equal(listed.status, 0, listed.stderr);

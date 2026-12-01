@@ -8,7 +8,7 @@ const dir = mkdtempSync(join(tmpdir(), 'ashare-engine-'));
 process.env.ASHARE_DATA_DIR = dir;
 process.env.ASHARE_DB_PATH = join(dir, 'cache.sqlite');
 const { openAshareDb, upsertRows, closeAshareDb } = await import('../build/ashare/db.js');
-const { scanMarket, scoreRows, cashScore, LEGACY_SCORE_VERSION, SCORE_VERSION, RESEARCH_SCORE_VERSION } = await import('../build/ashare/analysis.js');
+const { scanMarket, scoreRows, cashScore, LEGACY_SCORE_VERSION, SCORE_VERSION, RESEARCH_SCORE_VERSION, SCORE_RULES } = await import('../build/ashare/analysis.js');
 const { analyzeMarket, factorSnapshot, rawFactors, missingAmount20Codes, sourceQualityForDate, applyObservationQuality, FACTOR_UNITS } = await import('../build/ashare/engine.js');
 const { runAshareTool, ashareToolDefinitions } = await import('../build/ashare/tools.js');
 const { seedMarket, weekdays, STOCKS } = await import('./ashare-fixture.mjs');
@@ -60,6 +60,46 @@ test('V1 exact formula and V2 per-factor attribution preserve all other weights'
   const again = structuredClone(a);
   assert.deepEqual(scoreRows([again], [], LEGACY_SCORE_VERSION).get(a.ts_code), v1);
   assert.deepEqual(again, a);
+});
+
+// Migrated from the retired championCheck acceptance. The frozen V1 Champion
+// declaration and the eligibility floors are part of the scorer contract: an
+// experiment that says "we tested the Champion" is only meaningful while these
+// stay leg-by-leg identical to what the implementation computes.
+const FROZEN_V1_CHAMPION = {
+  version: 'score-1.0.0',
+  weights: { technical: 35, liquidity: 15, fundamental: 30, valuation: 10, sector: 10 },
+  rules: { min_listed_days: 250, min_bars: 130, min_amount20_yi: 1, min_circ_mv_yi: 50 },
+};
+
+test('frozen V1 Champion declaration: version, weights leg by leg, eligibility floors', () => {
+  assert.equal(LEGACY_SCORE_VERSION, FROZEN_V1_CHAMPION.version);
+  assert.deepEqual(SCORE_RULES.weights, FROZEN_V1_CHAMPION.weights,
+    '35/15/30/10/10 must match leg by leg; equal totals are not equal weights');
+  assert.deepEqual({
+    min_listed_days: SCORE_RULES.min_listed_days,
+    min_bars: SCORE_RULES.min_bars,
+    min_amount20_yi: SCORE_RULES.min_amount20_yi,
+    min_circ_mv_yi: SCORE_RULES.min_circ_mv_yi,
+  }, FROZEN_V1_CHAMPION.rules, 'a looser floor admits names the Champion was never validated on');
+});
+
+test('actual V1 score contributions recover the frozen weights leg by leg', () => {
+  const scan = scanMarket(db, date);
+  const breakdowns = [...scoreRows(scan.rows, scan.sectors, LEGACY_SCORE_VERSION).values()];
+  assert.ok(breakdowns.length > 0, 'the fixture must produce scored rows');
+  let checked = 0;
+  for (const b of breakdowns) {
+    for (const [leg, weight] of Object.entries(FROZEN_V1_CHAMPION.weights)) {
+      const component = b.components[leg];
+      const contribution = b.contributions[leg];
+      if (!component) continue;
+      assert.ok(Math.abs(contribution / component - weight) < 1e-9,
+        `${leg}: contribution ${contribution} / component ${component} does not imply the frozen weight ${weight}`);
+      checked += 1;
+    }
+  }
+  assert.ok(checked > 0, 'at least one leg must have been recoverable');
 });
 
 test('missing financial observations stay null while scoring defaults are explicit', () => {

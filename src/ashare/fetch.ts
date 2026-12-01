@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { DatabaseSync } from 'node:sqlite';
-import { fetchFreeDataset } from './providers/freeProviderRouter.js';
+import { fetchFreeDataset } from './freeProviderRouter.js';
 import { resolveDataProviderMode } from './providers/types.js';
 
 /**

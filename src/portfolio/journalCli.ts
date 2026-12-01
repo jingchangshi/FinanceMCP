@@ -4,7 +4,7 @@ import { ashareDbPath } from '../ashare/db.js';
 import { resolveAccountId } from './accounts.js';
 import { openPortfolioDb, portfolioDbPath } from './db.js';
 import { openMarketCache } from './quotes.js';
-import type { PortfolioCliHelpers } from './cli.js';
+import type { PortfolioCliHelpers } from './cliTypes.js';
 import { buildForwardReview } from './forwardReview.js';
 import { evaluateResearchJournal, journalFeeEstimator, listResearchJournal, recordJournalEvaluations, recordResearchJournal } from './researchJournal.js';
 

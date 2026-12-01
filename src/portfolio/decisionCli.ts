@@ -6,7 +6,7 @@ import { resolveAccountId, resolveAccountSnapshot } from './accounts.js';
 import { trustedEvidencePolicy } from './trustedEvidence.js';
 import { openPortfolioDb, portfolioDbPath } from './db.js';
 import { buildDecision, type DecisionAction, type RotationClaim } from './decision.js';
-import type { PortfolioCliHelpers } from './cli.js';
+import type { PortfolioCliHelpers } from './cliTypes.js';
 
 /**
  * `portfolio-decision` 子命令（工作包 C）。

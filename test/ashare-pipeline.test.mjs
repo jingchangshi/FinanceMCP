@@ -133,7 +133,7 @@ test('batch fetch uses free router and slices offset/limit cleanly across cashfl
     throw new Error(`Unexpected fetch: ${u}`);
   };
   try {
-    const { clearFreeProviderCache } = await import('../build/ashare/providers/freeProviderRouter.js');
+    const { clearFreeProviderCache } = await import('../build/ashare/freeProviderRouter.js');
     clearFreeProviderCache();
     const rows = await fetchAll('fina_indicator_vip', { period: '20260930', offset: 1, limit: 3 }, 'ts_code,ann_date,end_date');
     assert.deepEqual(rows.map(r => r.ts_code), ['600001.SH', '600002.SH', '600003.SH']);

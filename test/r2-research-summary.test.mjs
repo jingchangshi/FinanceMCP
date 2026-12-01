@@ -357,7 +357,7 @@ test('10. CLI 端到端：exit 0、合法 JSON、账户库未被修改', () => {
   const beforeCounts = counts();
 
   const result = spawnSync(process.execPath, [
-    'build/ashare/cli.js', 'portfolio-research-summary',
+    'build/cli/ashareCli.js', 'portfolio-research-summary',
     '--account', 'demo-account', '--date', LAST,
     '--market-db', MARKET_MAIN, '--db', PORTFOLIO, '--json',
   ], { cwd: ROOT, env: { ...process.env, ASHARE_DATA_DIR: dir }, encoding: 'utf8' });

@@ -162,10 +162,11 @@ test('an unmatched freeze names the hash that failed instead of failing silently
 // ---- implementation_hash covers signal-affecting code only --------------------
 const BUILD_ASHARE=fileURLToPathImpl(new URL('../build/ashare/',import.meta.url));
 const BUILD_PORTFOLIO=fileURLToPathImpl(new URL('../build/portfolio/',import.meta.url));
+const BUILD_UTILS=fileURLToPathImpl(new URL('../build/utils/',import.meta.url));
 function scratchBuild(){
   const dir=mkdtempSync(join(tmpdir(),'impl-hash-'));
-  cpSync(BUILD_ASHARE,join(dir,'ashare'),{recursive:true});cpSync(BUILD_PORTFOLIO,join(dir,'portfolio'),{recursive:true});
-  return {ashare:join(dir,'ashare'),portfolio:join(dir,'portfolio')};
+  cpSync(BUILD_ASHARE,join(dir,'ashare'),{recursive:true});cpSync(BUILD_PORTFOLIO,join(dir,'portfolio'),{recursive:true});cpSync(BUILD_UTILS,join(dir,'utils'),{recursive:true});
+  return {ashare:join(dir,'ashare'),portfolio:join(dir,'portfolio'),utils:join(dir,'utils')};
 }
 
 test('implementation_hash ignores modules that cannot change an observation, but not ones that can',()=>{
@@ -175,8 +176,8 @@ test('implementation_hash ignores modules that cannot change an observation, but
   writeFileSyncImpl(join(d.ashare,'shadowRun.js'),readFileSyncImpl(join(d.ashare,'shadowRun.js'),'utf8')+'\n// unrelated edit\n');
   writeFileSyncImpl(join(d.ashare,'brand-new-module.js'),'export const x = 1;\n');
   assert.equal(implementationHash(d),base,'unrelated and brand-new modules must not invalidate a freeze');
-  // Each listed module and each fee file must still bind the hash.
-  const bound=[...IMPLEMENTATION_MODULES.map(m=>join(d.ashare,`${m}.js`)),join(d.portfolio,'fees.js'),join(d.portfolio,'rules.js')];
+  // Each listed module, each fee file, and the moved board classifier must still bind the hash.
+  const bound=[...IMPLEMENTATION_MODULES.map(m=>join(d.ashare,`${m}.js`)),join(d.portfolio,'fees.js'),join(d.portfolio,'rules.js'),join(d.utils,'securityCode.js')];
   for(const file of bound){
     const original=readFileSyncImpl(file,'utf8');
     writeFileSyncImpl(file,original+'\n// signal-affecting edit\n');

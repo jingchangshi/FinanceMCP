@@ -13,7 +13,7 @@ const { calculateFees, calibrateFees, feeRulesFor, loadFeeContext } = await impo
 const { portfolioToolDefinitions, ashareToolDefinitions } = await import('../build/ashare/definitions.js');
 const { openPortfolioDb } = await import('../build/portfolio/db.js');
 
-const CLI = join(process.cwd(), 'build', 'ashare', 'cli.js');
+const CLI = join(process.cwd(), 'build', 'cli', 'ashareCli.js');
 const run = args => {
   const r = spawnSync(process.execPath, [CLI, ...args], { cwd: dir, env: process.env, encoding: 'utf8' });
   let json = null; try { json = JSON.parse(r.stdout); } catch {}

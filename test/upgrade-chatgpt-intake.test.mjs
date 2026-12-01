@@ -28,7 +28,7 @@ const shanghaiToday = () => new Date(Date.now() + 8 * 3600000).toISOString().sli
 let seq = 0;
 function fresh() {
   const file = join(dir, `portfolio-${seq += 1}.sqlite`);
-  const imported = spawnSync(process.execPath, [join(ROOT, 'build', 'ashare', 'cli.js'), 'portfolio-import'], {
+  const imported = spawnSync(process.execPath, [join(ROOT, 'build', 'cli', 'ashareCli.js'), 'portfolio-import'], {
     cwd: dir, encoding: 'utf8', env: { ...process.env, ASHARE_DATA_DIR: dir, ASHARE_DB_PATH: MARKET_DB, ASHARE_PORTFOLIO_DB_PATH: file },
   });
   assert.equal(imported.status, 0, imported.stderr);

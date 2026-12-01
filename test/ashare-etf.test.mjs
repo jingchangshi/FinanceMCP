@@ -25,7 +25,7 @@ const {
 } = etf;
 const { ashareToolDefinitions } = await import('../build/ashare/definitions.js');
 const { runAshareTool } = await import('../build/ashare/tools.js');
-const { clearFreeProviderCache } = await import('../build/ashare/providers/freeProviderRouter.js');
+const { clearFreeProviderCache } = await import('../build/ashare/freeProviderRouter.js');
 const { weekdays } = await import('./ashare-fixture.mjs');
 
 const DATES = weekdays('20260105', 30);

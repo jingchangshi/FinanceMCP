@@ -209,7 +209,7 @@ const at = (ymd, hm = '12:00') => Date.parse(`${ymd.slice(0, 4)}-${ymd.slice(4, 
 let seq = 0;
 function fresh() {
   const file = join(dir, `portfolio-${seq += 1}.sqlite`);
-  const imported = spawnSync(process.execPath, [join(process.cwd(), 'build', 'ashare', 'cli.js'), 'portfolio-import'], {
+  const imported = spawnSync(process.execPath, [join(process.cwd(), 'build', 'cli', 'ashareCli.js'), 'portfolio-import'], {
     cwd: dir, encoding: 'utf8',
     env: { ...process.env, ASHARE_DATA_DIR: dir, ASHARE_DB_PATH: MARKET_DB, ASHARE_PORTFOLIO_DB_PATH: file },
   });

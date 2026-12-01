@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 const dir = mkdtempSync(join(tmpdir(), 'ashare-v3-buckets-'));
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
+const SUBMODULE_ROOT = join(REPO_ROOT, 'submodules', 'TactiCore');
+
 process.env.ASHARE_DATA_DIR = dir;
 process.env.ASHARE_DB_PATH = join(dir, 'ashare.sqlite');
 process.env.ASHARE_PORTFOLIO_DB_PATH = join(dir, 'portfolio.sqlite');
@@ -140,7 +144,7 @@ const grossOf = (action, codes) => buyLegs(action)
   .filter(leg => codes.includes(leg.ts_code))
   .reduce((sum, leg) => sum + leg.gross_cents, 0);
 
-test('P0-3: OFFENSIVE + GROWTH_LEADING 按目标持仓差额跨桶配置，成长桶只取 EXP-01 前 3 只', () => {
+test('P0-3: OFFENSIVE + GROWTH_LEADING 按目标持仓差额跨桶配置，成长桶只取 EXP-01 前 3 只', () => withLegacyV320Policy(() => {
   const db = freshDb();
   try {
     const holding = {
@@ -189,9 +193,9 @@ test('P0-3: OFFENSIVE + GROWTH_LEADING 按目标持仓差额跨桶配置，成�
   } finally {
     db.close();
   }
-});
+}));
 
-test('P0-3: 已持有的桶成员按“目标 - 现有持仓”差额减少买入，而不是均分新增现金', () => {
+test('P0-3: 已持有的桶成员按“目标 - 现有持仓”差额减少买入，而不是均分新增现金', () => withLegacyV320Policy(() => {
   const db = freshDb();
   try {
     const heldGrowth = {
@@ -217,9 +221,9 @@ test('P0-3: 已持有的桶成员按“目标 - 现有持仓”差额减少买�
   } finally {
     db.close();
   }
-});
+}));
 
-test('P0-3: DEFENSIVE 档权益预算进入防御红利桶，不使用成长/价值桶', () => {
+test('P0-3: DEFENSIVE 档权益预算进入防御红利桶，不使用成长/价值桶', () => withLegacyV320Policy(() => {
   const db = freshDb();
   try {
     const cashCents = 10_000_000;
@@ -242,9 +246,9 @@ test('P0-3: DEFENSIVE 档权益预算进入防御红利桶，不使用成长/价
   } finally {
     db.close();
   }
-});
+}));
 
-test('P0-3: 国债蓄水池缺少行情时不买、不臆造价格，并留下阻断说明', () => {
+test('P0-3: 国债蓄水池缺少行情时不买、不臆造价格，并留下阻断说明', () => withLegacyV320Policy(() => {
   const db = freshDb();
   try {
     const cashCents = 9_900_000;
@@ -264,9 +268,9 @@ test('P0-3: 国债蓄水池缺少行情时不买、不臆造价格，并留下�
   } finally {
     db.close();
   }
-});
+}));
 
-test('P0-3: 防御桶待配置金额低于 5,000 元时跳过蓄水池并说明原因', () => {
+test('P0-3: 防御桶待配置金额低于 5,000 元时跳过蓄水池并说明原因', () => withLegacyV320Policy(() => {
   const db = freshDb();
   try {
     const out = run(db, {
@@ -283,9 +287,9 @@ test('P0-3: 防御桶待配置金额低于 5,000 元时跳过蓄水池并说明�
   } finally {
     db.close();
   }
-});
+}));
 
-test('P0-3: 某个风格桶无合格成员时跳过该桶，绝不把预算转嫁给另一只 ETF', () => {
+test('P0-3: 某个风格桶无合格成员时跳过该桶，绝不把预算转嫁给另一只 ETF', () => withLegacyV320Policy(() => {
   const db = freshDb();
   try {
     const cashCents = 9_900_000;
@@ -306,9 +310,9 @@ test('P0-3: 某个风格桶无合格成员时跳过该桶，绝不把预算转�
   } finally {
     db.close();
   }
-});
+}));
 
-test('P0-3: 被禁买的超级 ETF 不得进入风格桶买单', () => {
+test('P0-3: 被禁买的超级 ETF 不得进入风格桶买单', () => withLegacyV320Policy(() => {
   const db = freshDb();
   try {
     const blockedGrowth = candidateRow({
@@ -329,9 +333,9 @@ test('P0-3: 被禁买的超级 ETF 不得进入风格桶买单', () => {
   } finally {
     db.close();
   }
-});
+}));
 
-test('P0-3: DEF→OFF 时卖出超额 511010 作为权益融资腿，并保留防御目标', () => {
+test('P0-3: DEF→OFF 时卖出超额 511010 作为权益融资腿，并保留防御目标', () => withLegacyV320Policy(() => {
   const db = freshDb();
   try {
     // 15% 权益（159558）+ 85% 国债，无现金；切到 OFFENSIVE 需要融资。
@@ -368,9 +372,9 @@ test('P0-3: DEF→OFF 时卖出超额 511010 作为权益融资腿，并保留�
   } finally {
     db.close();
   }
-});
+}));
 
-test('P0-3: 蓄水池买入只认当日新鲜报价且必须 included/未禁买', () => {
+test('P0-3: 蓄水池买入只认当日新鲜报价且必须 included/未禁买', () => withLegacyV320Policy(() => {
   const staleReservoir = candidateRow({ code: '511010.SH', name: '国债ETF', closeMilli: 50_000, category: 'bond' });
   staleReservoir.data.latest_bar_date = '20261119'; // 旧报价：不得用于买入
   const excludedReservoir = candidateRow({ code: '511010.SH', name: '国债ETF', closeMilli: 100_000, category: 'bond' });
@@ -397,9 +401,9 @@ test('P0-3: 蓄水池买入只认当日新鲜报价且必须 included/未禁买'
       db.close();
     }
   }
-});
+}));
 
-test('P0-3: 蓄水池卖出只有旧报价时改用持仓参考价并明确告警，不臆造当日价', () => {
+test('P0-3: 蓄水池卖出只有旧报价时改用持仓参考价并明确告警，不臆造当日价', () => withLegacyV320Policy(() => {
   const db = freshDb();
   try {
     const staleReservoir = candidateRow({ code: '511010.SH', name: '国债ETF', closeMilli: 50_000, category: 'bond' });
@@ -435,9 +439,9 @@ test('P0-3: 蓄水池卖出只有旧报价时改用持仓参考价并明确告�
   } finally {
     db.close();
   }
-});
+}));
 
-test('P0-3: 底盘已满但个股先锋需要资金时，仍卖出超额 511010 融资；无买入腿不得空卖', () => {
+test('P0-3: 底盘已满但个股先锋需要资金时，仍卖出超额 511010 融资；无买入腿不得空卖', () => withLegacyV320Policy(() => {
   const stockCandidate = {
     ts_code: '601001.SH',
     name: '测试回踩',
@@ -503,9 +507,25 @@ test('P0-3: 底盘已满但个股先锋需要资金时，仍卖出超额 511010 
   } finally {
     dbNoBuys.close();
   }
-});
+}));
 
-test('P0-3 融资按实际整手买入净额：仅价值桶可买时不得按整块底盘缺口卖债', () => {
+
+function withLegacyV320Policy(fn) {
+  const savedPath = process.env.ASHARE_V3_POLICY_RELEASE_PATH;
+  const savedAllowed = process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
+  const legacyPath = join(dir, 'legacy-v320.json');
+  writeFileSync(legacyPath, readFileSync(join(SUBMODULE_ROOT, 'research/ashare/releases/v3_offensive_policy_release_v3.2.0.json')));
+  process.env.ASHARE_V3_POLICY_RELEASE_PATH = legacyPath;
+  process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = '05346a961e01f746055143e0bb5790caa9d6460aa579bb26c085cca20d77b55f';
+  try { return fn(); } finally {
+    if (savedPath === undefined) delete process.env.ASHARE_V3_POLICY_RELEASE_PATH;
+    else process.env.ASHARE_V3_POLICY_RELEASE_PATH = savedPath;
+    if (savedAllowed === undefined) delete process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
+    else process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = savedAllowed;
+  }
+}
+
+test('P0-3 融资按实际整手买入净额：仅价值桶可买时不得按整块底盘缺口卖债', () => withLegacyV320Policy(() => {
   const db = freshDb();
   try {
     const holdings = [
@@ -541,9 +561,9 @@ test('P0-3 融资按实际整手买入净额：仅价值桶可买时不得按整
   } finally {
     db.close();
   }
-});
+}));
 
-test('P0-3 仅个股可买时融资按股票实际净额，且 SELL 在 BUY 之前', () => {
+test('P0-3 仅个股可买时融资按股票实际净额，且 SELL 在 BUY 之前', () => withLegacyV320Policy(() => {
   const stockCandidate = {
     ts_code: '601001.SH', name: '测试回踩', trade_date: ASOF,
     entry_ref_price_milli: 10_000, hard_stop_price_milli: 9_200,
@@ -587,9 +607,9 @@ test('P0-3 仅个股可买时融资按股票实际净额，且 SELL 在 BUY 之�
   } finally {
     db.close();
   }
-});
+}));
 
-test('P0-3 融资门槛：缺口<5,000 但一手国债卖额>=5,000 时仍应融资', () => {
+test('P0-3 融资门槛：缺口<5,000 但一手国债卖额>=5,000 时仍应融资', () => withLegacyV320Policy(() => {
   const stockCandidate = {
     ts_code: '601001.SH', name: '测试回踩', trade_date: ASOF,
     entry_ref_price_milli: 10_000, hard_stop_price_milli: 9_200,
@@ -638,4 +658,4 @@ test('P0-3 融资门槛：缺口<5,000 但一手国债卖额>=5,000 时仍应融
   } finally {
     db.close();
   }
-});
+}));

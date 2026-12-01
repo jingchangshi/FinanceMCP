@@ -19,7 +19,7 @@ const {
   V3_OFFENSIVE_POLICY_RELEASE_V3_1_0,
   V3_OFFENSIVE_POLICY_RELEASE_V3_2_0,
   V3_POLICY_V3_1_0_HASH,
-  V3_POLICY_EXPECTED_HASH,
+  V3_POLICY_LEGACY_V3_2_0_HASH,
   loadApprovedV3Policy,
 } = await import('../build/portfolio/v3Policy.js');
 const {
@@ -247,11 +247,42 @@ function seedPhase3StockMarket(name, asOfOpt) {
   return { db, days, asOf };
 }
 
+
+function withLegacyV320Policy(fn) {
+  const savedPath = process.env.ASHARE_V3_POLICY_RELEASE_PATH;
+  const savedAllowed = process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
+  const legacyPath = join(dir, 'phase3-legacy-v320.json');
+  writeFileSync(legacyPath, JSON.stringify(V3_OFFENSIVE_POLICY_RELEASE_V3_2_0));
+  process.env.ASHARE_V3_POLICY_RELEASE_PATH = legacyPath;
+  process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = V3_POLICY_LEGACY_V3_2_0_HASH;
+  try {
+    return fn();
+  } finally {
+    if (savedPath === undefined) delete process.env.ASHARE_V3_POLICY_RELEASE_PATH;
+    else process.env.ASHARE_V3_POLICY_RELEASE_PATH = savedPath;
+    if (savedAllowed === undefined) delete process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
+    else process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = savedAllowed;
+  }
+}
+
 test('T1: 签名策略版本 v3.2.0 哈希校验与准入账本放行（含 v3.1.0 向后兼容）', () => {
-  const policy = loadApprovedV3Policy();
+  const savedPath = process.env.ASHARE_V3_POLICY_RELEASE_PATH;
+  const savedAllowed = process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
+  process.env.ASHARE_V3_POLICY_RELEASE_PATH = join(dir, 'embedded-v320.json');
+  writeFileSync(process.env.ASHARE_V3_POLICY_RELEASE_PATH, JSON.stringify(V3_OFFENSIVE_POLICY_RELEASE_V3_2_0));
+  process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = V3_POLICY_LEGACY_V3_2_0_HASH;
+  let policy;
+  try {
+    policy = loadApprovedV3Policy();
+  } finally {
+    if (savedPath === undefined) delete process.env.ASHARE_V3_POLICY_RELEASE_PATH;
+    else process.env.ASHARE_V3_POLICY_RELEASE_PATH = savedPath;
+    if (savedAllowed === undefined) delete process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
+    else process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = savedAllowed;
+  }
   assert.equal(policy.approved, true);
   assert.equal(policy.version, 'v3.2.0');
-  assert.equal(policy.content_hash, V3_POLICY_EXPECTED_HASH);
+  assert.equal(policy.content_hash, V3_POLICY_LEGACY_V3_2_0_HASH);
   assert.equal(policy.bp1_pullback_enabled, true);
   assert.equal(policy.bp2_breakout_enabled, false);
   assert.equal(policy.bp2_breakout_status, 'DROPPED_NEGATIVE_OOS');
@@ -303,10 +334,10 @@ test('T1: 签名策略版本 v3.2.0 哈希校验与准入账本放行（含 v3.1
   }
 });
 
-test('T2: 个股波段选股器仅启用 BP1_PULLBACK+QualityCore 并淘汰 BP2 与不合规标的', () => {
+test('T2: 个股波段选股器仅启用 BP1_PULLBACK+QualityCore 并淘汰 BP2 与不合规标的', () => withLegacyV320Policy(() => {
   const { db, asOf } = seedPhase3StockMarket('screener');
   try {
-    const res = screenStockSwingCandidates(db, asOf);
+    const res = screenStockSwingCandidates(db, asOf, { policy: loadApprovedV3Policy({ asOf }) });
     assert.equal(res.bp1_pullback_enabled, true);
     assert.equal(res.bp2_breakout_enabled, false);
     assert.equal(res.bp2_status, 'DROPPED_NEGATIVE_OOS');
@@ -320,9 +351,9 @@ test('T2: 个股波段选股器仅启用 BP1_PULLBACK+QualityCore 并淘汰 BP2 
   } finally {
     db.close();
   }
-});
+}));
 
-test('T3: P3 个股波段先锋真实买入定仓 + 日报禁词/数字追溯 + 剔除 REVERSAL 接飞刀', () => {
+test('T3: P3 个股波段先锋真实买入定仓 + 日报禁词/数字追溯 + 剔除 REVERSAL 接飞刀', () => withLegacyV320Policy(() => {
   const { db: mDb, days, asOf } = seedPhase3StockMarket('e2e');
   const pDb = openPortfolioDb(join(dir, 'e2e-portfolio.sqlite'), { marketPath: join(dir, 'e2e-market.sqlite') });
   try {
@@ -407,9 +438,9 @@ test('T3: P3 个股波段先锋真实买入定仓 + 日报禁词/数字追溯 + 
     mDb.close();
     pDb.close();
   }
-});
+}));
 
-test('T4: L2 熔断前置（重仓换马 -12%->0%，分散后 -15%->15%）与国债 ETF 豁免', () => {
+test('T4: L2 熔断前置（重仓换马 -12%->0%，分散后 -15%->15%）与国债 ETF 豁免', () => withLegacyV320Policy(() => {
   const { db: mDb, days, asOf } = seedPhase3StockMarket('l2breaker');
   const pDb = openPortfolioDb(join(dir, 'l2-portfolio.sqlite'), { marketPath: join(dir, 'l2breaker-market.sqlite') });
   try {
@@ -501,9 +532,9 @@ test('T4: L2 熔断前置（重仓换马 -12%->0%，分散后 -15%->15%）与国
     mDb.close();
     pDb.close();
   }
-});
+}));
 
-test('T5: 当日卖出 T+1 待交收在增量确认真实账户下不阻断 gate.satisfied，且 V3 结论无旧版防御话术', () => {
+test('T5: 当日卖出 T+1 待交收在增量确认真实账户下不阻断 gate.satisfied，且 V3 结论无旧版防御话术', () => withLegacyV320Policy(() => {
   const { db: mDb, days, asOf } = seedPhase3StockMarket('t5settle');
   const pDb = openPortfolioDb(join(dir, 't5-portfolio.sqlite'), { marketPath: join(dir, 't5settle-market.sqlite') });
   try {
@@ -588,9 +619,9 @@ test('T5: 当日卖出 T+1 待交收在增量确认真实账户下不阻断 gate
     mDb.close();
     pDb.close();
   }
-});
+}));
 
-test('T6: 159558 BOTTOM_GRIND_25 校准拆分、2日防守确认、四门槛磨底回补/+7.5%止盈/超配34%兑现及日报自洽', () => {
+test('T6: 159558 BOTTOM_GRIND_25 校准拆分、2日防守确认、四门槛磨底回补/+7.5%止盈/超配34%兑现及日报自洽', () => withLegacyV320Policy(() => {
   const days = weekdays('20260401', 170);
   const novFirstIdx = days.findIndex(d => d.startsWith('202611'));
   const calAsOf = days.at(-1);
@@ -1011,4 +1042,4 @@ test('T6: 159558 BOTTOM_GRIND_25 校准拆分、2日防守确认、四门槛磨�
     mDb.close();
     pDb.close();
   }
-});
+}));

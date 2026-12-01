@@ -29,10 +29,10 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, hostname, userInfo } from 'node:os';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const LIVE_DIR = process.env.ASHARE_LIVE_DIR || '/home/jcshi/.local/share/finance-mcp-ashare';
+const LIVE_DIR = process.env.ASHARE_LIVE_DIR || join(homedir(), '.local/share/finance-mcp-ashare');
 const CONTAINER = process.env.ASHARE_CONTAINER || 'finance-mcp-ashare';
 const DB = `${LIVE_DIR}/ashare.sqlite`;
 const TABLES = ['report', 'watchlist', 'watchlist_change', 'stock_score', 'quality_check', 'signal_evidence', 'data_audit'];

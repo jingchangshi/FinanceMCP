@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 
 const dir = mkdtempSync(join(tmpdir(), 'ashare-v3-audit-a-'));
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
+const SUBMODULE_ROOT = join(REPO_ROOT, 'submodules', 'TactiCore');
+
 process.env.ASHARE_DATA_DIR = dir;
 process.env.ASHARE_DB_PATH = join(dir, 'ashare.sqlite');
 process.env.ASHARE_PORTFOLIO_DB_PATH = join(dir, 'portfolio.sqlite');
@@ -14,6 +19,7 @@ const { openAshareDb, upsertRows } = await import('../build/ashare/db.js');
 const { openPortfolioDb, ensurePortfolioV3Schema } = await import('../build/portfolio/db.js');
 const { evaluateMarketRegime } = await import('../build/ashare/marketRegime.js');
 const { screenStockSwingCandidates } = await import('../build/ashare/stockSwingScreener.js');
+const { loadApprovedV3Policy } = await import('../build/portfolio/v3Policy.js');
 const { runActionEngine, syncAccountV3State } = await import('../build/portfolio/actionEngine.js');
 const { inferBoard, tradabilityOf } = await import('../build/portfolio/rules.js');
 const { feeRulesFor } = await import('../build/portfolio/fees.js');
@@ -86,7 +92,23 @@ function openDbPair(name) {
 
 // ---------------------------------------------------------------- P0-1 止损跟踪
 
-test('P0-1 migration: entry_adj_factor is added idempotently to a legacy tracker table', () => {
+
+function withLegacyV320Policy(fn) {
+  const savedPath = process.env.ASHARE_V3_POLICY_RELEASE_PATH;
+  const savedAllowed = process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
+  const legacyPath = join(dir, 'legacy-v320.json');
+  writeFileSync(legacyPath, readFileSync(join(SUBMODULE_ROOT, 'research/ashare/releases/v3_offensive_policy_release_v3.2.0.json')));
+  process.env.ASHARE_V3_POLICY_RELEASE_PATH = legacyPath;
+  process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = '05346a961e01f746055143e0bb5790caa9d6460aa579bb26c085cca20d77b55f';
+  try { return fn(); } finally {
+    if (savedPath === undefined) delete process.env.ASHARE_V3_POLICY_RELEASE_PATH;
+    else process.env.ASHARE_V3_POLICY_RELEASE_PATH = savedPath;
+    if (savedAllowed === undefined) delete process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
+    else process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = savedAllowed;
+  }
+}
+
+test('P0-1 migration: entry_adj_factor is added idempotently to a legacy tracker table', () => withLegacyV320Policy(() => {
   const path = join(dir, 'legacy-tracker.sqlite');
   const db = new DatabaseSync(path);
   try {
@@ -103,9 +125,9 @@ test('P0-1 migration: entry_adj_factor is added idempotently to a legacy tracker
   } finally {
     db.close();
   }
-});
+}));
 
-test('P0-1 re-buy after CLOSED must not resurrect a ghost high stop', () => {
+test('P0-1 re-buy after CLOSED must not resurrect a ghost high stop', () => withLegacyV320Policy(() => {
   const { mDb, pDb } = openDbPair('ghost');
   try {
     const days = weekdays('20260901', 12);
@@ -138,9 +160,9 @@ test('P0-1 re-buy after CLOSED must not resurrect a ghost high stop', () => {
     pDb.close();
     mDb.close();
   }
-});
+}));
 
-test('P0-1 ex-right 2:1 split must not false-trigger the stored stop', () => {
+test('P0-1 ex-right 2:1 split must not false-trigger the stored stop', () => withLegacyV320Policy(() => {
   const { mDb, pDb } = openDbPair('split');
   try {
     const days = weekdays('20260901', 25);
@@ -168,9 +190,9 @@ test('P0-1 ex-right 2:1 split must not false-trigger the stored stop', () => {
     pDb.close();
     mDb.close();
   }
-});
+}));
 
-test('P0-1 tracker lifecycle follows actual holdings, not sell recommendations', () => {
+test('P0-1 tracker lifecycle follows actual holdings, not sell recommendations', () => withLegacyV320Policy(() => {
   const { mDb, pDb } = openDbPair('lifecycle');
   try {
     const days = weekdays('20260901', 25);
@@ -220,9 +242,9 @@ test('P0-1 tracker lifecycle follows actual holdings, not sell recommendations',
     pDb.close();
     mDb.close();
   }
-});
+}));
 
-test('P0-1 legacy OPEN row resolves its entry basis from entry_date adj_factor', () => {
+test('P0-1 legacy OPEN row resolves its entry basis from entry_date adj_factor', () => withLegacyV320Policy(() => {
   const { mDb, pDb } = openDbPair('legacy-entry-factor');
   try {
     const days = weekdays('20260901', 25);
@@ -246,9 +268,9 @@ test('P0-1 legacy OPEN row resolves its entry basis from entry_date adj_factor',
     pDb.close();
     mDb.close();
   }
-});
+}));
 
-test('P0-1 stock entry-factor lookup miss stays unscaled and keeps entry_adj_factor NULL', () => {
+test('P0-1 stock entry-factor lookup miss stays unscaled and keeps entry_adj_factor NULL', () => withLegacyV320Policy(() => {
   const { mDb, pDb } = openDbPair('legacy-miss');
   try {
     const days = weekdays('20260901', 25);
@@ -272,9 +294,9 @@ test('P0-1 stock entry-factor lookup miss stays unscaled and keeps entry_adj_fac
     pDb.close();
     mDb.close();
   }
-});
+}));
 
-test('P0-1 ETF legacy tracker uses fund_adj, never the stock adj_factor table', () => {
+test('P0-1 ETF legacy tracker uses fund_adj, never the stock adj_factor table', () => withLegacyV320Policy(() => {
   const { mDb, pDb } = openDbPair('etf-entry-factor');
   try {
     const days = weekdays('20260901', 25);
@@ -300,9 +322,9 @@ test('P0-1 ETF legacy tracker uses fund_adj, never the stock adj_factor table', 
     pDb.close();
     mDb.close();
   }
-});
+}));
 
-test('P0-1 new tracker without a real as-of factor keeps NULL and does not scale', () => {
+test('P0-1 new tracker without a real as-of factor keeps NULL and does not scale', () => withLegacyV320Policy(() => {
   const { mDb, pDb } = openDbPair('no-factor-new');
   try {
     const days = weekdays('20260901', 12);
@@ -319,9 +341,9 @@ test('P0-1 new tracker without a real as-of factor keeps NULL and does not scale
     pDb.close();
     mDb.close();
   }
-});
+}));
 
-test('P0-1 new tracker records a real as-of factor instead of defaulting to 1', () => {
+test('P0-1 new tracker records a real as-of factor instead of defaulting to 1', () => withLegacyV320Policy(() => {
   const { mDb, pDb } = openDbPair('real-factor-new');
   try {
     const days = weekdays('20260901', 12);
@@ -335,9 +357,9 @@ test('P0-1 new tracker records a real as-of factor instead of defaulting to 1', 
     pDb.close();
     mDb.close();
   }
-});
+}));
 
-test('P0-1 missing current factor skips scaling even with a stored entry factor', () => {
+test('P0-1 missing current factor skips scaling even with a stored entry factor', () => withLegacyV320Policy(() => {
   const { mDb, pDb } = openDbPair('no-current-factor');
   try {
     const days = weekdays('20260901', 12);
@@ -358,9 +380,9 @@ test('P0-1 missing current factor skips scaling even with a stored entry factor'
     pDb.close();
     mDb.close();
   }
-});
+}));
 
-test('P0-1 an ordinary open position still exits on the MA20 trail', () => {
+test('P0-1 an ordinary open position still exits on the MA20 trail', () => withLegacyV320Policy(() => {
   const { mDb, pDb } = openDbPair('trail');
   try {
     const days = weekdays('20260901', 25);
@@ -383,11 +405,11 @@ test('P0-1 an ordinary open position still exits on the MA20 trail', () => {
     pDb.close();
     mDb.close();
   }
-});
+}));
 
 // ---------------------------------------------------------------- P0-2 个股 MA20 无条件离场
 
-test('P0-2 stock exits below MA20 without +15% arming (EXP-V3-02 parity)', () => {
+test('P0-2 stock exits below MA20 without +15% arming (EXP-V3-02 parity)', () => withLegacyV320Policy(() => {
   const { mDb, pDb } = openDbPair('ma20-stock');
   try {
     const days = weekdays('20260901', 25);
@@ -410,9 +432,9 @@ test('P0-2 stock exits below MA20 without +15% arming (EXP-V3-02 parity)', () =>
     pDb.close();
     mDb.close();
   }
-});
+}));
 
-test('P0-2 stock above MA20 holds without arming', () => {
+test('P0-2 stock above MA20 holds without arming', () => withLegacyV320Policy(() => {
   const { mDb, pDb } = openDbPair('ma20-hold');
   try {
     const days = weekdays('20260901', 25);
@@ -433,9 +455,9 @@ test('P0-2 stock above MA20 holds without arming', () => {
     pDb.close();
     mDb.close();
   }
-});
+}));
 
-test('P0-2 ETF MA20 uses fund_adj/fund_daily: a dividend must not create a false breakdown', () => {
+test('P0-2 ETF MA20 uses fund_adj/fund_daily: a dividend must not create a false breakdown', () => withLegacyV320Policy(() => {
   const { mDb, pDb } = openDbPair('etf-ma20-div');
   try {
     const days = weekdays('20260901', 25);
@@ -465,9 +487,9 @@ test('P0-2 ETF MA20 uses fund_adj/fund_daily: a dividend must not create a false
     pDb.close();
     mDb.close();
   }
-});
+}));
 
-test('P0-2 ETF tracker rows keep the armed-only MA20 semantics', () => {
+test('P0-2 ETF tracker rows keep the armed-only MA20 semantics', () => withLegacyV320Policy(() => {
   const { mDb, pDb } = openDbPair('ma20-etf');
   try {
     const days = weekdays('20260901', 25);
@@ -491,28 +513,28 @@ test('P0-2 ETF tracker rows keep the armed-only MA20 semantics', () => {
     pDb.close();
     mDb.close();
   }
-});
+}));
 
-test('P0-2 requireIndustryTop30 defaults to false (EXP-V3-02) and stays explicitly opt-in', () => {
+test('P0-2 requireIndustryTop30 defaults to false (EXP-V3-02) and stays explicitly opt-in', () => withLegacyV320Policy(() => {
   const { db: mDb, asOf } = seedDepthMarket('ind30');
   try {
-    const dflt = screenStockSwingCandidates(mDb, asOf, { maxCandidates: 10 });
+    const dflt = screenStockSwingCandidates(mDb, asOf, { maxCandidates: 10, policy: loadApprovedV3Policy({ asOf }) });
     assert.equal(dflt.qualified_count, 10, '默认不得按行业前 30% 过滤');
     assert.equal(dflt.candidates.length, 10);
     assert.ok(dflt.candidates.some(c => c.industry === '弱行业'), '行业排名靠后的合格回踩股默认应入围');
 
-    const gated = screenStockSwingCandidates(mDb, asOf, { maxCandidates: 10, requireIndustryTop30: true });
+    const gated = screenStockSwingCandidates(mDb, asOf, { maxCandidates: 10, requireIndustryTop30: true, policy: loadApprovedV3Policy({ asOf }) });
     assert.ok(gated.qualified_count > 0);
     assert.ok(gated.candidates.every(c => c.industry === '强行业'), '显式开启行业过滤后仅前 30% 行业入围');
     assert.ok(!gated.candidates.some(c => c.industry === '弱行业'));
   } finally {
     mDb.close();
   }
-});
+}));
 
 // ---------------------------------------------------------------- P1-1 920 北交所板块
 
-test('P1-1 920xxx.BJ is a restricted board, never executable', () => {
+test('P1-1 920xxx.BJ is a restricted board, never executable', () => withLegacyV320Policy(() => {
   assert.equal(inferBoard('920001.BJ'), '920');
   assert.equal(inferBoard('920001.SH'), '920');
   assert.equal(inferBoard('830799.BJ'), '920');
@@ -521,11 +543,11 @@ test('P1-1 920xxx.BJ is a restricted board, never executable', () => {
   assert.equal(t.tradable, false);
   assert.equal(t.reason, 'permission_restricted');
   assert.equal(tradabilityOf('920001.BJ', { kind: 'ETF' }).tradable, true);
-});
+}));
 
 // ---------------------------------------------------------------- P1-7 费率与候选深度
 
-test('P1-7 whitelisted super ETF codes auto-classify as SUPER_ETF; explicit profiles still win', () => {
+test('P1-7 whitelisted super ETF codes auto-classify as SUPER_ETF; explicit profiles still win', () => withLegacyV320Policy(() => {
   const ctx = { asOf: '20261113', accountId: 'a', profiles: [] };
   const superRules = feeRulesFor(ctx, '159052.SZ', 'ETF');
   assert.equal(superRules.fee_model.classification, 'SUPER_ETF');
@@ -555,7 +577,7 @@ test('P1-7 whitelisted super ETF codes auto-classify as SUPER_ETF; explicit prof
   assert.equal(otherBroker.fee_model.classification, 'NORMAL_ETF', '显式其他 broker 不得套用东财白名单');
   assert.equal(otherBroker.commission_rate, 0.00025);
   assert.equal(otherBroker.commission_min_cents, 500);
-});
+}));
 
 function seedDepthMarket(name) {
   const days = weekdays('20260401', 145);
@@ -660,11 +682,11 @@ function seedDepthMarket(name) {
   return { db, asOf };
 }
 
-test('P1-7 actionEngine scans 10 deep internally but discloses only Top2', () => {
+test('P1-7 actionEngine scans 10 deep internally but discloses only Top2', () => withLegacyV320Policy(() => {
   const { db: mDb, asOf } = seedDepthMarket('depth');
   const pDb = openPortfolioDb(join(dir, 'depth-portfolio.sqlite'), { marketPath: join(dir, 'depth-market.sqlite') });
   try {
-    const screened = screenStockSwingCandidates(mDb, asOf);
+    const screened = screenStockSwingCandidates(mDb, asOf, { policy: loadApprovedV3Policy({ asOf }) });
     assert.equal(screened.qualified_count, 10, `应筛出 10 只合格回踩股，实际=${screened.qualified_count}`);
     assert.equal(screened.candidates.length, 2, '直接调用默认仍按持仓上限截断');
 
@@ -674,7 +696,7 @@ test('P1-7 actionEngine scans 10 deep internally but discloses only Top2', () =>
       marketRegime: evaluateMarketRegime(mDb, asOf),
     });
     assert.equal(out.router.sub_strategies.s_stock_swing, 'ACTIVE');
-    const top10 = screenStockSwingCandidates(mDb, asOf, { maxCandidates: 10 }).candidates;
+    const top10 = screenStockSwingCandidates(mDb, asOf, { maxCandidates: 10, policy: loadApprovedV3Policy({ asOf }) }).candidates;
     assert.equal(out.stock_swing_candidates.length, 2, '对外只披露 policy.stock_max_positions 个候选');
     assert.deepEqual(
       out.stock_swing_candidates.map(c => c.ts_code),
@@ -685,9 +707,9 @@ test('P1-7 actionEngine scans 10 deep internally but discloses only Top2', () =>
     pDb.close();
     mDb.close();
   }
-});
+}));
 
-test('P1-7 the position loop falls through to deeper candidates while disclosure stays Top2', () => {
+test('P1-7 the position loop falls through to deeper candidates while disclosure stays Top2', () => withLegacyV320Policy(() => {
   const { mDb, pDb } = openDbPair('deep-loop');
   try {
     const asOf = '20260911';
@@ -721,4 +743,4 @@ test('P1-7 the position loop falls through to deeper candidates while disclosure
     pDb.close();
     mDb.close();
   }
-});
+}));

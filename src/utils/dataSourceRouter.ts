@@ -3,7 +3,7 @@ import {
   getSourcePriority,
   QVERIS_CONFIG,
   TWINGLY_CONFIG,
-} from '../config.js';
+} from '../config/runtime.js';
 import {
   getQverisToolPlan,
   QverisUnsupportedError,

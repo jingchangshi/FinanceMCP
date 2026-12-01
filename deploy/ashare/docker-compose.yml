@@ -18,7 +18,7 @@ services:
     restart: unless-stopped
     # Schema creation/migration happens here, once, with a writable connection; the MCP
     # server itself only ever opens the cache read-only.
-    command: ["sh", "-c", "node build/ashare/cli.js migrate && exec node build/httpServer.js"]
+    command: ["sh", "-c", "node build/cli/ashareCli.js migrate && exec node build/httpServer.js"]
     # Same uid as the host data directory owner so the SQLite cache is writable.
     user: "${ASHARE_UID:-1003}:${ASHARE_GID:-1003}"
     env_file:
@@ -68,10 +68,10 @@ services:
       # Caddy reaches the container through the Docker bridge; trust it for X-Forwarded-For.
       MCP_TRUST_PROXY: loopback,uniquelocal
     volumes:
-      - ${ASHARE_HOST_DATA_DIR:-/home/jcshi/.local/share/finance-mcp-ashare}:/data
+      - ${ASHARE_HOST_DATA_DIR:-$HOME/.local/share/finance-mcp-ashare}:/data
       # Private account directory (mode 700 on the host). Holds portfolio.sqlite
       # only; never committed to Git and never exposed on the public endpoint.
-      - ${ASHARE_PRIVATE_HOST_DIR:-/home/jcshi/.local/share/ashare-private}:/private
+      - ${ASHARE_PRIVATE_HOST_DIR:-$HOME/.local/share/ashare-private}:/private
     # Loopback only: the public entry point is the existing Caddy :443 listener.
     ports:
       - "127.0.0.1:8130:3000"

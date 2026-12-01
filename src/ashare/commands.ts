@@ -16,7 +16,7 @@ import {
 } from './marketFundamentalDaily.js';
 // 热点行业同步只在 `hotspot-sync` 显式命令里调用；import 本身不触网。
 import { syncSwClassify, syncSwMembers, syncSwIndexDaily, syncThsIndex, syncThsMembers, syncThsIndexDaily, discoverThsCodes } from './industrySync.js';
-import { resolveCalendarSyncEnd } from './providers/freeProviderRouter.js';
+import { resolveCalendarSyncEnd } from './freeProviderRouter.js';
 
 export interface CliHelpers {
   arg(name: string): string | undefined;

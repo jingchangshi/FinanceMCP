@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 // 真实 buildDailyReport 入口回归：验证 2 个股 + 成长/价值/蓄水池腿不被 3 动作上限截断，
 // 以及“理财 wealth 不计入单位化 NAV”时入金不会触发假 L2。
+
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
+const SUBMODULE_ROOT = join(REPO_ROOT, 'submodules', 'TactiCore');
 
 const dir = mkdtempSync(join(tmpdir(), 'ashare-v3-report-actions-'));
 process.env.ASHARE_DATA_DIR = dir;
@@ -211,7 +215,26 @@ function snapshotData({ id, asOf, positions, cashCents, wealthCents = 0 }) {
   };
 }
 
-test('日报输出：2 个个股买单 + 成长/价值/国债蓄水池腿不被 3 动作上限截断', () => {
+
+function withLegacyV320Policy(fn) {
+  const savedPath = process.env.ASHARE_V3_POLICY_RELEASE_PATH;
+  const savedAllowed = process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
+  const legacyPath = join(dir, 'legacy-v320.json');
+  const legacyRelease = JSON.parse(readFileSync(join(SUBMODULE_ROOT, 'research/ashare/releases/v3_offensive_policy_release_v3.2.0.json'), 'utf8'));
+  writeFileSync(legacyPath, JSON.stringify(legacyRelease));
+  process.env.ASHARE_V3_POLICY_RELEASE_PATH = legacyPath;
+  process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = '05346a961e01f746055143e0bb5790caa9d6460aa579bb26c085cca20d77b55f';
+  try {
+    return fn();
+  } finally {
+    if (savedPath === undefined) delete process.env.ASHARE_V3_POLICY_RELEASE_PATH;
+    else process.env.ASHARE_V3_POLICY_RELEASE_PATH = savedPath;
+    if (savedAllowed === undefined) delete process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
+    else process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = savedAllowed;
+  }
+}
+
+test('日报输出：2 个个股买单 + 成长/价值/国债蓄水池腿不被 3 动作上限截断', () => withLegacyV320Policy(() => {
   const mDb = seedMarket('cap');
   const pDb = openPortfolioDb(join(dir, 'cap-portfolio.sqlite'), { marketPath: join(dir, 'cap-market.sqlite') });
   const acc = 'real-report';
@@ -254,9 +277,9 @@ test('日报输出：2 个个股买单 + 成长/价值/国债蓄水池腿不被 
     pDb.close();
     mDb.close();
   }
-});
+}));
 
-test('日报输出：wealth 不计入单位化 NAV，入金 90% 不会触发假 L2', () => {
+test('日报输出：wealth 不计入单位化 NAV，入金 90% 不会触发假 L2', () => withLegacyV320Policy(() => {
   const mDb = seedMarket('wealth');
   const pDb = openPortfolioDb(join(dir, 'wealth-portfolio.sqlite'), { marketPath: join(dir, 'wealth-market.sqlite') });
   const acc = 'real-wealth';
@@ -299,9 +322,9 @@ test('日报输出：wealth 不计入单位化 NAV，入金 90% 不会触发假 
     pDb.close();
     mDb.close();
   }
-});
+}));
 
-test('日报门控：已确认账户+当前快照但从未声明完整性只进 warnings，不阻断可执行腿与 V3 持久化', () => {
+test('日报门控：已确认账户+当前快照但从未声明完整性只进 warnings，不阻断可执行腿与 V3 持久化', () => withLegacyV320Policy(() => {
   const mDb = seedMarket('undeclared');
   const pDb = openPortfolioDb(join(dir, 'undeclared-portfolio.sqlite'), { marketPath: join(dir, 'undeclared-market.sqlite') });
   const acc = 'real-undeclared';
@@ -347,9 +370,9 @@ test('日报门控：已确认账户+当前快照但从未声明完整性只进 
     pDb.close();
     mDb.close();
   }
-});
+}));
 
-test('日报门控：完整性声明滞后到基线日（asOf 前一交易日）只作 warnings，执行腿保持可执行', () => {
+test('日报门控：完整性声明滞后到基线日（asOf 前一交易日）只作 warnings，执行腿保持可执行', () => withLegacyV320Policy(() => {
   const mDb = seedMarket('declared-lag');
   const pDb = openPortfolioDb(join(dir, 'declared-lag-portfolio.sqlite'), { marketPath: join(dir, 'declared-lag-market.sqlite') });
   const acc = 'real-declared-lag';
@@ -393,9 +416,9 @@ test('日报门控：完整性声明滞后到基线日（asOf 前一交易日）
     pDb.close();
     mDb.close();
   }
-});
+}));
 
-test('研究事实包：目标日报告缺失时 execution_plan 与最终状态同源不可执行（保留数量）', () => {
+test('研究事实包：目标日报告缺失时 execution_plan 与最终状态同源不可执行（保留数量）', () => withLegacyV320Policy(() => {
   const mDb = seedMarket('bundle-missing');
   const pDb = openPortfolioDb(join(dir, 'bundle-missing-portfolio.sqlite'), { marketPath: join(dir, 'bundle-missing-market.sqlite') });
   const acc = 'real-bundle';
@@ -447,4 +470,4 @@ test('研究事实包：目标日报告缺失时 execution_plan 与最终状态�
     pDb.close();
     mDb.close();
   }
-});
+}));

@@ -15,7 +15,7 @@ const { openAshareDb, upsertRows, logSync } = await import('../build/ashare/db.j
 const { stockHistory, financialHistory, marketData } = await import('../build/ashare/data.js');
 const { checkQuality, syncSuspend } = await import('../build/ashare/ingest.js');
 const { auditCache, auditDay, fillGaps, GAP_CHECK_MAX_AGE_DAYS } = await import('../build/ashare/audit.js');
-const { clearFreeProviderCache } = await import('../build/ashare/providers/freeProviderRouter.js');
+const { clearFreeProviderCache } = await import('../build/ashare/freeProviderRouter.js');
 const { seedMarket, weekdays, STOCKS } = await import('./ashare-fixture.mjs');
 
 const DATES = weekdays('20260105', 80);

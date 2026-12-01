@@ -3,8 +3,11 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 const dir = mkdtempSync(join(tmpdir(), 'ashare-v340-data-'));
 process.env.ASHARE_DATA_DIR = dir;
@@ -194,7 +197,7 @@ test('FVO DB CRUD, TTL <= 20 trade-day guard, 60d attribution halving, L1 positi
   });
   assert.equal(afterRevoke.effective_delta_bps, 0);
 
-  // CLI roundtrip check via compiled build/ashare/cli.js
+  // CLI roundtrip check via compiled build/cli/ashareCli.js
   importSnapshot(pdb, {
     snapshot_id: 'snap-acc1',
     as_of: days[0],
@@ -208,9 +211,9 @@ test('FVO DB CRUD, TTL <= 20 trade-day guard, 60d attribution halving, L1 positi
   initBaseline(pdb, 'acc-1', { asOf: days[0], snapshotId: 'snap-acc1' });
   confirmRealAccount(pdb, 'acc-1', { confirm: true, note: 'test' });
   const cliOut = execFileSync(process.execPath, [
-    'build/ashare/cli.js', 'portfolio-fvo', 'list', '--account', 'acc-1',
+    'build/cli/ashareCli.js', 'portfolio-fvo', 'list', '--account', 'acc-1',
   ], {
-    cwd: '/home/jcshi/workspace/FinanceMCP',
+    cwd: REPO_ROOT,
     env: { ...process.env, ASHARE_PORTFOLIO_DB_PATH: join(dir, 'fvo-portfolio.sqlite'), ASHARE_DB_PATH: join(dir, 'fvo-market.sqlite') },
     encoding: 'utf8',
   });

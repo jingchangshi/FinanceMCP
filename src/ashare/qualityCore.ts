@@ -58,6 +58,13 @@ export function evaluateQualityCoreV2(row: QualityCoreV2Input | null | undefined
   if (!/^\d{8}$/.test(endDate) || !/^\d{8}$/.test(annDate) || annDate > asOf || annDate < endDate) {
     failed.push('LOOKAHEAD_ANN_DATE');
   }
+  if (/^\d{8}$/.test(endDate) && /^\d{8}$/.test(asOf)) {
+    const parseYmd = (value: string): number => Date.UTC(
+      Number(value.slice(0, 4)), Number(value.slice(4, 6)) - 1, Number(value.slice(6, 8)),
+    );
+    const ageDays = (parseYmd(asOf) - parseYmd(endDate)) / 86_400_000;
+    if (ageDays < 0 || ageDays > 550) failed.push('STALE_OR_FUTURE_REPORT');
+  }
   const mult = annualizeQuarterMultiplier(endDate);
   const roeDtAnn = row.roe_dt != null && Number.isFinite(row.roe_dt) ? row.roe_dt * mult : null;
   if (roeDtAnn === null || !(roeDtAnn > 6.0)) failed.push('LOW_ROE_DT');

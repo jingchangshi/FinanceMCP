@@ -38,7 +38,7 @@ until state="$(docker inspect -f '{{.State.Status}}/{{if .State.Health}}{{.State
   waited=$((waited + 10))
 done
 [ "$waited" -gt 0 ] && echo "waited ${waited}s for $CONTAINER ($state)"
-if docker exec "$CONTAINER" node build/ashare/cli.js daily "$@" >"$OUT" 2>"$ERR"; then
+if docker exec "$CONTAINER" node build/cli/ashareCli.js daily "$@" >"$OUT" 2>"$ERR"; then
   echo "finance-ashare daily ok: $OUT"
   grep -E '"(report_id|status|trade_date|skipped)"' "$OUT" | head -5
   # Observe frozen research only after the market pipeline finishes. Uses the same
@@ -53,7 +53,7 @@ if docker exec "$CONTAINER" node build/ashare/cli.js daily "$@" >"$OUT" 2>"$ERR"
 # goal-1109 P0-3：显式区分"市场日报成功"与"前瞻观察闭环成功"。
 # closed_loop 取值：ok（观察已记录）/ failed（观察失败且单元失败）/
 # skipped_no_freeze（无冻结协议或冻结期未到，属单次 OK）。
-    if [ -n "$OBS_DATE" ] && docker exec "$CONTAINER" node build/ashare/cli.js research-validation observe \
+    if [ -n "$OBS_DATE" ] && docker exec "$CONTAINER" node build/cli/ashareCli.js research-validation observe \
       --source /data/ashare.sqlite --research-db /data/research-validation/validation.sqlite --as-of "$OBS_DATE" \
       >"$VAL_OUT" 2>"$VAL_ERR"; then
       if jq -e '.status == "UNAVAILABLE"' "$VAL_OUT" >/dev/null 2>&1; then

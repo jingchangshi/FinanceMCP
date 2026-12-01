@@ -17,7 +17,7 @@ const { generateReport } = await import('../build/ashare/report.js');
 const { isRateLimit } = await import('../build/ashare/fetch.js');
 const { TdxSession } = await import('../build/ashare/providers/tdxClient.js');
 const { fetchTencentDailyBars, parseTencentQuoteLine } = await import('../build/ashare/providers/tencentClient.js');
-const { clearFreeProviderCache, fetchFreeDataset, isFinalAshareClose } = await import('../build/ashare/providers/freeProviderRouter.js');
+const { clearFreeProviderCache, fetchFreeDataset, isFinalAshareClose } = await import('../build/ashare/freeProviderRouter.js');
 const { runHotspotPipeline } = await import('../build/ashare/hotspotPipeline.js');
 const { weekdays, seedMarket } = await import('./ashare-fixture.mjs');
 

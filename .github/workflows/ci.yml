@@ -1,0 +1,42 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  ASHARE_INVESTOR_ROOT: /nonexistent-ci-guard
+  TACTICORE_ROOT: /nonexistent-ci-guard
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - name: check-secrets --tracked
+        run: node scripts/check-secrets.mjs --tracked
+      - name: no_machine_paths_lint
+        run: node scripts/no_machine_paths_lint.mjs
+      - name: ts_dsm_lint
+        run: node scripts/ts_dsm_lint.mjs
+      - name: sync_tacticore_contracts --check
+        run: node scripts/sync_tacticore_contracts.mjs --check
+      - name: build
+        run: npm run build
+      - name: test (excludes slow diagnosis suite)
+        env:
+          ASHARE_V3_POLICY_RELEASE_PATH: ./submodules/TactiCore/research/ashare/releases/v3_offensive_policy_release_v3.2.0.json
+          ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES: 05346a961e01f746055143e0bb5790caa9d6460aa579bb26c085cca20d77b55f
+        run: |
+          mapfile -t TEST_FILES < <(find test -maxdepth 1 -type f -name '*.test.mjs' ! -name 'ashare-research-diagnosis.test.mjs' -print | sort)
+          node --test "${TEST_FILES[@]}"
+      - name: test (slow diagnosis suite, hard 240s cap)
+        run: timeout 240s node --test --test-timeout=180000 test/ashare-research-diagnosis.test.mjs

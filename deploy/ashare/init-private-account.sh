@@ -46,7 +46,7 @@ cp -f "$SNAPSHOT" "$PRIVATE_DIR/$(basename "$SNAPSHOT")"
 chmod 600 "$PRIVATE_DIR/$(basename "$SNAPSHOT")"
 SNAPSHOT_IN_CONTAINER="/private/$(basename "$SNAPSHOT")"
 
-run() { docker exec "$CONTAINER" node build/ashare/cli.js "$@"; }
+run() { docker exec "$CONTAINER" node build/cli/ashareCli.js "$@"; }
 
 echo "== 1. dry run (validation + per-item reconciliation, no write) =="
 run portfolio-import --file "$SNAPSHOT_IN_CONTAINER" --dry-run --db "$DB" "$@"
@@ -72,7 +72,7 @@ run portfolio-completeness-set --account "$ACCOUNT" --as-of "$AS_OF" \
   --events-through "$AS_OF" --unreported-risk no --recorded-by operator --confirm --db "$DB"
 
 echo "== 5. the user themselves confirms the ledger is the real account =="
-echo "   run: docker exec $CONTAINER node build/ashare/cli.js \\"
+echo "   run: docker exec $CONTAINER node build/cli/ashareCli.js \\"
 echo "        portfolio-ledger-confirm-real --account $ACCOUNT --confirm --db $DB"
 
 echo

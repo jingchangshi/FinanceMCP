@@ -90,16 +90,16 @@
 
 ```bash
 # 查看已注册客户端
-docker exec finance-mcp-ashare node build/ashare/cli.js oauth-client-list
+docker exec finance-mcp-ashare node build/cli/ashareCli.js oauth-client-list
 
 # 为 Gemini Web 创建专用机密客户端（仅当需要轮换或新增时运行）
-docker exec finance-mcp-ashare node build/ashare/cli.js oauth-client-create \
+docker exec finance-mcp-ashare node build/cli/ashareCli.js oauth-client-create \
   --name "Gemini Web" \
   --redirect-uri "https://vertexaisearch.cloud.google.com/oauth-redirect,https://oauth-redirect.googleusercontent.com/r/*,https://oauth-redirect-sandbox.googleusercontent.com/r/*,https://oauth-redirect-test.googleusercontent.com/r/*,https://gemini.google.com/*"
 ```
 
 若已在本机生成，私有凭证保存在：
-`/home/jcshi/.local/share/ashare-private/gemini-oauth-client.json`
+`$HOME/.local/share/ashare-private/gemini-oauth-client.json`
 
 ### 2. 在 Gemini 网页版注册自定义 MCP 应用
 

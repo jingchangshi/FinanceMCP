@@ -2,6 +2,9 @@ import type { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { buildNavSeries, readBaseline, type PriceTable } from './ledger.js';
 import { ledgerTablesPresent } from './db.js';
+import { PORTFOLIO_RISK_POLICY_DDL } from './riskPolicySchema.js';
+
+export { PORTFOLIO_RISK_POLICY_DDL } from './riskPolicySchema.js';
 
 /**
  * 用户已批准的组合级风险政策（2026-10-22）。政策只触发"研究复核"，
@@ -12,20 +15,6 @@ export const RISK_POLICY_SCHEMA = 'ashare-portfolio-risk-policy/1.0';
 export const RISK_POLICY_RULE_VERSION = 'portfolio-drawdown-policy-1.0.0';
 export const RISK_STATE_SCHEMA = 'ashare-portfolio-risk-state/1.0';
 export const HISTORICAL_DRAWDOWN_UNAVAILABLE = 'HISTORICAL_DRAWDOWN_UNAVAILABLE';
-
-export const PORTFOLIO_RISK_POLICY_DDL = `
-CREATE TABLE IF NOT EXISTS portfolio_risk_policy (
-  account_id TEXT NOT NULL,
-  rule_version TEXT NOT NULL,
-  approved_on TEXT NOT NULL,
-  approval_source TEXT NOT NULL,
-  thresholds_json TEXT NOT NULL,
-  per_trade_risk_budget_bps INTEGER NOT NULL,
-  content_hash TEXT NOT NULL,
-  recorded_at TEXT NOT NULL,
-  PRIMARY KEY (account_id, rule_version)
-);
-`;
 
 /** 阈值以基点保存，边界比较全程使用整数，避免浮点误差（恰好 10% 必须触发）。 */
 export interface DrawdownTier { level: 'L1' | 'L2' | 'L3'; drawdown_bps: number; meaning: string; review: string }

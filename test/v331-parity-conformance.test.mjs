@@ -1,11 +1,16 @@
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-const FIXTURE_PATH = '/home/jcshi/workspace/AShareInvestor/docs/v3-offensive-system/conformance/parity_fixtures_v331.json';
-const RELEASE_V331_PATH = '/home/jcshi/workspace/AShareInvestor/docs/v3-offensive-system/fee-profiles/v3_offensive_policy_release_v3.3.1.json';
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
+const SUBMODULE_ROOT = join(REPO_ROOT, 'submodules', 'TactiCore');
+
+const FIXTURE_PATH = join(SUBMODULE_ROOT, 'tests/fixtures/conformance/parity_fixtures_v331.json');
+const RELEASE_V331_PATH = join(SUBMODULE_ROOT, 'research/ashare/releases/v3_offensive_policy_release_v3.3.1.json');
+
 
 const dir = mkdtempSync(join(tmpdir(), 'ashare-v331-parity-'));
 process.env.ASHARE_DATA_DIR = dir;
@@ -115,10 +120,6 @@ function buildCandidateRow(code, info, asOf) {
 }
 
 test('v3.3.1 signed release JSON passes strict validation cleanly with 0 override diagnostics', t => {
-  if (!existsSync(RELEASE_V331_PATH)) {
-    t.skip(`Release v3.3.1 JSON missing at ${RELEASE_V331_PATH}`);
-    return;
-  }
   const release = JSON.parse(readFileSync(RELEASE_V331_PATH, 'utf8'));
   const savedPath = process.env.ASHARE_V3_POLICY_RELEASE_PATH;
   const savedAllowed = process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
@@ -144,10 +145,6 @@ test('v3.3.1 signed release JSON passes strict validation cleanly with 0 overrid
 });
 
 test('all 15 parity_fixtures_v331.json scenarios match FinanceMCP runActionEngine', t => {
-  if (!existsSync(FIXTURE_PATH) || !existsSync(RELEASE_V331_PATH)) {
-    t.skip('Cross-repo parity fixtures or v3.3.1 release JSON not present');
-    return;
-  }
   const fixtures = JSON.parse(readFileSync(FIXTURE_PATH, 'utf8'));
   const release = JSON.parse(readFileSync(RELEASE_V331_PATH, 'utf8'));
   assert.equal(fixtures.policy_content_hash, release.content_hash);

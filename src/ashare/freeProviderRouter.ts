@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { ETF_CANDIDATE_DECLARATIONS, ETF_UNIVERSE } from '../etfDeclarations.js';
+import { ETF_CANDIDATE_DECLARATIONS, ETF_UNIVERSE } from './etfDeclarations.js';
 import {
   fetchEastmoneyCrossSection,
   fetchEastmoneyFinancials,
@@ -7,17 +7,17 @@ import {
   fetchEastmoneyKlines,
   type EastmoneyCrossRow,
   type EastmoneyFundNavRow,
-} from './eastmoneyClient.js';
-import { fetchSwIndexDailyFree, fetchThsIndexDailyFree } from './hotspotFreeClient.js';
-import { TdxSession, withTdxSession, type TdxQuote, type TdxSecurityItem, type TdxXdxrEvent } from './tdxClient.js';
-import { fetchTencentDailyBars, fetchTencentQuotes, type TencentQuoteRow } from './tencentClient.js';
+} from './providers/eastmoneyClient.js';
+import { fetchSwIndexDailyFree, fetchThsIndexDailyFree } from './providers/hotspotFreeClient.js';
+import { TdxSession, withTdxSession, type TdxQuote, type TdxSecurityItem, type TdxXdxrEvent } from './providers/tdxClient.js';
+import { fetchTencentDailyBars, fetchTencentQuotes, type TencentQuoteRow } from './providers/tencentClient.js';
 import {
   backfillDailyBasicDvTtm,
   computeDvTtmPit,
   hasXdxrTable,
   loadXdxrKnowledge,
   upsertXdxrBatch,
-} from '../dividendYield.js';
+} from './dividendYield.js';
 import {
   inferExchangeLabel,
   inferMarketBoard,
@@ -27,7 +27,7 @@ import {
   roundTo,
   runPool,
   shanghaiTodayYmd,
-} from './types.js';
+} from './providers/types.js';
 
 // 中国证监会 / 上交所公开休市工作日（非周六日）对照表：用于未来日程推算；过去交易日以 000001.SH 真实 K 线为准。
 //

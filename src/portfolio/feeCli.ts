@@ -2,7 +2,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { openPortfolioDb, portfolioDbPath } from './db.js';
 import { resolveAccountId } from './accounts.js';
 import { calibrateFees, loadFeeContext, resolveFeeRules, saveFeeProfile, validateFeeProfile, type FeeProfile } from './fees.js';
-import type { PortfolioCliHelpers } from './cli.js';
+import type { PortfolioCliHelpers } from './cliTypes.js';
 
 export const FEE_USAGE = `  portfolio-fees-list --account ID [--date YYYYMMDD] [--db PATH]
   portfolio-fees-set --account ID --file PROFILE.json --confirm [--dry-run] [--db PATH]

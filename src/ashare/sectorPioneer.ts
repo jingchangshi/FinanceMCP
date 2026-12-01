@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { portfolioTableExists } from '../portfolio/db.js';
+import { tableExists } from '../db/schemaIntrospection.js';
 import { V3_SUPER_ETF_SECTOR_PIONEER_CODES } from './etfDeclarations.js';
 import type { EtfCandidateRow, EtfCandidateScreenResult } from './etfUniverse.js';
 
@@ -30,7 +30,7 @@ interface BarWithAdj {
 }
 
 function loadQfqSeries(db: DatabaseSync, tsCode: string, asOf: string): BarWithAdj[] {
-  if (!portfolioTableExists(db, 'fund_daily')) return [];
+  if (!tableExists(db, 'fund_daily')) return [];
   const rows = (db.prepare(`
     SELECT d.trade_date, d.close, a.adj_factor
     FROM fund_daily d
@@ -110,7 +110,7 @@ export function screenSectorPioneerCandidates(
     const ret60 = (last.qfq_close / c60) - 1;
     const blend = 0.5 * ret20 + 0.5 * ret60;
     let name = screened?.name ?? tsCode;
-    if (!screened && portfolioTableExists(marketDb, 'fund_basic')) {
+    if (!screened && tableExists(marketDb, 'fund_basic')) {
       const row = marketDb.prepare('SELECT name FROM fund_basic WHERE ts_code = ?').get(tsCode) as { name?: string } | undefined;
       if (row?.name) name = row.name;
     }

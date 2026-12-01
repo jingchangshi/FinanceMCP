@@ -17,7 +17,7 @@ ChatGPT + Oracle VPS 夜报长期出现"ETF 费率不明"。排查结论（2026-
    - `EtfFee` 接口 + `buildFee()`：`management_rate_pct` / `custody_rate_pct` / `total_rate_pct`（两者都有才求和）/ `unit: 'percent_per_year'` / `source: 'tushare.fund_basic'` / `as_of`（fund_basic.updated_at）/ `note`。fund_basic 缺失时各率为 null，**块始终存在**，不伪造、不省略。
    - `EtfQuote.fee`、`etfStatusResult.codes[].fee`、`etfQuotes.units.fee`。
 2. `src/ashare/definitions.ts`：两个 ETF 工具描述补费率说明（ChatGPT 由此知道可以问费率）。
-3. `src/ashare/cli.ts`：`etfs-quotes` 帮助行注明含 fee 块。
+3. `src/cli/ashareCli.ts`：`etfs-quotes` 帮助行注明含 fee 块。
 4. `test/ashare-etf.test.mjs`：test 1 增加 fee 断言；新增 test 1b（fund_basic 缺失 → null 块；etfStatus 逐只 fee 传播）；工具描述回归加 `/management_rate_pct/`、`/fee/` 匹配。
 
 **不改**：同步逻辑（`ETF_FUND_BASIC_REFRESH_DAYS=7` 已覆盖费率刷新）、`db.ts` schema（列已存在）、研究日志、私有端点、`IMPLEMENTATION_MODULES` 13 模块冻结清单涉及的文件（`db.ts` 未动，freeze hash 不变）。

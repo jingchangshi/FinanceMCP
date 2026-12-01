@@ -1,13 +1,18 @@
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-const FIXTURE_PATH = '/home/jcshi/workspace/AShareInvestor/docs/v3-offensive-system/conformance/parity_fixtures_v340.json';
-const RELEASE_V340_PATH = '/home/jcshi/workspace/AShareInvestor/docs/v3-offensive-system/fee-profiles/v3_offensive_policy_release_v3.4.0.json';
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
+const SUBMODULE_ROOT = join(REPO_ROOT, 'submodules', 'TactiCore');
+
+const FIXTURE_PATH = join(SUBMODULE_ROOT, 'tests/fixtures/conformance/parity_fixtures_v340.json');
+const RELEASE_V340_PATH = join(SUBMODULE_ROOT, 'research/ashare/releases/v3_offensive_policy_release_v3.4.0.json');
 const EXPECTED_V340_HASH = 'de6879a2ea178453a7772bd51dbf0e4418380ff7d4f8f4bfd4d4904c9f128ebb';
+
 
 const dir = mkdtempSync(join(tmpdir(), 'ashare-v340-parity-'));
 process.env.ASHARE_DATA_DIR = dir;
@@ -166,10 +171,6 @@ function buildCandidateRow(code, info, asOf) {
 }
 
 test('v3.4.0 signed release JSON passes strict schema validation and rejects any B2 / style_tilt keys', t => {
-  if (!existsSync(RELEASE_V340_PATH)) {
-    t.skip(`Release v3.4.0 JSON missing at ${RELEASE_V340_PATH}`);
-    return;
-  }
   const release = JSON.parse(readFileSync(RELEASE_V340_PATH, 'utf8'));
   assert.equal(release.content_hash, EXPECTED_V340_HASH);
   assert.deepEqual(validateV340Parameters(release.parameters), []);
@@ -217,10 +218,6 @@ test('v3.4.0 signed release JSON passes strict schema validation and rejects any
 });
 
 test('all 12 parity_fixtures_v340.json scenarios match FinanceMCP runActionEngine (S01..S12)', t => {
-  if (!existsSync(FIXTURE_PATH) || !existsSync(RELEASE_V340_PATH)) {
-    t.skip('Cross-repo v3.4.0 parity fixtures or release JSON not present');
-    return;
-  }
   const fixtures = JSON.parse(readFileSync(FIXTURE_PATH, 'utf8'));
   const release = JSON.parse(readFileSync(RELEASE_V340_PATH, 'utf8'));
   assert.equal(fixtures.policy_content_hash, release.content_hash);

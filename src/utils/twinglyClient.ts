@@ -1,4 +1,4 @@
-import { TWINGLY_CONFIG } from '../config.js';
+import { TWINGLY_CONFIG } from '../config/runtime.js';
 
 export type TwinglyClientErrorKind =
   | 'not_configured'

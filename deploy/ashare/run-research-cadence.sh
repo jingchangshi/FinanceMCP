@@ -45,7 +45,7 @@ code=0
 set -- "$CADENCE" --as-of latest --account-id "$ACCOUNT"
 [ "$FORCE" -eq 1 ] && set -- "$@" --force
 docker exec -e RESEARCH_CADENCE_ENABLED=1 -e NODE_OPTIONS="--max-old-space-size=$HEAP_MB" "$CONTAINER" \
-  timeout -s KILL "$BUDGET_SECONDS" node build/ashare/cli.js research-cadence "$@" >"$OUT" 2>"$ERR" || code=$?
+  timeout -s KILL "$BUDGET_SECONDS" node build/cli/ashareCli.js research-cadence "$@" >"$OUT" 2>"$ERR" || code=$?
 if [ "$code" -ne 0 ]; then
   [ "$code" -eq 137 ] && echo "finance-ashare cadence $CADENCE KILLED after ${BUDGET_SECONDS}s budget; see $ERR" >&2
   echo "finance-ashare cadence $CADENCE FAILED (exit $code); see private log $ERR" >&2

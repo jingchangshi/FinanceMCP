@@ -2,11 +2,15 @@
 // v3.4.0/v3.4.1 起常态空头防守为 25%（ICE_10 窗口 35%），若标签仍携带
 // “目标总仓位 15%”，Feishu 同一段会同时出现 15% 标签与 35% 实际目标。
 // 预算口径的唯一真值是 strategyRouter 从签发参数解析出的 target_equity_bps。
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
+const SUBMODULE_ROOT = join(REPO_ROOT, 'submodules', 'TactiCore');
 
 const dir = mkdtempSync(join(tmpdir(), 'ashare-regime-label-'));
 process.env.ASHARE_DATA_DIR = dir;
@@ -16,9 +20,8 @@ delete process.env.ASHARE_V3_POLICY_RELEASE_PATH;
 delete process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
 delete process.env.ASHARE_V3_ADMISSION_DB;
 
-const RELEASE_V341_PATH = '/home/jcshi/workspace/AShareInvestor/docs/v3-offensive-system/fee-profiles/v3_offensive_policy_release_v3.4.1.json';
+const RELEASE_V341_PATH = join(SUBMODULE_ROOT, 'research/ashare/releases/v3_offensive_policy_release_v3.4.1.json');
 const RELEASE_V341_HASH = '58f5b5acca881d95da364caf6c802efa936e005ce239415483283860b4db4bbe';
-const RELEASE_AVAILABLE = existsSync(RELEASE_V341_PATH);
 
 const { REGIME_LABELS_ZH } = await import('../build/ashare/marketRegime.js');
 const { openPortfolioDb } = await import('../build/portfolio/db.js');
@@ -60,10 +63,6 @@ test('P1-1: regime labels carry no hardcoded position percentage', () => {
 });
 
 test('P1-1: DEFENSIVE/ICE_10 budgets come from the signed v3.4.1 policy, not the stale 15% constant', t => {
-  if (!RELEASE_AVAILABLE) {
-    t.skip(`v3.4.1 signed release missing at ${RELEASE_V341_PATH}`);
-    return;
-  }
   process.env.ASHARE_V3_POLICY_RELEASE_PATH = RELEASE_V341_PATH;
   process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = RELEASE_V341_HASH;
   const pdb = openPortfolioDb(join(dir, 'label-budget-portfolio.sqlite'), {

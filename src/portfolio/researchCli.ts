@@ -5,7 +5,7 @@ import { latestSnapshot, readSnapshot } from './account.js';
 import { openPortfolioDb, portfolioDbPath } from './db.js';
 import { openMarketCache } from './quotes.js';
 import { buildResearchSummary } from './researchSummary.js';
-import type { PortfolioCliHelpers } from './cli.js';
+import type { PortfolioCliHelpers } from './cliTypes.js';
 
 /**
  * `portfolio-research-summary` 子命令（R2 工作包 B）。

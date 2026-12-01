@@ -1,0 +1,3 @@
+[submodule "submodules/TactiCore"]
+	path = submodules/TactiCore
+	url = https://github.com/jingchangshi/TactiCore.git

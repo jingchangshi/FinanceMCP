@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
+const SUBMODULE_ROOT = join(REPO_ROOT, 'submodules', 'TactiCore');
 
 const dir = mkdtempSync(join(tmpdir(), 'ashare-v3-hwm-'));
 process.env.ASHARE_DATA_DIR = dir;
@@ -139,7 +143,25 @@ function position(code, quantity, priceMilli, name = '测试标的') {
   };
 }
 
-test('P1-2 单位净值法：入金 90 把 NAV 90 抬到 180，回撤仍为 10%（不是加法的 5.26%）', () => {
+
+function withLegacyV320Policy(fn) {
+  const savedPath = process.env.ASHARE_V3_POLICY_RELEASE_PATH;
+  const savedAllowed = process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
+  const legacyPath = join(dir, 'legacy-v320.json');
+  writeFileSync(legacyPath, readFileSync(join(SUBMODULE_ROOT, 'research/ashare/releases/v3_offensive_policy_release_v3.2.0.json')));
+  process.env.ASHARE_V3_POLICY_RELEASE_PATH = legacyPath;
+  process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = '05346a961e01f746055143e0bb5790caa9d6460aa579bb26c085cca20d77b55f';
+  try {
+    return fn();
+  } finally {
+    if (savedPath === undefined) delete process.env.ASHARE_V3_POLICY_RELEASE_PATH;
+    else process.env.ASHARE_V3_POLICY_RELEASE_PATH = savedPath;
+    if (savedAllowed === undefined) delete process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
+    else process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = savedAllowed;
+  }
+}
+
+test('P1-2 单位净值法：入金 90 把 NAV 90 抬到 180，回撤仍为 10%（不是加法的 5.26%）', () => withLegacyV320Policy(() => {
   const { portfolioDb, marketDb } = setupAccount({
     name: 'deposit',
     startDay: DAY.d0,
@@ -170,9 +192,9 @@ test('P1-2 单位净值法：入金 90 把 NAV 90 抬到 180，回撤仍为 10%�
     marketDb.close();
     portfolioDb.close();
   }
-});
+}));
 
-test('P1-2 单位净值法：出金 45 把 NAV 90 降到 45，回撤仍为 10% 且不误触 L2', () => {
+test('P1-2 单位净值法：出金 45 把 NAV 90 降到 45，回撤仍为 10% 且不误触 L2', () => withLegacyV320Policy(() => {
   const { portfolioDb, marketDb } = setupAccount({
     name: 'withdraw',
     startDay: DAY.d0,
@@ -196,9 +218,9 @@ test('P1-2 单位净值法：出金 45 把 NAV 90 降到 45，回撤仍为 10% �
     marketDb.close();
     portfolioDb.close();
   }
-});
+}));
 
-test('P1-2 单位净值法：真实单位净值新高必须落库，即使名义 NAV 低于旧高水位（70 -> 63）', () => {
+test('P1-2 单位净值法：真实单位净值新高必须落库，即使名义 NAV 低于旧高水位（70 -> 63）', () => withLegacyV320Policy(() => {
   const { portfolioDb, marketDb } = setupAccount({
     name: 'unit-high',
     startDay: DAY.d0,
@@ -229,9 +251,9 @@ test('P1-2 单位净值法：真实单位净值新高必须落库，即使名义
     marketDb.close();
     portfolioDb.close();
   }
-});
+}));
 
-test('P1-2 单位净值法：连续多日运行不重复计算同一笔流水', () => {
+test('P1-2 单位净值法：连续多日运行不重复计算同一笔流水', () => withLegacyV320Policy(() => {
   const { portfolioDb, marketDb } = setupAccount({
     name: 'repeat',
     startDay: DAY.d0,
@@ -258,9 +280,9 @@ test('P1-2 单位净值法：连续多日运行不重复计算同一笔流水', 
     marketDb.close();
     portfolioDb.close();
   }
-});
+}));
 
-test('P1-2 生命线按当前生效的 L2 触发档位计算（前置 12% / 常态 15%）', () => {
+test('P1-2 生命线按当前生效的 L2 触发档位计算（前置 12% / 常态 15%）', () => withLegacyV320Policy(() => {
   const { portfolioDb, marketDb } = setupAccount({
     name: 'lifeline',
     startDay: DAY.d0,
@@ -283,9 +305,9 @@ test('P1-2 生命线按当前生效的 L2 触发档位计算（前置 12% / 常�
     marketDb.close();
     portfolioDb.close();
   }
-});
+}));
 
-test('P1-2 无账本基线时退化为名义净值比较（不适用加法折入）', () => {
+test('P1-2 无账本基线时退化为名义净值比较（不适用加法折入）', () => withLegacyV320Policy(() => {
   seq += 1;
   const portfolioDb = openPortfolioDb(join(dir, `no-baseline-${seq}-portfolio.sqlite`), {
     marketPath: join(dir, `no-baseline-${seq}-market.sqlite`),
@@ -324,9 +346,9 @@ test('P1-2 无账本基线时退化为名义净值比较（不适用加法折入
   } finally {
     portfolioDb.close();
   }
-});
+}));
 
-test('P1-2 同日流水：锚点日==目标日且无法单位化时，当日出金不得触发假 L2', () => {
+test('P1-2 同日流水：锚点日==目标日且无法单位化时，当日出金不得触发假 L2', () => withLegacyV320Policy(() => {
   seq += 1;
   const portfolioDb = openPortfolioDb(join(dir, `same-day-withdraw-${seq}-portfolio.sqlite`), {
     marketPath: join(dir, `same-day-withdraw-${seq}-market.sqlite`),
@@ -347,9 +369,9 @@ test('P1-2 同日流水：锚点日==目标日且无法单位化时，当日出�
   } finally {
     portfolioDb.close();
   }
-});
+}));
 
-test('P1-2 同日流水：锚点日==目标日的当日入金不得被当成新高或回撤', () => {
+test('P1-2 同日流水：锚点日==目标日的当日入金不得被当成新高或回撤', () => withLegacyV320Policy(() => {
   seq += 1;
   const portfolioDb = openPortfolioDb(join(dir, `same-day-deposit-${seq}-portfolio.sqlite`), {
     marketPath: join(dir, `same-day-deposit-${seq}-market.sqlite`),
@@ -368,9 +390,9 @@ test('P1-2 同日流水：锚点日==目标日的当日入金不得被当成新�
   } finally {
     portfolioDb.close();
   }
-});
+}));
 
-test('P1-2 同日重跑不重复扣流水：100→110→入金100 首次存 210，重跑仍 0 回撤', () => {
+test('P1-2 同日重跑不重复扣流水：100→110→入金100 首次存 210，重跑仍 0 回撤', () => withLegacyV320Policy(() => {
   const db = bareDb();
   try {
     db.prepare('INSERT OR REPLACE INTO account_meta(key, value) VALUES (?, ?)').run('initial_principal_cents:real-main', '100000');
@@ -402,9 +424,9 @@ test('P1-2 同日重跑不重复扣流水：100→110→入金100 首次存 210�
   } finally {
     db.close();
   }
-});
+}));
 
-test('P1-2 回本展示：风险 NAV 用可投资净值，本金盈亏用含理财总资产', () => {
+test('P1-2 回本展示：风险 NAV 用可投资净值，本金盈亏用含理财总资产', () => withLegacyV320Policy(() => {
   const db = bareDb();
   try {
     db.prepare('INSERT OR REPLACE INTO account_meta(key, value) VALUES (?, ?)').run('initial_principal_cents:real-main', '100000');
@@ -427,9 +449,9 @@ test('P1-2 回本展示：风险 NAV 用可投资净值，本金盈亏用含理�
   } finally {
     db.close();
   }
-});
+}));
 
-test('P1-2 旧库迁移：account_risk_anchor 自动补齐当日流水列', () => {
+test('P1-2 旧库迁移：account_risk_anchor 自动补齐当日流水列', () => withLegacyV320Policy(() => {
   bareSeq += 1;
   const path = join(dir, `legacy-anchor-${bareSeq}-portfolio.sqlite`);
   const raw = new DatabaseSync(path);
@@ -456,9 +478,9 @@ test('P1-2 旧库迁移：account_risk_anchor 自动补齐当日流水列', () =
   } finally {
     db.close();
   }
-});
+}));
 
-test('P1-2 跨日延迟流水：D 日重基后 D+1 buildNavSeries 不得把同一笔出金算成假 L2', () => {
+test('P1-2 跨日延迟流水：D 日重基后 D+1 buildNavSeries 不得把同一笔出金算成假 L2', () => withLegacyV320Policy(() => {
   const { portfolioDb, marketDb } = setupAccount({
     name: 'delayed-flow',
     startDay: DAY.d0,
@@ -498,9 +520,9 @@ test('P1-2 跨日延迟流水：D 日重基后 D+1 buildNavSeries 不得把同�
     marketDb.close();
     portfolioDb.close();
   }
-});
+}));
 
-test('P1-2 旧 TOTAL 锚迁移：按峰日真实可投资资产迁移，不用今日比例缩放', () => {
+test('P1-2 旧 TOTAL 锚迁移：按峰日真实可投资资产迁移，不用今日比例缩放', () => withLegacyV320Policy(() => {
   // 峰日 D1 总资产 100 = 可投资 80 + 理财 20（精确行情）；理财仍 20，可投资跌到 68（总 88）。
   const { portfolioDb, marketDb } = setupAccount({
     name: 'legacy-evidence',
@@ -555,9 +577,9 @@ test('P1-2 旧 TOTAL 锚迁移：按峰日真实可投资资产迁移，不用�
     marketDb.close();
     portfolioDb.close();
   }
-});
+}));
 
-test('P1-2 旧 TOTAL 锚无峰日证据：保留 TOTAL 口径按总资产比较，不持久化估计值', () => {
+test('P1-2 旧 TOTAL 锚无峰日证据：保留 TOTAL 口径按总资产比较，不持久化估计值', () => withLegacyV320Policy(() => {
   const db = bareDb();
   try {
     db.prepare('INSERT OR REPLACE INTO account_meta(key, value) VALUES (?, ?)').run('initial_principal_cents:real-main', '100000');
@@ -582,9 +604,9 @@ test('P1-2 旧 TOTAL 锚无峰日证据：保留 TOTAL 口径按总资产比较�
   } finally {
     db.close();
   }
-});
+}));
 
-test('P1-2 旧 TOTAL 锚 + 跨日流水连续评估：不把展示等价峰写回旧日期（无二次折算）', () => {
+test('P1-2 旧 TOTAL 锚 + 跨日流水连续评估：不把展示等价峰写回旧日期（无二次折算）', () => withLegacyV320Policy(() => {
   // 旧峰 100；D1 跌到 90 后入金 90 → 180，份额翻倍，单位净值仍 0.9（真实 DD 10%）。
   const { portfolioDb, marketDb } = setupAccount({
     name: 'legacy-double-run',
@@ -626,9 +648,9 @@ test('P1-2 旧 TOTAL 锚 + 跨日流水连续评估：不把展示等价峰写�
     marketDb.close();
     portfolioDb.close();
   }
-});
+}));
 
-test('P1-2 旧 TOTAL 锚：峰日缺行情仅有沿用价时不得迁移为 INVESTABLE', () => {
+test('P1-2 旧 TOTAL 锚：峰日缺行情仅有沿用价时不得迁移为 INVESTABLE', () => withLegacyV320Policy(() => {
   // 峰日 D1 没有行情，buildNavSeries 只能沿用 D0 价（carried_forward）；这是估计值，不能永久标成峰。
   const { portfolioDb, marketDb } = setupAccount({
     name: 'legacy-carried',
@@ -664,4 +686,4 @@ test('P1-2 旧 TOTAL 锚：峰日缺行情仅有沿用价时不得迁移为 INVE
     marketDb.close();
     portfolioDb.close();
   }
-});
+}));

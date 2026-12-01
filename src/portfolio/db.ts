@@ -2,7 +2,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { ashareDataDir, ashareDbPath } from '../ashare/db.js';
-import { PORTFOLIO_RISK_POLICY_DDL } from './riskPolicy.js';
+import { PORTFOLIO_RISK_POLICY_DDL } from './riskPolicySchema.js';
+import { tableExists } from '../db/schemaIntrospection.js';
 
 /**
  * 私有账户账本（P2）。与公开市场库物理隔离：默认写入
@@ -237,8 +238,7 @@ CREATE INDEX IF NOT EXISTS idx_fvo_account_status
 
 /** 只读探测指定表是否存在（避免在只读或未迁移的测试库上触发写操作）。 */
 export function portfolioTableExists(db: DatabaseSync | null | undefined, name: string): boolean {
-  if (!db) return false;
-  return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name);
+  return tableExists(db, name);
 }
 
 /** 只读连接不会执行写 schema，因此读取前单独探测账本表是否存在。 */

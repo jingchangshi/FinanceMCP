@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, existsSync, writeFileSync } from 'node:fs';
+import { join as joinPath } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
@@ -59,6 +61,23 @@ function fixture({ confirmed = true, asOf = AS_OF } = {}) {
 
 function build(f, extra = {}) {
   return buildInvestmentResearchBundle({ portfolioDb: f.p, marketDb: f.market, now: new Date('2026-10-21T01:00:00Z'), asOfTradeDate: AS_OF, ...extra });
+}
+
+function withLegacyV320Policy(fn) {
+  const savedPath = process.env.ASHARE_V3_POLICY_RELEASE_PATH;
+  const savedAllowed = process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
+  const legacyPath = joinPath(dir, 'legacy-v320.json');
+  writeFileSync(legacyPath, readFileSync(joinPath(fileURLToPath(new URL('..', import.meta.url)), 'submodules/TactiCore/research/ashare/releases/v3_offensive_policy_release_v3.2.0.json')));
+  process.env.ASHARE_V3_POLICY_RELEASE_PATH = legacyPath;
+  process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = '05346a961e01f746055143e0bb5790caa9d6460aa579bb26c085cca20d77b55f';
+  try {
+    return fn();
+  } finally {
+    if (savedPath === undefined) delete process.env.ASHARE_V3_POLICY_RELEASE_PATH;
+    else process.env.ASHARE_V3_POLICY_RELEASE_PATH = savedPath;
+    if (savedAllowed === undefined) delete process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
+    else process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = savedAllowed;
+  }
 }
 
 function persist(f) {
@@ -201,7 +220,7 @@ test('A09: unreconciled (unconfirmed) account: reference conclusions only, can_q
   } finally { f.market.close(); f.p.close(); }
 });
 
-test('A12: V2-only — no V1 fields, no score stacking, no research_state on ETF holdings', () => {
+test('A12: V2-only — no V1 fields, no score stacking, no research_state on ETF holdings', () => withLegacyV320Policy(() => {
   const f = fixture({ confirmed: true });
   try {
     const bundle = build(f, { accountId: ACCOUNT });
@@ -222,7 +241,7 @@ test('A12: V2-only — no V1 fields, no score stacking, no research_state on ETF
     // ETF candidates carry no research_state either
     for (const c of bundle.etf_candidates?.candidates ?? []) assert.ok(!('research_state' in c), 'ETF candidate must not carry research_state');
   } finally { f.market.close(); f.p.close(); }
-});
+}));
 
 test('A19: claims traceable to bundle facts; counter-evidence / gaps present', () => {
   const f = fixture({ confirmed: true });

@@ -32,12 +32,12 @@ record_code=0
 # keeps the CLI's default (latest closed day) when no date is supplied.
 if [ -n "${ASHARE_EXPECTED_TRADE_DATE:-}" ]; then
   set +e
-  docker exec "$CONTAINER" node build/ashare/cli.js investment-research-record --require-current-snapshots --date "$ASHARE_EXPECTED_TRADE_DATE" >"$OUT" 2>"$ERR"
+  docker exec "$CONTAINER" node build/cli/ashareCli.js investment-research-record --require-current-snapshots --date "$ASHARE_EXPECTED_TRADE_DATE" >"$OUT" 2>"$ERR"
   record_code=$?
   set -e
 else
   set +e
-  docker exec "$CONTAINER" node build/ashare/cli.js investment-research-record --require-current-snapshots >"$OUT" 2>"$ERR"
+  docker exec "$CONTAINER" node build/cli/ashareCli.js investment-research-record --require-current-snapshots >"$OUT" 2>"$ERR"
   record_code=$?
   set -e
 fi
@@ -58,7 +58,7 @@ if [ "$record_code" -eq 0 ]; then
   fi
   if [ -n "$brief_date" ]; then
     brief_code=0
-    docker exec "$CONTAINER" timeout -s KILL 600 node build/ashare/cli.js portfolio-daily-report \
+    docker exec "$CONTAINER" timeout -s KILL 600 node build/cli/ashareCli.js portfolio-daily-report \
       --account "${ASHARE_ACCOUNT_ID:-real-main}" --date "$brief_date" --format brief \
       --output "/private/daily-briefs/$brief_date.json" \
       >"$LOG_DIR/daily-brief-$STAMP.out" 2>"$BRIEF_LOG" || brief_code=$?
@@ -70,7 +70,7 @@ if [ "$record_code" -eq 0 ]; then
   fi
 fi
 review_code=0
-if docker exec "$CONTAINER" node build/ashare/cli.js portfolio-journal-review --record --confirm >"$REVIEW_OUT" 2>"$REVIEW_ERR"; then
+if docker exec "$CONTAINER" node build/cli/ashareCli.js portfolio-journal-review --record --confirm >"$REVIEW_OUT" 2>"$REVIEW_ERR"; then
   printf 'finance-ashare forward-review ok (private log: %s)\n' "$REVIEW_OUT"
 else
   review_code=$?

@@ -14,7 +14,7 @@ FinanceMCP 内的轻量 A 股日频数据与分析模块，为 ChatGPT 网页版
 systemd user timer (19:30 Asia/Shanghai, 工作日；数据就绪轮询截止 21:15)
   └─ deploy/ashare/run-daily-unified.sh（串行调用行情、热点、账户研究与飞书发布）
        └─ deploy/ashare/run-daily.sh
-            └─ docker exec finance-mcp-ashare node build/ashare/cli.js daily
+            └─ docker exec finance-mcp-ashare node build/cli/ashareCli.js daily
             ├─ sync: trade_cal → stock_basic → 按交易日批量 daily / daily_basic / adj_factor / stk_limit
             │        → index_daily 增量 → fina_indicator_vip（按报告期批量）
             ├─ quality check → READY / DEGRADED / NOT_READY
@@ -42,7 +42,7 @@ finance-mcp-ashare 容器（唯一长期运行服务，127.0.0.1:8130）
 | `src/ashare/evidence.ts` | 最小历史信号效果检验（按市场状态分组） |
 | `src/ashare/report.ts` | 日报快照、报告 ID、NOT_READY 策略 |
 | `src/ashare/definitions.ts`, `tools.ts` | MCP 工具定义与实现 |
-| `src/ashare/cli.ts`, `commands.ts` | `finance-ashare` CLI |
+| `src/cli/ashareCli.ts`, `commands.ts` | `finance-ashare` CLI |
 | `src/toolProfile.ts` | 工具暴露配置（profile / allowlist / 配置文件） |
 
 ## 对上游的修改（最小化）
@@ -95,17 +95,17 @@ MCP 工具在当日无报告时：数据未就绪返回 `NOT_READY`；数据已�
 npm ci && npm run build
 export ASHARE_DATA_DIR=$HOME/.local/share/finance-mcp-ashare
 
-node build/ashare/cli.js sync --start 20240102 --end 20261016    # 历史回填（按交易日批量）
-node build/ashare/cli.js evidence                                # 信号历史检验
-node build/ashare/cli.js replay --start 20260701 --end 20261015  # 历史日期重放（写入研究库 research.sqlite，不改正式数据）
-node build/ashare/cli.js daily                                   # 定时任务入口（今天；每次都重新查询当日行情）
-node build/ashare/cli.js report --date 20261016                  # 仅用本地缓存生成指定日报告（始终写入研究库）
-node build/ashare/cli.js pool-eval --start 20260701 --end 20261009 [--research] # 股票池实际表现（严格截至 end）
-node build/ashare/cli.js acceptance --days 3 [--allow-degraded]  # 连续真实交易日验收
-node build/ashare/cli.js status                                  # 数据完整性状态
-node build/ashare/cli.js quality --date 20261016
-node build/ashare/cli.js audit --start 20240102 --end 20261016 [--fix]   # 历史缓存缺口审计；--fix 只补缺失部分（见 ashare-data-service.md）
-node build/ashare/cli.js migrate                                 # 旧版缓存（按日期主键）一次性迁移
+node build/cli/ashareCli.js sync --start 20240102 --end 20261016    # 历史回填（按交易日批量）
+node build/cli/ashareCli.js evidence                                # 信号历史检验
+node build/cli/ashareCli.js replay --start 20260701 --end 20261015  # 历史日期重放（写入研究库 research.sqlite，不改正式数据）
+node build/cli/ashareCli.js daily                                   # 定时任务入口（今天；每次都重新查询当日行情）
+node build/cli/ashareCli.js report --date 20261016                  # 仅用本地缓存生成指定日报告（始终写入研究库）
+node build/cli/ashareCli.js pool-eval --start 20260701 --end 20261009 [--research] # 股票池实际表现（严格截至 end）
+node build/cli/ashareCli.js acceptance --days 3 [--allow-degraded]  # 连续真实交易日验收
+node build/cli/ashareCli.js status                                  # 数据完整性状态
+node build/cli/ashareCli.js quality --date 20261016
+node build/cli/ashareCli.js audit --start 20240102 --end 20261016 [--fix]   # 历史缓存缺口审计；--fix 只补缺失部分（见 ashare-data-service.md）
+node build/cli/ashareCli.js migrate                                 # 旧版缓存（按日期主键）一次性迁移
 ```
 
 正式库与研究库：

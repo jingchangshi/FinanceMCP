@@ -1,9 +1,14 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { StrategyAdmissionStore, type AdmissionAction } from '../ashare/strategyAdmission.js';
 import { validateStrategyRelease, type StrategyRelease } from '../ashare/strategyRelease.js';
+import {
+  V3_ACTIVE_RELEASE,
+  V3_POLICY_ACTIVE_HASH,
+} from './v3ActivePolicy.js';
 
 export const V3_POLICY_V3_1_0_HASH = 'eeacd72de68d463a045a1be1159bede7b3dbae13da92f9b05e68983995e4e008';
-export const V3_POLICY_EXPECTED_HASH = '05346a961e01f746055143e0bb5790caa9d6460aa579bb26c085cca20d77b55f';
+export const V3_POLICY_LEGACY_V3_2_0_HASH = '05346a961e01f746055143e0bb5790caa9d6460aa579bb26c085cca20d77b55f';
+export const V3_POLICY_EXPECTED_HASH = V3_POLICY_ACTIVE_HASH;
 
 /**
  * 防守期资金蓄水池路由（v3.4.1+）：
@@ -126,10 +131,12 @@ export const V3_OFFENSIVE_POLICY_RELEASE_V3_1_0: StrategyRelease = {
   },
   evidence: [
     {
+      // no-machine-paths: historical-audit-evidence — original signed evidence location.
       reference: '/home/jcshi/.local/share/finance-mcp-ashare/exports/v3_snapshot_20261113/manifest.json',
       sha256: '6de3f8556d21d5f92e9ff74e100024a3b6fd4f0459f74735a6bc08fe8704d88d',
     },
     {
+      // no-machine-paths: historical-audit-evidence — signed reference string preserved.
       reference: '/home/jcshi/workspace/AShareInvestor/docs/v3-offensive-system/fee-profiles/super_etf_whitelist_20261115.json',
       sha256: 'd0c30ecc2c4f18de21827b02bff1db78cc29b853fe40481a17ad8d9facbb07c0',
     },
@@ -247,11 +254,10 @@ export const V3_OFFENSIVE_POLICY_RELEASE_V3_2_0: StrategyRelease = {
       sha256: '673a7f3cd31c51fbd638b1df2b97533b2ec500ee8f59e121ebb6ae42ffa617ee',
     },
   ],
-  content_hash: V3_POLICY_EXPECTED_HASH,
+  content_hash: V3_POLICY_LEGACY_V3_2_0_HASH,
 };
 
 export interface RuntimeAdmissionState {
-  /** 是否配置了 ASHARE_V3_ADMISSION_DB（未配置时准入开关不生效）。 */
   configured: boolean;
   /** 准入库是否可打开；不存在/不可读/权限不符均为 false，此时不阻断。 */
   store_available: boolean;
@@ -959,7 +965,7 @@ function loadRuntimeAdmission(
 }
 
 /**
- * Load and verify the approved V3 offensive policy release (v3.2.0).
+ * Load and verify the approved V3 offensive policy release (currently v3.4.1).
  *
  * `ASHARE_V3_POLICY_RELEASE_PATH` 是可选的运行时覆盖。覆盖文件缺失、不可读、JSON 非法、
  * 哈希不在白名单或策略/市场/环境不匹配时，一律回退内嵌已签基线并记录诊断；存在但不可用的
@@ -971,7 +977,7 @@ function loadRuntimeAdmission(
  * 未提供时跳过准入评估（研究/筛选路径），不使用环境变量账户或墙钟。
  */
 export function loadApprovedV3Policy(options: { accountId?: string; asOf?: string } = {}): ApprovedV3Policy {
-  const embedded = V3_OFFENSIVE_POLICY_RELEASE_V3_2_0;
+  const embedded = V3_ACTIVE_RELEASE;
   const embeddedHash = validateStrategyRelease(embedded);
   if (embeddedHash !== V3_POLICY_EXPECTED_HASH) {
     throw new Error(`v3_policy_hash_mismatch:${embeddedHash}`);

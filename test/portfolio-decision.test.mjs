@@ -466,7 +466,7 @@ test('8. decision_id 确定性：重复调用一致，输入变化则变化', ()
 
 test('9. CLI portfolio-decision 输出 JSON 且只读（exit 0）', () => {
   const run = spawnSync(process.execPath, [
-    join(ROOT, 'build', 'ashare', 'cli.js'), 'portfolio-decision',
+    join(ROOT, 'build', 'cli', 'ashareCli.js'), 'portfolio-decision',
     '--account', 'synthetic-test', '--action', 'sell-buy', '--snapshot', SYNTH.snapshot_id,
     '--sell', '159558.SZ', '--shares', '10000', '--buy', '510300.SH',
     '--trade-date', LAST, '--advantage-source', 'RESEARCH_VERIFIED',
@@ -486,7 +486,7 @@ test('9. CLI portfolio-decision 输出 JSON 且只读（exit 0）', () => {
   assert.equal(out.quotes.source, 'server_cache');
 
   const bad = spawnSync(process.execPath, [
-    join(ROOT, 'build', 'ashare', 'cli.js'), 'portfolio-decision',
+    join(ROOT, 'build', 'cli', 'ashareCli.js'), 'portfolio-decision',
     '--account', 'synthetic-test', '--action', 'hold', '--snapshot', SYNTH.snapshot_id, '--trade-date', LAST,
     '--db', process.env.ASHARE_PORTFOLIO_DB_PATH, '--market-db', process.env.ASHARE_DB_PATH,
   ], { cwd: dir, env: process.env, encoding: 'utf8' });

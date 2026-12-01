@@ -90,7 +90,7 @@ SYNC_ERR="$LOG_DIR/hotspot-sync-$STAMP.log"
 SNAP_OUT="$LOG_DIR/hotspot-snapshot-$STAMP.json"
 SNAP_ERR="$LOG_DIR/hotspot-snapshot-$STAMP.log"
 
-if docker exec "$CONTAINER" node build/ashare/cli.js hotspot-sync >"$SYNC_OUT" 2>"$SYNC_ERR"; then
+if docker exec "$CONTAINER" node build/cli/ashareCli.js hotspot-sync >"$SYNC_OUT" 2>"$SYNC_ERR"; then
   echo "finance-ashare hotspot-sync ok: $SYNC_OUT"
 else
   # `$?` inside the `then` branch of `if ! cmd` is the status of `!`, which is
@@ -102,7 +102,7 @@ else
   exit "$code"
 fi
 
-if docker exec "$CONTAINER" node build/ashare/cli.js hotspot-snapshot >"$SNAP_OUT" 2>"$SNAP_ERR"; then
+if docker exec "$CONTAINER" node build/cli/ashareCli.js hotspot-snapshot >"$SNAP_OUT" 2>"$SNAP_ERR"; then
   :
 else
   code=$?

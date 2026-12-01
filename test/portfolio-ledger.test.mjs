@@ -558,7 +558,7 @@ test('15. 未确认为真实账户前一律 REAL_ACCOUNT_PENDING；只有 --conf
 
   // CLI 不带 --confirm：非 0 退出，且不写 account_meta
   const refused = spawnSync(process.execPath, [
-    join(ROOT, 'build', 'ashare', 'cli.js'), 'portfolio-ledger-confirm-real',
+    join(ROOT, 'build', 'cli', 'ashareCli.js'), 'portfolio-ledger-confirm-real',
     '--account', 'syn-pending', '--db', PORTFOLIO,
   ], { cwd: dir, env: process.env, encoding: 'utf8' });
   assert.notEqual(refused.status, 0, 'CLI 必须拒绝缺少 --confirm 的确认请求');
@@ -567,7 +567,7 @@ test('15. 未确认为真实账户前一律 REAL_ACCOUNT_PENDING；只有 --conf
 
   // CLI 带 --confirm：置位，状态变化
   const confirmed = spawnSync(process.execPath, [
-    join(ROOT, 'build', 'ashare', 'cli.js'), 'portfolio-ledger-confirm-real',
+    join(ROOT, 'build', 'cli', 'ashareCli.js'), 'portfolio-ledger-confirm-real',
     '--account', 'syn-pending', '--confirm', '--db', PORTFOLIO,
   ], { cwd: dir, env: process.env, encoding: 'utf8' });
   assert.equal(confirmed.status, 0, confirmed.stderr);
@@ -637,7 +637,7 @@ test('18. 事件早于基线：拒绝录入（基线已包含其影响）', () =
 
 test('19. CLI：init/record/import/replay/nav/validate 端到端（独立库，只写 portfolio.sqlite）', () => {
   const cliDb = join(dir, 'cli-ledger.sqlite');
-  const run = (...args) => spawnSync(process.execPath, [join(ROOT, 'build', 'ashare', 'cli.js'), ...args], {
+  const run = (...args) => spawnSync(process.execPath, [join(ROOT, 'build', 'cli', 'ashareCli.js'), ...args], {
     cwd: dir, env: { ...process.env, ASHARE_PORTFOLIO_DB_PATH: cliDb }, encoding: 'utf8',
   });
 

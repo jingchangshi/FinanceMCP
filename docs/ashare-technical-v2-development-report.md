@@ -30,9 +30,9 @@
 只读命令：
 
 ```bash
-node build/ashare/cli.js technical-preview --date 20261030 \
+node build/cli/ashareCli.js technical-preview --date 20261030 \
   --db /home/jcshi/.local/share/finance-mcp-ashare/ashare.sqlite --out /tmp/v2preview2
-node build/ashare/cli.js technical-preview --date 20261102 \
+node build/cli/ashareCli.js technical-preview --date 20261102 \
   --db /home/jcshi/.local/share/finance-mcp-ashare/ashare.sqlite --out /tmp/v2preview2
 ```
 

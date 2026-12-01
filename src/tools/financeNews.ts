@@ -1,14 +1,8 @@
 import { removeDuplicates } from './crawler/utils.js';
 import { searchBaiduNews } from './crawler/baiduNews.js';
+import type { NewsItem } from '../contracts/news.js';
 
-export interface NewsItem {
-  title: string;
-  summary: string;
-  url: string;
-  source: string;
-  publishTime: string;
-  keywords: string[];
-}
+export type { NewsItem } from '../contracts/news.js';
 
 export const financeNews = {
   name: "finance_news",

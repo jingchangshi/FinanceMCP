@@ -1,25 +1,24 @@
-// P2-9: the policy FinanceMCP enforces and the signed release TactiCore publishes
-// must be the same contract. A drift here is silent by construction: the runtime
-// falls back to hard-coded defaults when a parameter is missing or malformed, so a
-// release/code mismatch would not fail any existing test — it would just trade a
-// different policy than the one that was signed off.
-//
-// Fixture policy (deliberate): the release file lives in two repositories and only
-// one of them is present in a standalone FinanceMCP checkout. The test skips with a
-// reason instead of failing there, because "the other repo is not checked out here"
-// is not evidence of drift. Run both repos together (or set TACTICORE_ROOT /
-// ASHARE_INVESTOR_ROOT) to get the assertion.
+// P2-9: the policy FinanceMCP enforces must be the signed release vendored in
+// submodules/TactiCore and generated into the checked-in v3ActiveBundle.ts.
+// The signed bytes are the authority; a missing submodule is a hard failure.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
+const SUBMODULE_ROOT = join(REPO_ROOT, 'submodules', 'TactiCore');
+const RELEASE_NAME = 'v3_offensive_policy_release_v3.4.1.json';
+const TACTICORE_RELEASE = join(SUBMODULE_ROOT, 'research/ashare/releases', RELEASE_NAME);
 
 const { loadApprovedV3Policy } = await import('../build/portfolio/v3Policy.js');
-
-const TACTICORE_ROOT = process.env.TACTICORE_ROOT?.trim() || '/home/jcshi/workspace/TactiCore';
-const ASHARE_INVESTOR_ROOT = process.env.ASHARE_INVESTOR_ROOT?.trim() || '/home/jcshi/workspace/AShareInvestor';
-const RELEASE_NAME = 'v3_offensive_policy_release_v3.2.0.json';
-const TACTICORE_RELEASE = `${TACTICORE_ROOT}/research/ashare/releases/${RELEASE_NAME}`;
-const INVESTOR_RELEASE = `${ASHARE_INVESTOR_ROOT}/docs/v3-offensive-system/fee-profiles/${RELEASE_NAME}`;
+const {
+  V3_ACTIVE_RELEASE,
+  V3_ACTIVE_RELEASE_SHA256,
+  V3_ACTIVE_RELEASE_CONTENT_HASH,
+} = await import('../build/contracts/generated/v3ActiveBundle.js');
 
 /** Compare a policy field to an integer parameter.
  *
@@ -36,23 +35,18 @@ function integerParam(parameters, key) {
   return value;
 }
 
-test('runtime V3 policy fields match the signed release JSON', t => {
-  if (!existsSync(TACTICORE_RELEASE)) {
-    t.skip(`TactiCore release not found at ${TACTICORE_RELEASE}; skipping cross-repo consistency in a standalone FinanceMCP checkout`);
-    return;
-  }
+test('runtime V3 policy fields match the signed release JSON', () => {
   // A runtime override would make this test compare a different release with the
   // signed JSON — the one thing the test must not do.
-  const savedOverride = process.env.ASHARE_V3_POLICY_RELEASE_PATH;
   delete process.env.ASHARE_V3_POLICY_RELEASE_PATH;
-  t.after(() => {
-    if (savedOverride !== undefined) process.env.ASHARE_V3_POLICY_RELEASE_PATH = savedOverride;
-  });
 
   const policy = loadApprovedV3Policy();
   const raw = readFileSync(TACTICORE_RELEASE);
   const release = JSON.parse(raw.toString('utf8'));
   const parameters = release.parameters;
+  assert.deepEqual(V3_ACTIVE_RELEASE, release, 'generated bundle must carry the signed release verbatim');
+  assert.equal(V3_ACTIVE_RELEASE_SHA256, createHash('sha256').update(raw).digest('hex'));
+  assert.equal(V3_ACTIVE_RELEASE_CONTENT_HASH, release.content_hash);
 
   // Identity: the code must be enforcing the release it claims to enforce.
   assert.equal(policy.approved, true, 'the loaded policy must be approved for the account');
@@ -103,11 +97,4 @@ test('runtime V3 policy fields match the signed release JSON', t => {
   assert.equal(policy.bp1_pullback_enabled, parameters.bp1_pullback_status === 'ENABLED');
   assert.equal(policy.bp2_breakout_enabled, parameters.bp2_breakout_status === 'ENABLED');
   assert.equal(policy.bp2_breakout_status, parameters.bp2_breakout_status);
-
-  // The AShareInvestor copy is the human-facing signed artifact; a divergence
-  // between the two checked-in copies means one of them was edited without the other.
-  if (existsSync(INVESTOR_RELEASE)) {
-    assert.ok(readFileSync(INVESTOR_RELEASE).equals(raw),
-      `release copies differ byte-for-byte: ${TACTICORE_RELEASE} vs ${INVESTOR_RELEASE}`);
-  }
 });
