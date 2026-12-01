@@ -46,7 +46,7 @@ process.env.ASHARE_TDX_HOSTS = '127.0.0.1:1';
 
 const { openAshareDb } = await import('../build/ashare/db.js');
 const { runCommand } = await import('../build/ashare/commands.js');
-const { clearFreeProviderCache } = await import('../build/ashare/providers/freeProviderRouter.js');
+const { clearFreeProviderCache } = await import('../build/ashare/freeProviderRouter.js');
 const { weekdays, seedReferenceUniverse } = await import('./ashare-fixture.mjs');
 
 const CALENDAR = weekdays('20240102', 40);

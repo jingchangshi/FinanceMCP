@@ -21,7 +21,7 @@ const { checkQuality, INVALID_BAR_SQL } = await import('../build/ashare/ingest.j
 const { AUDIT_VERSION, auditCache, auditDay, fillGaps } = await import('../build/ashare/audit.js');
 const { analyzeMarket, sourceQualityForDate } = await import('../build/ashare/engine.js');
 const { scanMarket } = await import('../build/ashare/analysis.js');
-const { clearFreeProviderCache } = await import('../build/ashare/providers/freeProviderRouter.js');
+const { clearFreeProviderCache } = await import('../build/ashare/freeProviderRouter.js');
 const { seedMarket, weekdays, STOCKS } = await import('./ashare-fixture.mjs');
 
 const DATES = weekdays('20260105', 150);

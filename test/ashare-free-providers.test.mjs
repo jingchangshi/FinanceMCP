@@ -28,7 +28,7 @@ const {
   MAX_KNOWN_STATIC_CALENDAR_DATE,
   resolveCalendarSyncEnd,
   STATIC_CLOSED_WEEKDAYS,
-} = await import('../build/ashare/providers/freeProviderRouter.js');
+} = await import('../build/ashare/freeProviderRouter.js');
 
 const originalFetch = globalThis.fetch;
 

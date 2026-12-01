@@ -5,7 +5,6 @@
   "directory_sccs": [
     [
       "ashare",
-      "ashare/providers",
       "oauth",
       "portfolio"
     ]

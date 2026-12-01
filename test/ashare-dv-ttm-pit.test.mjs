@@ -11,7 +11,7 @@ const {
   backfillDailyBasicDvTtm,
 } = await import('../build/ashare/dividendYield.js');
 const { syncTradeDate } = await import('../build/ashare/ingest.js');
-const { clearFreeProviderCache, fetchFreeDataset } = await import('../build/ashare/providers/freeProviderRouter.js');
+const { clearFreeProviderCache, fetchFreeDataset } = await import('../build/ashare/freeProviderRouter.js');
 
 const originalFetch = globalThis.fetch;
 

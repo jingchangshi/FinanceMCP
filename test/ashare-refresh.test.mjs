@@ -16,7 +16,7 @@ const { syncTradeDate, checkQuality, syncTradeCal, syncStockBasic, syncFinaIndic
 const { syncRange } = await import('../build/ashare/sync.js');
 const { generateReport, latestReportMeta } = await import('../build/ashare/report.js');
 const { runAshareTool } = await import('../build/ashare/tools.js');
-const { clearFreeProviderCache } = await import('../build/ashare/providers/freeProviderRouter.js');
+const { clearFreeProviderCache } = await import('../build/ashare/freeProviderRouter.js');
 const { seedMarket, weekdays } = await import('./ashare-fixture.mjs');
 
 const TABLES = ['daily', 'daily_basic', 'adj_factor', 'stk_limit'];

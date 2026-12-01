@@ -21,7 +21,7 @@ const { forEachStockBars } = await import('../build/ashare/bars.js');
 const { acceptance, acceptanceDay } = await import('../build/ashare/acceptance.js');
 const { runCommand } = await import('../build/ashare/commands.js');
 const { runAshareTool } = await import('../build/ashare/tools.js');
-const { clearFreeProviderCache } = await import('../build/ashare/providers/freeProviderRouter.js');
+const { clearFreeProviderCache } = await import('../build/ashare/freeProviderRouter.js');
 const { seedMarket, addMarketDays, weekdays, STOCKS } = await import('./ashare-fixture.mjs');
 
 const DATES = weekdays('20260105', 150);

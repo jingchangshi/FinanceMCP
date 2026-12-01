@@ -4,7 +4,7 @@ import {
   addDays, DatasetSync, checkQuality, QualityReport, shanghaiToday, syncFinaIndicator, syncIndexDaily,
   syncStockBasic, syncSuspend, syncTradeCal, syncTradeDate, tradeDaysBetween,
 } from './ingest.js';
-import { resolveCalendarSyncEnd } from './providers/freeProviderRouter.js';
+import { resolveCalendarSyncEnd } from './freeProviderRouter.js';
 
 export interface SyncSummary {
   start: string;

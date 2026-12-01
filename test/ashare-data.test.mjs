@@ -21,7 +21,7 @@ const { checkQuality, syncSuspend, snapshotInfo } = await import('../build/ashar
 const { auditCache, auditDay, fillGaps, saveAudit } = await import('../build/ashare/audit.js');
 const { generateReport } = await import('../build/ashare/report.js');
 const { runAshareTool } = await import('../build/ashare/tools.js');
-const { clearFreeProviderCache } = await import('../build/ashare/providers/freeProviderRouter.js');
+const { clearFreeProviderCache } = await import('../build/ashare/freeProviderRouter.js');
 const { seedMarket, weekdays, STOCKS } = await import('./ashare-fixture.mjs');
 
 const DATES = weekdays('20260105', 150);
