@@ -4,11 +4,6 @@
   "file_sccs": [],
   "directory_sccs": [
     [
-      ".",
-      "tools",
-      "utils"
-    ],
-    [
       "ashare",
       "ashare/providers",
       "oauth",

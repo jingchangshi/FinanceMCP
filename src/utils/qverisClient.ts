@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { QVERIS_CONFIG } from '../config.js';
+import { QVERIS_CONFIG } from '../config/runtime.js';
 
 export type QverisErrorKind =
   | 'not_configured'
