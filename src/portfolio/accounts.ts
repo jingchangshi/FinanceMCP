@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { existsSync } from 'node:fs';
 import { openPortfolioDb, portfolioDbPath, portfolioEnabled } from './db.js';
-import { DEMO_SNAPSHOT_ID, latestSnapshot, readSnapshot, valueCents, type AccountSnapshot } from './account.js';
+import { DEMO_SNAPSHOT_ID, readSnapshot, valueCents, type AccountSnapshot } from './account.js';
 import { readBaseline, replayAccount, type SettlementCalendar } from './ledger.js';
 
 /**
@@ -140,71 +140,42 @@ export function resolveAccountId(
   );
 }
 
-/**
- * 解析账户对应的持仓快照。
- *
- * 生产上的真实账户由 CLI 导入真实快照（`user-confirmed-eod-2026-10-16`）并建立
- * 账本基线；演示快照（`demo-2026-10-18`）只是 PRD §3 的样例，不属于任何账户。
- * 修复前的实现一律取 `latestSnapshot()`，因此查询 `real-main` 时可能返回演示
- * 快照的持仓 —— 账户身份是 real-main、持仓却是演示数据。这里改为：
- * 1. 账户有账本基线 → 用基线的快照；
- * 2. 否则只有一个非演示快照 → 用它（旧数据没有基线的兼容路径）；
- * 3. 有多个非演示快照 → 拒绝猜测，要求显式 snapshot_id；
- * 4. 只有演示快照 → 只有显式指定 snapshot_id 才允许（演示账户按名字查询）。
- */
+/** Bind the snapshot to the requested account before reading its positions. */
 export function resolveAccountSnapshot(
   db: DatabaseSync, accountId: string, explicitSnapshotId?: unknown,
 ): { snapshot: AccountSnapshot; snapshot_id: string; source: 'ledger_baseline' | 'single_snapshot' | 'explicit' | 'demo' } {
-  resolveAccountId(db, accountId);
-  if (explicitSnapshotId !== undefined && explicitSnapshotId !== null && String(explicitSnapshotId).trim() !== '') {
-    const id = String(explicitSnapshotId).trim();
-    const snapshot = readSnapshot(db, id);
-    if (!snapshot) throw new Error(`账户快照 ${id} 不存在`);
-    const owned = baselineSnapshotId(db, accountId);
+  accountId = resolveAccountId(db, accountId).account_id;
+  const explicit = String(explicitSnapshotId ?? '').trim();
+  const demo = accountId === DEMO_SNAPSHOT_ID;
+  const baseline = demo ? null : baselineSnapshotId(db, accountId);
+  let owned = demo ? DEMO_SNAPSHOT_ID : baseline;
+  if (!owned) {
     const configured = listConfiguredAccounts(db);
-    const snapshotRows = db.prepare('SELECT snapshot_id FROM account_snapshot WHERE snapshot_id != ?').all(DEMO_SNAPSHOT_ID) as any[];
-    const exclusivelyOwned = !owned && configured.length === 1 && configured[0].account_id === accountId
-      && snapshotRows.length === 1 && snapshotRows[0].snapshot_id === id;
-    if (accountId === DEMO_SNAPSHOT_ID ? id !== DEMO_SNAPSHOT_ID : owned ? id !== owned && !exclusivelyOwned : !exclusivelyOwned) {
-      throw new AccountResolutionError('account_not_configured', 'Explicit snapshot is not associated with the requested account');
+    // Legacy compatibility: the single non-demo snapshot is unambiguous only
+    // when this is also the only configured account in the entire database.
+    if (configured.length === 1 && configured[0].account_id === accountId) {
+      const candidates = db.prepare('SELECT snapshot_id FROM account_snapshot WHERE snapshot_id != ? LIMIT 2')
+        .all(DEMO_SNAPSHOT_ID) as { snapshot_id: string }[];
+      if (candidates.length === 1) owned = candidates[0].snapshot_id;
     }
-    return { snapshot, snapshot_id: id, source: id === DEMO_SNAPSHOT_ID ? 'demo' : 'explicit' };
   }
-  if (accountId === DEMO_SNAPSHOT_ID) {
-    const snapshot = readSnapshot(db, DEMO_SNAPSHOT_ID);
-    if (!snapshot) throw new Error('Demo snapshot is unavailable');
-    return { snapshot, snapshot_id: DEMO_SNAPSHOT_ID, source: 'demo' };
+
+  if (explicit && explicit !== owned) {
+    throw new AccountResolutionError('account_not_configured', 'Explicit snapshot is not associated with the requested account');
   }
-  const baseline = baselineSnapshotId(db, accountId);
-  if (baseline) {
-    const snapshot = readSnapshot(db, baseline);
-    if (snapshot) return { snapshot, snapshot_id: baseline, source: 'ledger_baseline' };
-  }
-  const rows = db.prepare('SELECT snapshot_id FROM account_snapshot ORDER BY as_of DESC, created_at DESC').all() as any[];
-  const nonDemo = rows.map(row => String(row.snapshot_id)).filter(id => id !== DEMO_SNAPSHOT_ID);
-  if (nonDemo.length === 1) {
-    const snapshot = readSnapshot(db, nonDemo[0])!;
-    return { snapshot, snapshot_id: nonDemo[0], source: 'single_snapshot' };
-  }
-  if (nonDemo.length > 1) {
+  if (!owned) {
     throw new AccountResolutionError(
       'account_selection_required',
-      `账户 ${accountId} 没有账本基线，而库中有多个快照（${nonDemo.join('、')}），无法确定它对应哪一个；`
-      + '请显式提供 snapshot_id，或先为该账户建立账本基线（portfolio-ledger-init）。',
-      nonDemo,
+      `无法核验账户 ${accountId} 的快照归属；请先为该账户建立账本基线（portfolio-ledger-init）。`,
     );
   }
-  if (accountId === DEMO_SNAPSHOT_ID && rows.length === 1) {
-    // 演示账户：只有显式点名 demo-2026-10-18 才返回演示持仓。
-    return { snapshot: readSnapshot(db, DEMO_SNAPSHOT_ID)!, snapshot_id: DEMO_SNAPSHOT_ID, source: 'demo' };
-  }
-  const fallback = latestSnapshot(db);
-  if (!fallback) throw new Error('账户库中没有任何快照，请先运行 finance-ashare portfolio-import');
-  throw new AccountResolutionError(
-    'account_selection_required',
-    `账户 ${accountId} 没有账本基线，也找不到唯一的持仓快照；请显式提供 snapshot_id。`,
-    rows.map(row => String(row.snapshot_id)),
-  );
+  const snapshot = readSnapshot(db, owned);
+  if (!snapshot) throw new Error(`账户所属快照 ${owned} 不存在`);
+  return {
+    snapshot,
+    snapshot_id: owned,
+    source: demo ? 'demo' : explicit ? 'explicit' : baseline ? 'ledger_baseline' : 'single_snapshot',
+  };
 }
 
 /** Derive quantities and cash from events; prices only value the derived quantities. No writes. */

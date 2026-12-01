@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
@@ -26,7 +26,7 @@ const AS_OF = '20261023';
 const NOW = Date.parse('2026-10-24T10:00:00+08:00');
 let seq = 0;
 
-function fixture() {
+function fixture({ marketReportDate = AS_OF } = {}) {
   seq += 1;
   const marketPath = join(dir, `market-${seq}.sqlite`);
   const market = openAshareDb(marketPath);
@@ -54,11 +54,11 @@ function fixture() {
   markSnapshotCurrent(p, id, { confirmedBy: 'fixture' });
   confirmRealAccount(p, ACCOUNT, { confirm: true });
   const reportPath = join(dir, `report-${seq}.json`);
-  const writeReport = watchlistCount => writeFileSync(reportPath, JSON.stringify({ report_id: `synthetic-market-report-${seq}`, as_of_trade_date: AS_OF, status: 'READY', versions: { score: 'frozen-test' },
+  const writeReport = watchlistCount => writeFileSync(reportPath, JSON.stringify({ report_id: `synthetic-market-report-${seq}`, as_of_trade_date: marketReportDate, status: 'READY', versions: { score: 'frozen-test' },
     market: { regime: 'range', regime_label: 'synthetic', breadth: {}, indices: [], judgement: [] }, sectors: { top: [], bottom: [], all: [] },
     watchlist: { count: watchlistCount, members: [], added: [], removed: [], track_record: { mean_excess_pct: -1.68, hit_rate: 0.217 } }, signals: { market_summary: [] } }));
   writeReport(40);
-  market.prepare('INSERT INTO report(report_id,trade_date,status,generated_at,path,run_mode) VALUES(?,?,?,?,?,?)').run(`synthetic-market-report-${seq}`, AS_OF, 'READY', '2026-10-23T10:10:00Z', reportPath, 'live');
+  market.prepare('INSERT INTO report(report_id,trade_date,status,generated_at,path,run_mode) VALUES(?,?,?,?,?,?)').run(`synthetic-market-report-${seq}`, marketReportDate, 'READY', '2026-10-23T10:10:00Z', reportPath, 'live');
   return { market, p, marketPath, portfolioPath };
 }
 
@@ -81,22 +81,29 @@ const judgement = (reportId, extra = {}) => ({
   counter_evidence: [], ...extra,
 });
 
+function saveReadyHotspot(f) {
+  saveHotspotSnapshot(f.market, {
+    as_of: AS_OF, framework: 'V2_ONLY', framework_version: 'technical-v2.0.0',
+    implementation_fingerprint: 'sha256:test', config_version: 'hotspot-config-1.0.0', content_hash: '',
+    data_quality: 'READY', market_data_as_of: AS_OF, generated_at: '2026-10-23T13:00:00Z',
+    sectors: { as_of: AS_OF, config_version: 'hotspot-config-1.0.0', sectors: [], selected: [], coverage: [] },
+    technical_view: { status: 'OK', as_of: AS_OF, framework_version: 'technical-v2.0.0',
+      implementation_fingerprint: 'sha256:test', market_regime: 'range', families: [], contexts: [], coverage: {},
+      evidence_level: 'UNVERIFIED', research_only: true,
+      research_universe: { as_of: AS_OF, counts: { FOCUS: 0, WATCH: 0, EXTENDED: 0, DETERIORATING: 0, BLOCKED: 0, INVALIDATED: 0, total: 0 }, stocks: [], daily_highlights: [] } },
+    coverage: [], data_state: { version: 'data-readiness-1.0.0', as_of: AS_OF, fingerprint: { bars: { daily: 1 } }, readiness: 'READY' }, research_only: true,
+  });
+}
+
 test('a persisted target-date hotspot in a real bundle passes the scheduled gate', () => {
   const f = fixture();
   const previousExitCode = process.exitCode;
   try {
-    saveHotspotSnapshot(f.market, {
-      as_of: AS_OF, framework: 'V2_ONLY', framework_version: 'technical-v2.0.0',
-      implementation_fingerprint: 'sha256:test', config_version: 'hotspot-config-1.0.0', content_hash: '',
-      data_quality: 'READY', market_data_as_of: AS_OF, generated_at: '2026-10-23T13:00:00Z',
-      sectors: { as_of: AS_OF, config_version: 'hotspot-config-1.0.0', sectors: [], selected: [], coverage: [] },
-      technical_view: { status: 'OK', as_of: AS_OF, framework_version: 'technical-v2.0.0',
-        implementation_fingerprint: 'sha256:test', market_regime: 'range', families: [], contexts: [], coverage: {},
-        evidence_level: 'UNVERIFIED', research_only: true,
-        research_universe: { as_of: AS_OF, counts: { FOCUS: 0, WATCH: 0, EXTENDED: 0, DETERIORATING: 0, BLOCKED: 0, INVALIDATED: 0, total: 0 }, stocks: [], daily_highlights: [] } },
-      coverage: [], data_state: { version: 'data-readiness-1.0.0', as_of: AS_OF, fingerprint: { bars: { daily: 1 } }, readiness: 'READY' }, research_only: true,
-    });
+    saveReadyHotspot(f);
+    seedStop(f, '20261022');
+    const before = riskState(f);
     const bundle = build(f);
+    assert.deepEqual(riskState(f), before, 'building a bundle does not persist account risk state');
     assert.equal(bundle.hotspot_research.snapshot.as_of, AS_OF);
     assert.equal(bundle.hotspot_research.snapshot.market_data_as_of, AS_OF);
     assert.equal(bundle.hotspot_research.data_state.readiness, 'READY');
@@ -106,21 +113,99 @@ test('a persisted target-date hotspot in a real bundle passes the scheduled gate
     runBundleRecordCommand({ arg: key => args[key], flag: key => key === 'require-current-snapshots', ymd: () => undefined, print: value => output.push(value) });
     assert.equal(output[0].recorded, true);
     assert.ok(readResearchJournal(f.p, output[0].record_id));
+    const after = riskState(f);
+    assert.equal(after.anchor?.updated_at, AS_OF);
+    assert.equal(after.stop.find(row => row.ts_code === '600000.SH')?.status, 'CLOSED');
+    assert.ok(after.meta.some(row => row.value.includes(`"curr":{"date":"${AS_OF}"`)));
   } finally { process.exitCode = previousExitCode; f.market.close(); f.p.close(); }
 });
 
-test('scheduled gate refuses missing hotspot before journaling', () => {
+function riskState(f) {
+  return {
+    anchor: f.p.prepare('SELECT * FROM account_risk_anchor WHERE account_id = ?').get(ACCOUNT),
+    stop: f.p.prepare('SELECT * FROM position_stop_tracker WHERE account_id = ? ORDER BY ts_code').all(ACCOUNT),
+    meta: f.p.prepare('SELECT key, value FROM account_meta ORDER BY key').all(),
+  };
+}
+
+function seedStop(f, date) {
+  // Not held at AS_OF: without a date guard the action engine closes this later position.
+  f.p.prepare(`INSERT INTO position_stop_tracker
+    (account_id, ts_code, entry_date, entry_price_milli, initial_stop_milli, current_stop_milli, status, updated_at)
+    VALUES (?, '600000.SH', ?, 1000, 920, 920, 'OPEN', ?)`).run(ACCOUNT, date, date);
+}
+
+for (const missing of ['hotspot', 'market']) test(`scheduled gate refuses missing ${missing} without changing account risk state`, () => {
+  const f = fixture({ marketReportDate: missing === 'market' ? '20261022' : AS_OF });
+  const previousExitCode = process.exitCode;
+  try {
+    if (missing === 'market') saveReadyHotspot(f);
+    seedStop(f, '20261022');
+    const before = riskState(f);
+    const output = [];
+    const args = { db: f.portfolioPath, 'market-db': f.marketPath, date: AS_OF, 'output-dir': join(dir, `should-not-exist-${missing}`) };
+    runBundleRecordCommand({ arg: key => args[key], flag: key => key === 'require-current-snapshots', ymd: () => undefined, print: value => output.push(value) });
+    assert.equal(process.exitCode, 1);
+    assert.equal(output[0].recorded, false);
+    assert.equal(output[0].reason, 'target_snapshots_not_ready');
+    assert.equal(output[0].market_ready, missing !== 'market');
+    assert.equal(output[0].hotspot_ready, missing !== 'hotspot');
+    assert.equal(existsSync(args['output-dir']), false);
+    const table = f.p.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='research_journal'").get();
+    if (table) assert.equal(f.p.prepare('SELECT COUNT(*) AS n FROM research_journal').get().n, 0);
+    assert.deepEqual(riskState(f), before);
+  } finally { process.exitCode = previousExitCode; f.market.close(); f.p.close(); }
+});
+
+test('an explicitly recorded research-only bundle without target-day market evidence must not change live risk state', () => {
+  const f = fixture({ marketReportDate: '20261022' });
+  const previousExitCode = process.exitCode;
+  try {
+    saveReadyHotspot(f);
+    seedStop(f, '20261022');
+    const before = riskState(f);
+    const recorded = persist(f);
+    assert.equal(process.exitCode, 1);
+    assert.equal(recorded.recorded, true);
+    assert.equal(recorded.status, 'DATA_INSUFFICIENT');
+    assert.ok(readResearchJournal(f.p, recorded.record_id));
+    assert.deepEqual(riskState(f), before);
+  } finally { process.exitCode = previousExitCode; f.market.close(); f.p.close(); }
+});
+
+test('recording an older trade date cannot clear a later L2 lock or change stop/regime state', () => {
   const f = fixture();
   const previousExitCode = process.exitCode;
   try {
-    const output = [];
-    const args = { db: f.portfolioPath, 'market-db': f.marketPath, date: AS_OF, 'output-dir': join(dir, 'should-not-exist') };
-    runBundleRecordCommand({ arg: key => args[key], flag: key => key === 'require-current-snapshots', ymd: () => undefined, print: value => output.push(value) });
-    assert.equal(process.exitCode, 1);
-    assert.equal(output[0].reason, 'target_snapshots_not_ready');
-    assert.equal(output[0].hotspot_ready, false);
-    const table = f.p.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='research_journal'").get();
-    if (table) assert.equal(f.p.prepare('SELECT COUNT(*) AS n FROM research_journal').get().n, 0);
+    seedStop(f, '20261026');
+    // The peak predates the requested report; the circuit breaker does not.
+    f.p.prepare(`INSERT INTO account_risk_anchor
+      (account_id, initial_principal_cents, hwm_nav_cents, hwm_date, hwm_nav_scope, work_hwm_nav_cents, work_hwm_date,
+       circuit_breaker_status, locked_until_trade_date, updated_at)
+      VALUES (?, 100000, 100000, '20261022', 'INVESTABLE', 100000, '20261022', 'L2_LOCKED', '20261030', '20261026')`).run(ACCOUNT);
+    const before = riskState(f);
+    const recorded = persist(f);
+    assert.equal(recorded.recorded, true, 'historical evidence may still be journaled');
+    assert.equal(recorded.as_of_trade_date, AS_OF);
+    assert.deepEqual(riskState(f), before);
+  } finally { process.exitCode = previousExitCode; f.market.close(); f.p.close(); }
+});
+
+test('the journal rolls back when an accepted bundle cannot persist its risk state', () => {
+  const f = fixture();
+  const previousExitCode = process.exitCode;
+  try {
+    saveReadyHotspot(f);
+    f.p.exec(`CREATE TRIGGER fail_fixture_risk_write BEFORE INSERT ON account_risk_anchor
+      BEGIN SELECT RAISE(ABORT, 'synthetic risk write failure'); END`);
+    const before = riskState(f);
+    const args = { db: f.portfolioPath, 'market-db': f.marketPath, date: AS_OF, 'output-dir': join(dir, 'failed-risk-write') };
+    assert.throws(() => runBundleRecordCommand({
+      arg: key => args[key], flag: key => key === 'require-current-snapshots', ymd: () => undefined, print: () => {},
+    }), /synthetic risk write failure/);
+    assert.equal(f.p.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'research_journal'").get(), undefined);
+    assert.equal(existsSync(args['output-dir']), false);
+    assert.deepEqual(riskState(f), before);
   } finally { process.exitCode = previousExitCode; f.market.close(); f.p.close(); }
 });
 

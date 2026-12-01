@@ -46,6 +46,14 @@ export interface QualityCoreV2Evaluation {
   failed_reasons: string[];
 }
 
+function parseFinancialDate(value: string): number | null {
+  if (!/^(?!0000)\d{8}$/.test(value)) return null;
+  const iso = `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}`;
+  const date = new Date(`${iso}T00:00:00Z`);
+  // JS may normalize dates such as February 30 rather than rejecting them.
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === iso ? date.getTime() : null;
+}
+
 /**
  * 纯函数校验 QualityCore v2（EXP-V3-14 B3 100k 个股防雷门控）：
  * roe_dt 年化 > 6%, eps > 0, ocf_to_profit >= 50%, bps > 0, end_date <= ann_date <= asOf。
@@ -55,16 +63,15 @@ export function evaluateQualityCoreV2(row: QualityCoreV2Input | null | undefined
   const failed: string[] = [];
   const endDate = String(row.end_date ?? '');
   const annDate = String(row.ann_date ?? '');
-  if (!/^\d{8}$/.test(endDate) || !/^\d{8}$/.test(annDate) || annDate > asOf || annDate < endDate) {
-    failed.push('LOOKAHEAD_ANN_DATE');
+  const endMs = parseFinancialDate(endDate);
+  const annMs = parseFinancialDate(annDate);
+  const asOfMs = parseFinancialDate(asOf);
+  if (endMs === null || annMs === null || asOfMs === null) {
+    return { passed: false, roe_dt_annualized: null, failed_reasons: ['INVALID_FINANCIAL_DATES'] };
   }
-  if (/^\d{8}$/.test(endDate) && /^\d{8}$/.test(asOf)) {
-    const parseYmd = (value: string): number => Date.UTC(
-      Number(value.slice(0, 4)), Number(value.slice(4, 6)) - 1, Number(value.slice(6, 8)),
-    );
-    const ageDays = (parseYmd(asOf) - parseYmd(endDate)) / 86_400_000;
-    if (ageDays < 0 || ageDays > 550) failed.push('STALE_OR_FUTURE_REPORT');
-  }
+  if (annMs > asOfMs || annMs < endMs) failed.push('LOOKAHEAD_ANN_DATE');
+  const ageDays = (asOfMs - endMs) / 86_400_000;
+  if (ageDays < 0 || ageDays > 550) failed.push('STALE_OR_FUTURE_REPORT');
   const mult = annualizeQuarterMultiplier(endDate);
   const roeDtAnn = row.roe_dt != null && Number.isFinite(row.roe_dt) ? row.roe_dt * mult : null;
   if (roeDtAnn === null || !(roeDtAnn > 6.0)) failed.push('LOW_ROE_DT');

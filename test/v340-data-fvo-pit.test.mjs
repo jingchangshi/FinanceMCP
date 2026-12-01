@@ -134,6 +134,39 @@ test('B1 5% hysteresis prevents boundary whipsaw', () => {
   assert.equal(evaluateB1EnvelopeStep(0.21, 0.18, 'EXTREME_BUBBLE'), 'NEUTRAL');
 });
 
+test('FVO refuses unproven long TTLs and duplicate identities without revoking other overlays', t => {
+  const marketPath = join(dir, 'fvo-incomplete-calendar.sqlite');
+  const mdb = openAshareDb(marketPath);
+  const pdb = openPortfolioDb(join(dir, 'fvo-id-guard.sqlite'), { marketPath });
+  t.after(() => { mdb.close(); pdb.close(); });
+  const input = {
+    accountId: 'account-a', overlayId: 'fixture-overlay', createdDate: '20261102',
+    expiresTradeDate: '20261118', equityDeltaBps: 500,
+    invalidationRuleJson: '{"trigger":"fixture"}', thesisSummary: 'fixture',
+  };
+  mdb.prepare('INSERT INTO trade_cal (cal_date, is_open) VALUES (?, 1)').run('20261103');
+  assert.throws(() => setForwardViewOverlay(pdb, { ...input, expiresTradeDate: '20261130' }, mdb), /fvo_trade_calendar_incomplete/);
+  assert.throws(() => setForwardViewOverlay(pdb, { ...input, expiresTradeDate: '20261130' }), /fvo_trade_calendar_incomplete/);
+  assert.throws(() => setForwardViewOverlay(pdb, { ...input, expiresTradeDate: '20261131' }, mdb), /fvo_invalid_expires_trade_date/);
+  const row = setForwardViewOverlay(pdb, input, mdb);
+  const second = setForwardViewOverlay(pdb, { ...input, accountId: 'account-b', overlayId: 'second-overlay' }, mdb);
+  assert.throws(() => setForwardViewOverlay(pdb, { ...input, accountId: 'account-b' }, mdb), /UNIQUE/);
+  assert.deepEqual(listForwardViewOverlays(pdb, 'account-a', { activeOnly: true }).map(value => ({ ...value })), [row]);
+  assert.deepEqual(listForwardViewOverlays(pdb, 'account-b', { activeOnly: true }).map(value => ({ ...value })), [second]);
+
+  // 28 calendar days with only 20 open sessions, linked by the exchange calendar.
+  const sessions = weekdays('20261102', 22);
+  upsertRows(mdb, 'trade_cal', ['cal_date', 'is_open', 'pretrade_date'], sessions.map((date, index) => ({
+    cal_date: date, is_open: 1, pretrade_date: sessions[index - 1] ?? null,
+  })));
+  const extended = { ...input, overlayId: 'verified-ttl', expiresTradeDate: sessions[20] };
+  mdb.prepare('DELETE FROM trade_cal WHERE cal_date = ?').run(sessions[10]);
+  assert.throws(() => setForwardViewOverlay(pdb, extended, mdb), /fvo_trade_calendar_incomplete/);
+  mdb.prepare('INSERT INTO trade_cal (cal_date, is_open, pretrade_date) VALUES (?,1,?)').run(sessions[10], sessions[9]);
+  assert.equal(setForwardViewOverlay(pdb, extended, mdb).expires_trade_date, sessions[20]);
+  assert.throws(() => setForwardViewOverlay(pdb, { ...extended, expiresTradeDate: sessions[21] }, mdb), /fvo_ttl_exceeds_20_trade_days:21/);
+});
+
 test('FVO DB CRUD, TTL <= 20 trade-day guard, 60d attribution halving, L1 positive zeroing, and CLI roundtrip', t => {
   const mdb = openAshareDb(join(dir, 'fvo-market.sqlite'));
   const pdb = openPortfolioDb(join(dir, 'fvo-portfolio.sqlite'), { marketPath: join(dir, 'fvo-market.sqlite') });

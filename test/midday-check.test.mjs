@@ -50,10 +50,9 @@ function setupFixture(t) {
 
   const marketDb = openAshareDb(marketDbPath);
   t.after(() => marketDb.close());
-  marketDb.prepare('INSERT OR REPLACE INTO trade_cal (cal_date, is_open) VALUES (?, ?)').run('20261126', 1);
-  marketDb.prepare('INSERT OR REPLACE INTO trade_cal (cal_date, is_open) VALUES (?, ?)').run('20261127', 0);
-  marketDb.prepare('INSERT OR REPLACE INTO trade_cal (cal_date, is_open) VALUES (?, ?)').run('20261128', 0);
-  marketDb.prepare('INSERT OR REPLACE INTO trade_cal (cal_date, is_open) VALUES (?, ?)').run('20261129', 1);
+  const calendar = marketDb.prepare('INSERT INTO trade_cal (cal_date, is_open) VALUES (?, ?)');
+  for (const date of ['20261124', '20261125', '20261126', '20261127', '20261130']) calendar.run(date, 1);
+  for (const date of ['20261128', '20261129']) calendar.run(date, 0);
 
   const portfolioDb = openPortfolioDb(portfolioDbPath, { writable: true, marketPath: marketDbPath });
   t.after(() => portfolioDb.close());
@@ -124,6 +123,7 @@ function setupFixture(t) {
     report_id: 'BRIEF-20261125',
     as_of_trade_date: '20261125',
     expected_next_trade_date: '20261126',
+    account_id: 'acc-midday',
     status: 'ACTIONABLE',
     actionable: true,
     first_section: {
@@ -133,21 +133,21 @@ function setupFixture(t) {
           code: 'P2-DECONCENTRATE-159558',
           kind: 'REDUCE',
           title: '卖出 159558.SZ 8200 份',
-          legs: [{ side: 'SELL', ts_code: '159558.SZ', name: '半导体设备ETF', quantity: 8200, price_milli: 738 }],
+          legs: [{ executable: true, side: 'SELL', ts_code: '159558.SZ', name: '半导体设备ETF', quantity: 8200, price_milli: 738 }],
         },
         {
           priority: 'P3',
           code: 'P3-BUY-CHASE',
           kind: 'ROTATE',
           title: '买入 510300.SH',
-          legs: [{ side: 'BUY', ts_code: '510300.SH', name: '沪深300ETF', quantity: 1000, price_milli: 4000 }],
+          legs: [{ executable: true, side: 'BUY', ts_code: '510300.SH', name: '沪深300ETF', quantity: 1000, price_milli: 4000 }],
         },
         {
           priority: 'P3',
           code: 'P3-BUY-QDII',
           kind: 'ROTATE',
           title: '买入 159920.SZ',
-          legs: [{ side: 'BUY', ts_code: '159920.SZ', name: '恒生ETF', quantity: 1000, price_milli: 1260 }],
+          legs: [{ executable: true, side: 'BUY', ts_code: '159920.SZ', name: '恒生ETF', quantity: 1000, price_milli: 1260 }],
         },
       ],
     },
@@ -168,8 +168,8 @@ function setupFixture(t) {
 test('NON_TRADING_DAY returns closed immediately without calling quote API', async t => {
   const { marketDb, portfolioDb, briefDir } = setupFixture(t);
   let called = 0;
-  // 2026-11-27 11:45 Asia/Shanghai == 2026-11-27T03:45:00Z
-  const nowMs = Date.parse('2026-11-27T03:45:00Z');
+  // 2026-11-28 11:45 Asia/Shanghai == 2026-11-28T03:45:00Z (Saturday).
+  const nowMs = Date.parse('2026-11-28T03:45:00Z');
   const res = await buildIntradayMiddayCheck({
     portfolioDb,
     marketDb,
@@ -184,7 +184,7 @@ test('NON_TRADING_DAY returns closed immediately without calling quote API', asy
   assert.equal(res.status, 'NON_TRADING_DAY');
   assert.equal(res.is_trade_day, false);
   assert.equal(res.session_phase, 'CLOSED_HOLIDAY');
-  assert.equal(res.next_trade_day, '20261129');
+  assert.equal(res.next_trade_day, '20261130');
   assert.equal(called, 0);
 });
 
@@ -346,6 +346,15 @@ function anchorQuotes({ hs300Pct = 0.3, hs300Amount = 20_000_000 } = {}) {
   ]);
 }
 
+function completeFixtureQuotes({ etfPrice = 0.85, stockPrice = 10.05, tradeDate = '20261126' } = {}) {
+  const quotes = anchorQuotes();
+  quotes.set('159558.SZ', quoteRow({ ts_code: '159558.SZ', close: etfPrice }));
+  quotes.set('600001.SH', quoteRow({ ts_code: '600001.SH', close: stockPrice }));
+  quotes.set('510300.SH', quoteRow({ ts_code: '510300.SH', close: 4.0 }));
+  quotes.set('159920.SZ', quoteRow({ ts_code: '159920.SZ', close: 1.25 }));
+  return new Map([...quotes].map(([code, row]) => [code, { ...row, trade_date: tradeDate }]));
+}
+
 test('CASH_EQUIVALENT 天天宝大额余额并入可投资净值，不产生假回撤/L2 熔断', async t => {
   const { marketDb, portfolioDb, briefDir } = setupFixture(t);
   reshapeToTianTianBao(portfolioDb);
@@ -364,7 +373,7 @@ test('CASH_EQUIVALENT 天天宝大额余额并入可投资净值，不产生假�
     policy: tianTianBaoPolicy(),
     fetchQuotes: async codes => {
       polledCodes = [...codes];
-      return anchorQuotes();
+      return completeFixtureQuotes({ etfPrice: 1, stockPrice: 1 });
     },
   });
 
@@ -397,6 +406,7 @@ function writeSuspendSellBrief(briefDir, reason, executionGuard) {
     report_id: 'BRIEF-20261125',
     as_of_trade_date: '20261125',
     expected_next_trade_date: '20261126',
+    account_id: 'acc-midday',
     status: 'ACTIONABLE',
     actionable: true,
     first_section: {
@@ -405,7 +415,7 @@ function writeSuspendSellBrief(briefDir, reason, executionGuard) {
         code: 'P0-DRAWDOWN-CAP-SELL-600001.SH',
         kind: 'REDUCE',
         title: '触发渐进回撤降仓线：减仓 样本主板股',
-        legs: [{ side: 'SELL', ts_code: '600001.SH', name: '样本主板股', quantity: 2_000, price_milli: 10_000, reason, ...(executionGuard ? { execution_guard: executionGuard } : {}) }],
+        legs: [{ executable: true, side: 'SELL', ts_code: '600001.SH', name: '样本主板股', quantity: 2_000, price_milli: 10_000, reason, ...(executionGuard ? { execution_guard: executionGuard } : {}) }],
       }],
     },
     v3_cockpit: {
@@ -419,6 +429,7 @@ function writeSuspendSellBrief(briefDir, reason, executionGuard) {
 
 function suspendSellQuotes({ hs300Pct }) {
   const quotes = anchorQuotes({ hs300Pct, hs300Amount: 40_000_000 });
+  quotes.set('159558.SZ', quoteRow({ ts_code: '159558.SZ', close: 0.85 }));
   // 600001.SH 盘中 10.50 元收复 20 日线（10.00 元）。
   quotes.set('600001.SH', quoteRow({ ts_code: '600001.SH', name: '样本主板股', close: 10.50, pre_close: 10.0, pct_chg: 5.0 }));
   return quotes;
@@ -515,6 +526,7 @@ function sellAction(code, tsCode, reason, { quantity = 1000, priceMilli = 1000, 
     kind: 'REDUCE',
     title: `卖出 ${tsCode}`,
     legs: [{
+      executable: true,
       side: 'SELL',
       ts_code: tsCode,
       name,
@@ -532,19 +544,29 @@ function buyAction(code, tsCode, quantity, priceMilli, name = tsCode) {
     code,
     kind: 'ROTATE',
     title: `买入 ${tsCode}`,
-    legs: [{ side: 'BUY', ts_code: tsCode, name, quantity, price_milli: priceMilli }],
+    legs: [{ executable: true, side: 'BUY', ts_code: tsCode, name, quantity, price_milli: priceMilli }],
   };
 }
 
 /** 同时携带完整 execution_plan 与被截断 first_section（<=3 条）的日报缓存。 */
-function writePlanBrief(briefDir, actions, { executionPlan = true, firstSection = true } = {}) {
-  writeDailyBrief(join(briefDir, '20261125.json'), {
+function writePlanBrief(briefDir, actions, {
+  executionPlan = true,
+  firstSection = true,
+  date = '20261125',
+  asOfDate = date,
+  nextTradeDate = '20261126',
+  accountId = 'acc-midday',
+  status = 'ACTIONABLE',
+  actionable = true,
+} = {}) {
+  writeDailyBrief(join(briefDir, `${date}.json`), {
     schema: DAILY_BRIEF_SCHEMA,
-    report_id: 'BRIEF-20261125',
-    as_of_trade_date: '20261125',
-    expected_next_trade_date: '20261126',
-    status: 'ACTIONABLE',
-    actionable: true,
+    report_id: `BRIEF-${date}`,
+    as_of_trade_date: asOfDate,
+    expected_next_trade_date: nextTradeDate,
+    account_id: accountId,
+    status,
+    actionable,
     ...(firstSection
       ? {
           first_section: {
@@ -602,17 +624,220 @@ function seed159558Ma20(marketDb, ma20 = 0.787) {
   }
 }
 
-async function runMidday({ portfolioDb, marketDb, briefDir, quotes, nowMs = Date.parse('2026-11-26T03:45:00Z') }) {
+async function runMidday({ portfolioDb, marketDb, briefDir, quotes, nowMs = Date.parse('2026-11-26T03:45:00Z'), policy = tianTianBaoPolicy() }) {
   return buildIntradayMiddayCheck({
     portfolioDb,
     marketDb,
     accountId: 'acc-midday',
     briefDir,
     nowMs,
-    policy: tianTianBaoPolicy(),
+    policy,
     fetchQuotes: async () => quotes,
   });
 }
+
+test('uses only the previous open session brief for this account and execution date', async t => {
+  const fixture = setupFixture(t);
+  const valid = [buyAction('FRIDAY', '510300.SH', 1000, 4000)];
+  const decoy = [buyAction('DECOY', '159999.SZ', 100, 1000)];
+  const run = () => runMidday({
+    ...fixture,
+    quotes: completeFixtureQuotes({ tradeDate: '20261130' }),
+    nowMs: Date.parse('2026-11-30T03:45:00Z'),
+  });
+  const opts = { date: '20261127', nextTradeDate: '20261130' };
+  for (const date of ['20261126', '20261129', '20261130', '20261201']) {
+    writePlanBrief(fixture.briefDir, decoy, { ...opts, date });
+  }
+  writePlanBrief(fixture.briefDir, valid, opts);
+  const matched = await run();
+  assert.equal(matched.latest_brief_date, '20261127');
+  assert.equal(matched.latest_brief_actionable, true);
+  assert.deepEqual(matched.planned_actions_check.map(a => a.code), ['FRIDAY']);
+  assert.equal(matched.planned_actions_check[0].legs[0].execution_check, 'WITHIN_BUY_ZONE');
+
+  const rejected = [
+    { accountId: 'another-account' },
+    { accountId: null },
+    { nextTradeDate: '20261201' },
+    { nextTradeDate: null },
+    { asOfDate: '20261126' },
+  ];
+  for (const mismatch of rejected) {
+    writePlanBrief(fixture.briefDir, valid, { ...opts, ...mismatch });
+    const res = await run();
+    assert.equal(res.latest_brief_date, null, JSON.stringify(mismatch));
+    assert.equal(res.latest_brief_regime, null);
+    assert.deepEqual(res.planned_actions_check, []);
+    assert.equal(res.planned_actions_source, 'none');
+    assert.ok(res.afternoon_checklist_zh.some(line => line.includes('没有与本账户和本交易日匹配')));
+    assert.ok(!res.afternoon_checklist_zh.some(line => line.includes('继续按昨夜预案')));
+  }
+  rmSync(join(fixture.briefDir, '20261127.json'));
+  const missing = await run();
+  assert.equal(missing.latest_brief_date, null);
+  assert.deepEqual(missing.planned_actions_check, [], '旧交易日、休市日、当日和未来缓存都不能兜底');
+
+  writePlanBrief(fixture.briefDir, valid, opts);
+  fixture.marketDb.prepare('DELETE FROM trade_cal WHERE cal_date = ?').run('20261130');
+  const unknown = await run();
+  assert.equal(unknown.is_trade_day, null);
+  assert.equal(unknown.latest_brief_date, null);
+  assert.deepEqual(unknown.planned_actions_check, []);
+});
+
+test('a matched reference brief and individually non-executable legs are never upgraded', async t => {
+  const fixture = setupFixture(t);
+  const buy = buyAction('BUY', '510300.SH', 1000, 3950);
+  const sell = sellAction('SELL', '600001.SH', 'P0_DRAWDOWN_GRADUAL_CAP', { priceMilli: 10000 });
+  const quotes = suspendSellQuotes({ hs300Pct: 2.2 });
+  quotes.set('510300.SH', quoteRow({ ts_code: '510300.SH', close: 4 }));
+  for (const briefFlags of [
+    { status: 'ILLUSTRATIVE', actionable: true },
+    { status: 'ACTIONABLE', actionable: false },
+  ]) {
+    writePlanBrief(fixture.briefDir, [buy, sell], briefFlags);
+    const res = await runMidday({ ...fixture, quotes });
+    assert.equal(res.latest_brief_date, '20261125');
+    assert.equal(res.latest_brief_actionable, false);
+    const [buyLeg, sellLeg] = res.planned_actions_check.map(a => a.legs[0]);
+    assert.equal(buyLeg.quantity, 1000);
+    assert.equal(buyLeg.ref_price_cny, 3.95);
+    assert.equal(sellLeg.suspend_reason_zh, null);
+    for (const leg of [buyLeg, sellLeg]) {
+      assert.equal(leg.brief_executable, false);
+      assert.equal(leg.execution_check, 'BRIEF_NOT_ACTIONABLE');
+    }
+    assert.ok(res.afternoon_checklist_zh.some(line => line.includes('仅供参考')));
+    assert.ok(!res.afternoon_checklist_zh.some(line => /推力反转暂停|继续按昨夜预案/.test(line)));
+  }
+
+  sell.legs[0].executable = false;
+  const unknownLeg = buyAction('UNVERIFIED', '159920.SZ', 1000, 1250);
+  delete unknownLeg.legs[0].executable;
+  quotes.set('159920.SZ', quoteRow({ ts_code: '159920.SZ', close: 1.25 }));
+  writePlanBrief(fixture.briefDir, [buy, sell, unknownLeg]);
+  const res = await runMidday({ ...fixture, quotes });
+  assert.equal(res.latest_brief_actionable, true);
+  const [buyLeg, sellLeg, unknown] = res.planned_actions_check.map(a => a.legs[0]);
+  assert.equal(buyLeg.execution_check, 'CAUTION_NEAR_2PCT');
+  assert.equal(sellLeg.brief_executable, false);
+  assert.equal(sellLeg.execution_check, 'LEG_NOT_EXECUTABLE');
+  assert.equal(sellLeg.suspend_sell_on_thrust_reversal, false);
+  assert.equal(unknown.execution_check, 'LEG_NOT_EXECUTABLE');
+  assert.ok(res.afternoon_checklist_zh.some(line => line.includes('未标记为可执行的计划腿及其所属动作仅供参考')));
+  assert.ok(!res.afternoon_checklist_zh.some(line => /推力反转暂停|继续按昨夜预案/.test(line)));
+});
+
+test('missing, wrong-session or invalid held quotes cannot fabricate NAV or trigger a live breach', async t => {
+  const fixture = setupFixture(t);
+  const policy = { ...tianTianBaoPolicy(), deconcentration_plan_enabled: true };
+  const stock = '600001.SH';
+  for (const quote of [undefined, { trade_date: '20261125', close: 1 }, { trade_date: '20261127', close: 1 },
+    { close: null }, { close: 0 }, { close: -1 }, { close: Infinity }, { close: NaN }, { ts_code: '600002.SH', close: 1 }]) {
+    const quotes = completeFixtureQuotes();
+    if (quote) quotes.set(stock, quoteRow({ ts_code: stock, ...quote }));
+    else quotes.delete(stock);
+    const res = await runMidday({ ...fixture, quotes, policy });
+    assert.equal(res.status, 'DEGRADED');
+    assert.equal(res.quote_fresh_for_today, true, 'fresh index quotes are not held-price coverage');
+    assert.deepEqual(res.quote_coverage.holdings, { expected_count: 2, valid_count: 1, missing_codes: [stock] });
+    assert.deepEqual(res.quote_coverage.market_anchors, { expected_count: 3, valid_count: 3, missing_codes: [] });
+    for (const key of ['live_holdings_value_cents', 'live_total_assets_cents', 'live_investable_nav_cents',
+      'nav_for_hwm_cents', 'live_hwm_drawdown_pct', 'live_work_hwm_drawdown_pct', 'live_reference_drawdown_pct',
+      'drawdown_control_stage', 'deconcentration_preemptive_active', 'l2_trigger_pct', 'live_breaker_alert',
+      'to_principal_gap_cents', 'to_principal_return_needed_pct']) {
+      assert.equal(res.live_account[key], null, key);
+    }
+    const missing = res.holdings_check.find(h => h.ts_code === stock);
+    assert.equal(missing.price_source, null);
+    assert.equal(missing.live_price_cny, null);
+    assert.equal(missing.live_market_value_cents, null);
+    assert.equal(missing.live_weight_pct, null);
+    assert.equal(missing.hard_stop_cny, 9.2);
+    assert.deepEqual(missing.intraday_flags, []);
+    const fresh = res.holdings_check.find(h => h.ts_code === '159558.SZ');
+    assert.equal(fresh.live_price_cny, 0.85);
+    assert.equal(fresh.live_market_value_cents, 3_136_500);
+    assert.equal(fresh.live_weight_pct, null);
+    assert.ok(res.planned_actions_check.every(a => a.legs.every(leg => leg.execution_check === 'ACCOUNT_QUOTES_INCOMPLETE')));
+    assert.ok(!res.afternoon_checklist_zh.some(line => /跌破 -8%|实时.*高水位回撤|继续按昨夜预案/.test(line)));
+  }
+
+  const stale = completeFixtureQuotes({ tradeDate: '20261125' });
+  const res = await runMidday({ ...fixture, quotes: stale, policy });
+  assert.equal(res.status, 'QUOTE_UNAVAILABLE');
+  assert.equal(res.quote_fresh_for_today, false);
+  assert.equal(res.live_account.live_total_assets_cents, null);
+  assert.ok(res.holdings_check.every(h => h.live_price_cny === null && h.intraday_flags.length === 0));
+});
+
+test('anchor freshness and quote completeness for multi-leg actions are independent of account NAV', async t => {
+  const fixture = setupFixture(t);
+  const sell = sellAction('ROTATE', '600001.SH', 'P0_DRAWDOWN_GRADUAL_CAP', { priceMilli: 10000 });
+  sell.legs.push(buyAction('BUY', '510300.SH', 1000, 4000).legs[0]);
+  writePlanBrief(fixture.briefDir, [sell]);
+  const quotes = suspendSellQuotes({ hs300Pct: 2.2 });
+  const anchor = quotes.get('000300.SH');
+  quotes.set('000300.SH', { ...anchor, trade_date: '20261125' });
+  quotes.set('510300.SH', quoteRow({ ts_code: '510300.SH', close: 4.0 }));
+  const noAnchor = await runMidday({ ...fixture, quotes });
+  assert.equal(noAnchor.status, 'DEGRADED');
+  assert.equal(noAnchor.live_account.live_total_assets_cents, 6_236_500);
+  assert.deepEqual(noAnchor.quote_coverage.market_anchors, { expected_count: 3, valid_count: 2, missing_codes: ['000300.SH'] });
+  assert.equal(noAnchor.market_anchors[0].live_price, null);
+  assert.equal(noAnchor.market_anchors[0].pct_chg, null);
+  assert.equal(noAnchor.market_anchors[0].midday_volume_pace_ratio, null);
+  assert.equal(noAnchor.anchor_thrust.triggered, false);
+  assert.ok(noAnchor.planned_actions_check[0].legs.every(leg => leg.execution_check === 'ANCHOR_QUOTES_INCOMPLETE'));
+  assert.ok(!noAnchor.afternoon_checklist_zh.some(line => line.includes('推力反转暂停')));
+
+  quotes.set('000300.SH', anchor);
+  quotes.set('510300.SH', quoteRow({ ts_code: '510300.SH', close: 4.0, trade_date: '20261125' }));
+  const noBuy = await buildIntradayMiddayCheck({
+    ...fixture, accountId: 'acc-midday', extraCodes: ['510300.SH'], nowMs: Date.parse('2026-11-26T03:45:00Z'),
+    policy: tianTianBaoPolicy(), fetchQuotes: async () => quotes,
+  });
+  assert.equal(noBuy.status, 'DEGRADED');
+  assert.deepEqual(noBuy.quote_coverage.planned_legs, { expected_count: 2, valid_count: 1, missing_codes: ['510300.SH'] });
+  const [sellLeg, buyLeg] = noBuy.planned_actions_check[0].legs;
+  assert.equal(sellLeg.execution_check, 'ACTION_QUOTES_INCOMPLETE');
+  assert.equal(buyLeg.execution_check, 'QUOTE_MISSING');
+  assert.equal(buyLeg.live_price_cny, null);
+  assert.equal(buyLeg.gap_from_ref_pct, null);
+  assert.equal(buyLeg.live_premium_pct, null);
+  assert.equal(noBuy.extra_watch[0].live_price_cny, null);
+});
+
+test('a non-executable funding or buy leg blocks the whole rotation even with fresh quotes', async t => {
+  const fixture = setupFixture(t);
+  const rotation = sellAction('ROTATE', '600001.SH', 'P0_DRAWDOWN_GRADUAL_CAP', { priceMilli: 10000 });
+  rotation.legs.push(buyAction('BUY', '510300.SH', 1000, 4000).legs[0]);
+  const quotes = suspendSellQuotes({ hs300Pct: 2.2 });
+  quotes.set('510300.SH', quoteRow({ ts_code: '510300.SH', close: 4.0 }));
+  const run = async legFlags => {
+    const legs = rotation.legs.map((leg, i) => ({ ...leg, executable: legFlags[i] }));
+    writePlanBrief(fixture.briefDir, [{ ...rotation, legs }]);
+    return runMidday({ ...fixture, quotes });
+  };
+  const eligible = await run([true, true]);
+  assert.deepEqual(eligible.planned_actions_check[0].legs.map(leg => leg.execution_check),
+    ['SUSPEND_SELL_ON_THRUST_REVERSAL', 'WITHIN_BUY_ZONE']);
+
+  for (const [flags, checks] of [
+    [[false, true], ['LEG_NOT_EXECUTABLE', 'ACTION_NOT_EXECUTABLE']],
+    [[true, false], ['ACTION_NOT_EXECUTABLE', 'LEG_NOT_EXECUTABLE']],
+    [[undefined, true], ['LEG_NOT_EXECUTABLE', 'ACTION_NOT_EXECUTABLE']],
+  ]) {
+    const blocked = await run(flags);
+    assert.equal(blocked.latest_brief_actionable, true);
+    assert.deepEqual(blocked.quote_coverage.planned_legs, { expected_count: 2, valid_count: 2, missing_codes: [] });
+    const [sell, buy] = blocked.planned_actions_check[0].legs;
+    assert.deepEqual([sell.execution_check, buy.execution_check], checks);
+    assert.equal(sell.suspend_reason_zh, null);
+    assert.ok(!blocked.afternoon_checklist_zh.some(line => /推力反转暂停|继续按昨夜预案/.test(line)));
+  }
+});
 
 test('RC-1: 完整 execution_plan 优先于截断的 first_section，第 4～6 条动作不再丢失', async t => {
   const { marketDb, portfolioDb, briefDir } = setupFixture(t);
@@ -674,6 +899,7 @@ test('RC-2: 跨锚涨幅/量能错配绝不拼成同锚放量突刺', async t =>
   });
   // 标的已收复 MA20（10.20 >= 10.00）：唯一能阻止误暂停的就是“同锚相干”判定。
   quotes.set('600001.SH', quoteRow({ ts_code: '600001.SH', name: '样本主板股', open: 10.10, close: 10.20, pre_close: 10.0, pct_chg: 2.0 }));
+  quotes.set('159558.SZ', quoteRow({ ts_code: '159558.SZ', close: 0.85 }));
 
   const res = await runMidday({ portfolioDb, marketDb, briefDir, quotes });
   const leg = res.planned_actions_check[0].legs[0];
@@ -702,6 +928,7 @@ test('RC-3: 11·27 真实反包形态——P3 组合收敛暂缓、P1_MA20_EXIT 
     sellAction('MERGED-P3-P1-159558.SZ', '159558.SZ', 'P3_REGIME_ALIGN_TRIM_OVERWEIGHT+P1_MA20_EXIT', { quantity: 10000, priceMilli: 770 }),
   ]);
   const quotes = realShapeThrustAnchors();
+  quotes.set('600001.SH', quoteRow({ ts_code: '600001.SH', close: 10.05 }));
   // 昨收 0.720、MA20 0.787（偏离 -8.5%）；开盘 0.725、现价 0.770（+6.94% 真阳线，尚未收复 MA20）。
   quotes.set('159558.SZ', quoteRow({
     ts_code: '159558.SZ', name: '半导体设备ETF', open: 0.725, high: 0.775, low: 0.724,
@@ -749,6 +976,7 @@ test('RC-3: 标的逆势走弱/假阳/高开低走时 P3 卖出不得盲目豁�
 
   const runWithInstrument = async instrumentQuote => {
     const quotes = realShapeThrustAnchors();
+    quotes.set('600001.SH', quoteRow({ ts_code: '600001.SH', close: 10.05 }));
     quotes.set('159558.SZ', quoteRow({ ts_code: '159558.SZ', name: '半导体设备ETF', ...instrumentQuote }));
     return runMidday({ portfolioDb, marketDb, briefDir, quotes });
   };
@@ -783,6 +1011,7 @@ test('RC-3: 旧版持久化 execution_guard（无 mode / min_intraday_rebound_pc
     }),
   ]);
   const quotes = realShapeThrustAnchors();
+  quotes.set('600001.SH', quoteRow({ ts_code: '600001.SH', close: 10.05 }));
   quotes.set('159558.SZ', quoteRow({
     ts_code: '159558.SZ', name: '半导体设备ETF', open: 0.725, high: 0.775, low: 0.724,
     close: 0.770, pre_close: 0.720, pct_chg: 6.94,

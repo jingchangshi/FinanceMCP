@@ -51,23 +51,33 @@ export interface EvaluatedFvoState {
   summary_zh: string;
 }
 
-const YMD_RE = /^\d{8}$/;
+function utcDateMs(value: string): number | null {
+  if (!/^(?!0000)\d{8}$/.test(value)) return null;
+  const iso = `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}`;
+  const day = new Date(`${iso}T00:00:00Z`);
+  return Number.isFinite(day.getTime()) && day.toISOString().slice(0, 10) === iso ? day.getTime() : null;
+}
 
-function countOpenTradeDays(
-  marketDb: DatabaseSync | null | undefined,
-  fromDate: string,
-  toDate: string,
-): number {
-  if (fromDate >= toDate) return 0;
-  if (marketDb && portfolioTableExists(marketDb, 'trade_cal')) {
-    const row = marketDb.prepare(
-      'SELECT COUNT(*) AS n FROM trade_cal WHERE is_open = 1 AND cal_date > ? AND cal_date <= ?',
-    ).get(fromDate, toDate) as { n?: number } | undefined;
-    if (row && typeof row.n === 'number') return row.n;
-  }
-  const ms = Date.UTC(+toDate.slice(0, 4), +toDate.slice(4, 6) - 1, +toDate.slice(6, 8))
-    - Date.UTC(+fromDate.slice(0, 4), +fromDate.slice(4, 6) - 1, +fromDate.slice(6, 8));
-  return Math.max(0, Math.round(ms / 86_400_000 / 1.48));
+function verifyOverlayTtl(marketDb: DatabaseSync | null | undefined, from: string, to: string, span: number): void {
+  // At most one exchange session per calendar day. Short spans are safe without
+  // a calendar; longer spans need evidence, not an estimate or a partial count.
+  if (span <= 20) return;
+  if (!marketDb || !portfolioTableExists(marketDb, 'trade_cal')) throw new Error('fvo_trade_calendar_incomplete');
+  const rows = marketDb.prepare(`
+    SELECT cal_date, is_open, pretrade_date FROM trade_cal
+    WHERE cal_date > ? AND cal_date <= ? ORDER BY cal_date
+  `).all(from, to) as { cal_date: string; is_open: number; pretrade_date: string | null }[];
+  const open = rows.filter(row => row.is_open === 1);
+  if (open.length > 20) throw new Error(`fvo_ttl_exceeds_20_trade_days:${open.length}`);
+  const complete = rows.length === span && rows.every(row => utcDateMs(row.cal_date) !== null && (row.is_open === 0 || row.is_open === 1));
+  // An exchange previous-session chain ending at the expiry also proves the count
+  // when the calendar stores open days only.
+  const chained = open.length > 0 && open.at(-1)?.cal_date === to && open.every((row, i) => {
+    const previous = row.pretrade_date;
+    return previous !== null && utcDateMs(previous) !== null && previous < row.cal_date
+      && (i === 0 ? previous <= from : previous === open[i - 1].cal_date);
+  });
+  if (!complete && !chained) throw new Error('fvo_trade_calendar_incomplete');
 }
 
 /**
@@ -81,17 +91,14 @@ export function setForwardViewOverlay(
 ): ForwardViewOverlayRow {
   const accountId = input.accountId.trim();
   if (!accountId) throw new Error('fvo_invalid_account_id');
-  if (!YMD_RE.test(input.createdDate)) throw new Error('fvo_invalid_created_date');
-  if (!YMD_RE.test(input.expiresTradeDate) || input.expiresTradeDate < input.createdDate) {
-    throw new Error('fvo_invalid_expires_trade_date');
-  }
+  const createdMs = utcDateMs(input.createdDate);
+  const expiresMs = utcDateMs(input.expiresTradeDate);
+  if (createdMs === null) throw new Error('fvo_invalid_created_date');
+  if (expiresMs === null || expiresMs < createdMs) throw new Error('fvo_invalid_expires_trade_date');
   if (!Number.isSafeInteger(input.equityDeltaBps) || input.equityDeltaBps < -1000 || input.equityDeltaBps > 1000) {
     throw new Error('fvo_equity_delta_bps_out_of_range');
   }
-  const ttlTradeDays = countOpenTradeDays(marketDb, input.createdDate, input.expiresTradeDate);
-  if (ttlTradeDays > 20) {
-    throw new Error(`fvo_ttl_exceeds_20_trade_days:${ttlTradeDays}`);
-  }
+  verifyOverlayTtl(marketDb, input.createdDate, input.expiresTradeDate, (expiresMs - createdMs) / 86_400_000);
   const thesis = input.thesisSummary.trim();
   if (!thesis) throw new Error('fvo_missing_thesis_summary');
   const invRaw = input.invalidationRuleJson.trim();
@@ -124,7 +131,7 @@ export function setForwardViewOverlay(
       "UPDATE forward_view_overlay SET status = 'REVOKED' WHERE account_id = ? AND status = 'ACTIVE'",
     ).run(accountId);
     portfolioDb.prepare(`
-      INSERT OR REPLACE INTO forward_view_overlay (
+      INSERT INTO forward_view_overlay (
         overlay_id, account_id, created_date, expires_trade_date,
         equity_delta_bps, invalidation_rule_json, thesis_summary, status
       ) VALUES (?,?,?,?,?,?,?,?)

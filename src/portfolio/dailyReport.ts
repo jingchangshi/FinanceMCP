@@ -97,6 +97,8 @@ export interface DailyReportInput {
   categories?: readonly string[];
   /** 动作上限（0–3），默认 3。 */
   maxActions?: number;
+  /** Receive the eligible risk update instead of applying it during report construction. */
+  deferRiskState?: (apply: () => void) => void;
   /** 费用/交易单位假设；缺省 rules.ts 的默认值。 */
   fees?: FeeRules;
   lots?: LotRules;
@@ -2033,10 +2035,6 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
   else if (allActions.length === 0) status = quotesComplete ? 'NO_ACTION' : 'DATA_INSUFFICIENT';
   else status = gateSatisfied && anyExecutableLeg ? 'ACTIONABLE' : 'ILLUSTRATIVE';
 
-  if (engineOut && maxActions > 0 && gateSatisfied && quotesComplete) {
-    syncAccountV3State(portfolioDb, engineOut);
-  }
-
   // 动作序号按最终顺序重排，保证 rank 连续（1..n）。
   allActions.forEach((action, index) => { action.rank = index + 1; });
 
@@ -2549,7 +2547,7 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
       })()
     : undefined;
 
-  return {
+  const report: DailyReportResult = {
     ...(portfolioRisk ? { portfolio_risk: portfolioRisk } : {}),
     schema: DAILY_REPORT_SCHEMA,
     report_id: reportId,
@@ -2718,4 +2716,11 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
     disclaimer: DAILY_REPORT_DISCLAIMER,
     ...(v3Cockpit ? { v3_cockpit: v3Cockpit } : {}),
   };
+  const state = engineOut;
+  if (state && maxActions > 0 && gateSatisfied && quotesComplete) {
+    const apply = () => syncAccountV3State(portfolioDb, state);
+    if (input.deferRiskState) input.deferRiskState(apply);
+    else apply();
+  }
+  return report;
 }

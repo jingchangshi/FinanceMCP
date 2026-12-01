@@ -1051,7 +1051,8 @@ export function evaluateStrategyRouter(input: EvaluateStrategyRouterInput): Stra
     policy_version: v3Policy.version,
     should_advance_hwm: shouldAdvanceHwm,
     should_write_hwm: hwm.shouldWriteHwm,
-    should_persist_anchor: shouldPersistAnchor,
+    // The peak date is not the date of the current breaker/work-peak state.
+    should_persist_anchor: shouldPersistAnchor && (!existing || input.asOf >= existing.updated_at),
     anchor_snapshot: {
       initial_principal_cents: initialPrincipalCents,
       current_nav_cents: displayNavCents,
@@ -1117,8 +1118,9 @@ export function persistRiskAnchor(
     // 单位新高、同日新流水重基或旧口径迁移都允许改写高水位锚点；名义大小不是写入条件
     // （出金后单位新高 70 -> 63 名义更低，也要落库）。
     const writeHwm = router.should_write_hwm ? 1 : 0;
+    let changes: number | bigint;
     if (hasWorkCols) {
-      portfolioDb.prepare(`
+      ({ changes } = portfolioDb.prepare(`
         INSERT INTO account_risk_anchor (
           account_id, initial_principal_cents, hwm_nav_cents, hwm_date,
           hwm_flows_applied_through, hwm_applied_same_day_flow_cents, hwm_nav_scope,
@@ -1158,6 +1160,7 @@ export function persistRiskAnchor(
           circuit_breaker_status = excluded.circuit_breaker_status,
           locked_until_trade_date = excluded.locked_until_trade_date,
           updated_at = excluded.updated_at
+        WHERE excluded.updated_at >= account_risk_anchor.updated_at
       `).run(
         router.account_id,
         router.anchor_snapshot.initial_principal_cents,
@@ -1177,9 +1180,9 @@ export function persistRiskAnchor(
         writeHwm,
         writeHwm,
         writeHwm,
-      );
+      ));
     } else {
-      portfolioDb.prepare(`
+      ({ changes } = portfolioDb.prepare(`
         INSERT INTO account_risk_anchor (
           account_id, initial_principal_cents, hwm_nav_cents, hwm_date,
           hwm_flows_applied_through, hwm_applied_same_day_flow_cents, hwm_nav_scope,
@@ -1215,6 +1218,7 @@ export function persistRiskAnchor(
           circuit_breaker_status = excluded.circuit_breaker_status,
           locked_until_trade_date = excluded.locked_until_trade_date,
           updated_at = excluded.updated_at
+        WHERE excluded.updated_at >= account_risk_anchor.updated_at
       `).run(
         router.account_id,
         router.anchor_snapshot.initial_principal_cents,
@@ -1231,12 +1235,14 @@ export function persistRiskAnchor(
         writeHwm,
         writeHwm,
         writeHwm,
-      );
+      ));
     }
+    if (!changes) return false;
     if (router.just_unlocked && portfolioTableExists(portfolioDb, 'account_meta')) {
-      portfolioDb.prepare(
-        'INSERT INTO account_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
-      ).run(`v3_last_unlock_date:${router.account_id}`, router.as_of_trade_date);
+      portfolioDb.prepare(`
+        INSERT INTO account_meta (key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE excluded.value >= account_meta.value
+      `).run(`v3_last_unlock_date:${router.account_id}`, router.as_of_trade_date);
     }
     return true;
   } catch (err: any) {

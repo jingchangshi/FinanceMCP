@@ -60,6 +60,29 @@ test('event-derived view includes new securities and cash, and new facts invalid
   } finally { d.close(); }
 });
 
+test('snapshot fallback requires a single configured account, not just a single snapshot', () => {
+  const d = fixture();
+  try {
+    setAccountCompleteness(d, 'other', {
+      as_of: '20261021', reported_events_through: '20261021', unreported_trade_risk: false,
+    }, { confirm: true, recordedBy: 'fixture' });
+    assert.throws(() => resolveAccountSnapshot(d, 'other'), /account_selection_required/);
+    assert.throws(() => resolveAccountSnapshot(d, 'other', 'baseline'), /not associated/);
+    assert.equal(resolveAccountSnapshot(d, 'synthetic').snapshot_id, 'baseline');
+  } finally { d.close(); }
+
+  // A genuine single-account legacy store without a baseline is unambiguous.
+  const legacy = fixture();
+  try {
+    setAccountCompleteness(legacy, 'synthetic', {
+      as_of: '20261021', reported_events_through: '20261021', unreported_trade_risk: false,
+    }, { confirm: true, recordedBy: 'fixture' });
+    legacy.exec('DELETE FROM account_baseline');
+    assert.equal(resolveAccountSnapshot(legacy, 'synthetic').source, 'single_snapshot');
+    assert.equal(resolveAccountSnapshot(legacy, 'synthetic', 'baseline').source, 'explicit');
+  } finally { legacy.close(); }
+});
+
 test('unknown or multiple accounts and foreign explicit snapshots are rejected', () => {
   const d = fixture();
   try {

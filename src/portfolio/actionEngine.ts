@@ -49,6 +49,7 @@ import { investableNavCents } from './riskValuation.js';
 import {
   evaluateStrategyRouter,
   persistRiskAnchor,
+  readRiskAnchor,
   type StrategyRouterResult,
 } from './strategyRouter.js';
 import {
@@ -3349,14 +3350,37 @@ export function syncAccountV3State(
   output: V3ActionEngineOutput,
 ): void {
   if (!portfolioDb) return;
+  // Keep the date checks and all writes in one SQLite snapshot, including when invoked directly.
+  portfolioDb.exec('SAVEPOINT v3_account_state');
+  try {
+    writeAccountV3State(portfolioDb, output);
+    portfolioDb.exec('RELEASE v3_account_state');
+  } catch (error) {
+    portfolioDb.exec('ROLLBACK TO v3_account_state; RELEASE v3_account_state');
+    throw error;
+  }
+}
+
+function writeAccountV3State(portfolioDb: DatabaseSync, output: V3ActionEngineOutput): void {
+  const { as_of_trade_date: asOf, router: { account_id: accountId } } = output;
+  // The anchor may not be written on every run; regime and stop dates also bound the live state.
+  const anchor = readRiskAnchor(portfolioDb, accountId);
+  if (anchor && anchor.updated_at > asOf) return;
+  const hasStopTable = portfolioTableExists(portfolioDb, 'position_stop_tracker');
+  if (hasStopTable && portfolioDb.prepare(
+    'SELECT 1 FROM position_stop_tracker WHERE account_id = ? AND updated_at > ? LIMIT 1',
+  ).get(accountId, asOf)) return;
+  const hasMetaTable = portfolioTableExists(portfolioDb, 'account_meta');
+  const key = `v3_last_regime_style:${accountId}`;
+  const existingRow = hasMetaTable ? portfolioDb.prepare('SELECT value FROM account_meta WHERE key = ?')
+    .get(key) as { value?: string } | undefined : undefined;
+  const old = existingRow?.value ? parseRegimeStyleHistory(String(existingRow.value)) : null;
+  if (old && old.curr.date > asOf) return;
+
   persistRiskAnchor(portfolioDb, output.router);
   persistDeconcentrationUpdates(portfolioDb, output.deconcentration);
-  if (portfolioTableExists(portfolioDb, 'account_meta')) {
+  if (hasMetaTable) {
     try {
-      const key = `v3_last_regime_style:${output.router.account_id}`;
-      const existingRow = portfolioDb.prepare('SELECT value FROM account_meta WHERE key = ?')
-        .get(key) as { value?: string } | undefined;
-      const old = existingRow?.value ? parseRegimeStyleHistory(String(existingRow.value)) : null;
       const nextCurr: RegimeStylePoint = {
         date: output.as_of_trade_date,
         regime: output.router.effective_regime,
@@ -3384,7 +3408,7 @@ export function syncAccountV3State(
       if (!String(err?.message ?? err).includes('readonly')) throw err;
     }
   }
-  if (output.stop_tracker_updates.length && portfolioTableExists(portfolioDb, 'position_stop_tracker')) {
+  if (output.stop_tracker_updates.length && hasStopTable) {
     try {
       const stmt = portfolioDb.prepare(`
         INSERT INTO position_stop_tracker (
@@ -3411,6 +3435,7 @@ export function syncAccountV3State(
             ELSE COALESCE(position_stop_tracker.entry_adj_factor, excluded.entry_adj_factor) END,
           status = excluded.status,
           updated_at = excluded.updated_at
+        WHERE excluded.updated_at >= position_stop_tracker.updated_at
       `);
       for (const s of output.stop_tracker_updates) {
         stmt.run(

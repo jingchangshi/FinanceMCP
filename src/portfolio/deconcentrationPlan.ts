@@ -1530,40 +1530,42 @@ export function persistDeconcentrationUpdates(
   if (!portfolioTableExists(portfolioDb, 'deconcentration_plan') || !portfolioTableExists(portfolioDb, 'deconcentration_tranche')) {
     return 0;
   }
+  // The bundle recorder already owns the outer account transaction.
+  portfolioDb.exec('SAVEPOINT v3_deconcentration');
   try {
     let changed = 0;
-    inPortfolioTransaction(portfolioDb, () => {
-      if (plan_updates) {
-        portfolioDb.prepare(`
-          UPDATE deconcentration_plan
-          SET status = ?, last_exec_price_milli = ?, last_exec_date = ?,
-              tactical_shares = ?, tactical_entry_price_milli = ?, tactical_entry_date = ?,
-              completed_swing_count = ?
-          WHERE plan_id = ?
-        `).run(
-          plan_updates.status,
-          plan_updates.last_exec_price_milli,
-          plan_updates.last_exec_date,
-          plan_updates.tactical_shares,
-          plan_updates.tactical_entry_price_milli,
-          plan_updates.tactical_entry_date,
-          plan_updates.completed_swing_count,
-          plan_updates.plan_id,
-        );
-        changed += 1;
-      }
-      const stmt = portfolioDb.prepare(`
-        UPDATE deconcentration_tranche
-        SET status = ?, trigger_date = ?, trigger_reason = ?, executed_date = ?, executed_price_milli = ?
-        WHERE plan_id = ? AND tranche_no = ?
-      `);
-      for (const t of tranche_updates) {
-        stmt.run(t.status, t.trigger_date, t.trigger_reason, t.executed_date, t.executed_price_milli, t.plan_id, t.tranche_no);
-        changed += 1;
-      }
-    });
+    if (plan_updates) {
+      portfolioDb.prepare(`
+        UPDATE deconcentration_plan
+        SET status = ?, last_exec_price_milli = ?, last_exec_date = ?,
+            tactical_shares = ?, tactical_entry_price_milli = ?, tactical_entry_date = ?,
+            completed_swing_count = ?
+        WHERE plan_id = ?
+      `).run(
+        plan_updates.status,
+        plan_updates.last_exec_price_milli,
+        plan_updates.last_exec_date,
+        plan_updates.tactical_shares,
+        plan_updates.tactical_entry_price_milli,
+        plan_updates.tactical_entry_date,
+        plan_updates.completed_swing_count,
+        plan_updates.plan_id,
+      );
+      changed += 1;
+    }
+    const stmt = portfolioDb.prepare(`
+      UPDATE deconcentration_tranche
+      SET status = ?, trigger_date = ?, trigger_reason = ?, executed_date = ?, executed_price_milli = ?
+      WHERE plan_id = ? AND tranche_no = ?
+    `);
+    for (const t of tranche_updates) {
+      stmt.run(t.status, t.trigger_date, t.trigger_reason, t.executed_date, t.executed_price_milli, t.plan_id, t.tranche_no);
+      changed += 1;
+    }
+    portfolioDb.exec('RELEASE v3_deconcentration');
     return changed;
   } catch (err: any) {
+    portfolioDb.exec('ROLLBACK TO v3_deconcentration; RELEASE v3_deconcentration');
     if (String(err?.message ?? err).includes('readonly')) return 0;
     throw err;
   }

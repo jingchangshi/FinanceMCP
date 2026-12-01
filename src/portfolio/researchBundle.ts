@@ -12,7 +12,7 @@ import { isCurrentSnapshot, loadHotspotSnapshot } from '../ashare/hotspotSnapsho
 import type { ResearchState, ResearchStockView } from '../ashare/technicalFrameworkV2.js';
 import type { DataState } from '../ashare/dataReadiness.js';
 import { buildBenchmarkComparison, BENCHMARK_DEFINITION_VERSION } from './benchmarks.js';
-import { buildDailyReport } from './dailyReport.js';
+import { buildDailyReport, type DailyReportInput } from './dailyReport.js';
 import { buildResearchCases, RESEARCH_CASE_SCHEMA } from './researchCase.js';
 import { buildInvestorReportModel, REPORT_MODEL_SCHEMA } from './reportModel.js';
 import { resolveAccountId, resolveAccountSnapshot } from './accounts.js';
@@ -36,6 +36,8 @@ export interface ResearchBundleInput {
   asOfTradeDate?: string;
   now?: Date;
   maxCandidates?: number;
+  /** The recorder can collect the daily report's risk update; composition itself never applies it. */
+  deferRiskState?: DailyReportInput['deferRiskState'];
 }
 
 // ---------------------------------------------------------------- 账户真实性与完整性分离（任务书 §3.2）
@@ -386,6 +388,8 @@ export function buildInvestmentResearchBundle(input: ResearchBundleInput): any {
     portfolio = safe('portfolio', () => buildDailyReport({
       portfolioDb: input.portfolioDb, marketDb: market, accountId: account.account_id, accountIdSource: account.source,
       snapshotId: snapshot.snapshot_id, asOfTradeDate: asOf, generatedAt,
+      // Never commit risk state from a bundle whose target-day market evidence is missing.
+      deferRiskState: (coreReady ? input.deferRiskState : undefined) ?? (() => {}),
     }));
     // A missing current market report must not be replaced by prior-day judgement inside the composed report.
     if (portfolio && !coreReady) {

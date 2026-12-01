@@ -1,7 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { ashareDbPath, getAshareDb } from '../ashare/db.js';
+import { previousTradeDay } from '../ashare/ingest.js';
 import { rightSideInflectionWatchHintZh } from '../ashare/marketRegime.js';
 import { fetchTencentQuotes, type TencentQuoteRow } from '../ashare/providers/tencentClient.js';
 import { isExchangeFundCode, parseTsCode, roundTo } from '../ashare/providers/types.js';
@@ -189,17 +190,24 @@ function readLatestFundNav(marketDb: DatabaseSync | null, tsCode: string, asOfDa
   }
 }
 
-function readLatestBriefFromDir(dirOverride?: string): { date: string | null; brief: Record<string, any> | null } {
-  const dir = dirOverride ?? dailyBriefDir();
-  try {
-    if (!existsSync(dir)) return { date: null, brief: null };
-    const dates = readdirSync(dir).filter(n => /^\d{8}\.json$/.test(n)).map(n => n.slice(0, 8)).sort();
-    const latest = dates.at(-1) ?? null;
-    if (!latest) return { date: null, brief: null };
-    return { date: latest, brief: readDailyBrief(join(dir, `${latest}.json`)) };
-  } catch {
-    return { date: null, brief: null };
-  }
+function readPriorSessionBrief(previousOpenDate: string | null, tradeDate: string, accountId: string, dirOverride?: string) {
+  if (previousOpenDate === null || !/^\d{8}$/.test(previousOpenDate) || previousOpenDate >= tradeDate) return null;
+  const brief = readDailyBrief(join(dirOverride ?? dailyBriefDir(), `${previousOpenDate}.json`));
+  if (brief?.as_of_trade_date !== previousOpenDate || brief.expected_next_trade_date !== tradeDate || brief.account_id !== accountId) return null;
+  return brief;
+}
+
+type LiveQuote = TencentQuoteRow & { close: number };
+
+function validLiveQuote(quote: TencentQuoteRow | undefined, code: string, tradeDate: string): quote is LiveQuote {
+  return quote?.ts_code === code && quote.trade_date === tradeDate
+    && quote.close !== null && Number.isFinite(quote.close) && quote.close > 0;
+}
+
+function quoteCoverage(codes: Iterable<string>, quotes: ReadonlyMap<string, LiveQuote>) {
+  const uniqueCodes = [...new Set(codes)];
+  const missingCodes = uniqueCodes.filter(code => !quotes.has(code));
+  return { expected_count: uniqueCodes.length, valid_count: uniqueCodes.length - missingCodes.length, missing_codes: missingCodes };
 }
 
 function sanitizeExtraCodes(raw?: string[]): string[] {
@@ -272,7 +280,9 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
     }
   }
 
-  const { date: latestBriefDate, brief } = readLatestBriefFromDir(opts.briefDir);
+  const previousOpenDate = cal.isOpen === true && opts.marketDb ? (previousTradeDay(opts.marketDb, clock.date_ymd) ?? null) : null;
+  const brief = readPriorSessionBrief(previousOpenDate, clock.date_ymd, account.account_id, opts.briefDir);
+  const briefAllowsExecution = brief?.status === 'ACTIONABLE' && brief.actionable === true;
   const briefDilutedCost = new Map<string, number>();
   for (const h of Array.isArray(brief?.holdings) ? brief.holdings : []) {
     if (h?.ts_code && Number.isFinite(h?.diluted_cost_per_share)) {
@@ -280,10 +290,12 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
     }
   }
 
+  const heldPositions = state.snapshot.positions.filter(p => p.quantity > 0);
   const extraCodes = sanitizeExtraCodes(opts.extraCodes);
-  const codeSet = new Set<string>(ANCHOR_DEFS.map(a => a.ts_code));
-  for (const pos of state.snapshot.positions) {
-    if (pos.quantity > 0 && VALID_TS_CODE.test(pos.ts_code)) codeSet.add(pos.ts_code);
+  const anchorCodes = ANCHOR_DEFS.map(a => a.ts_code);
+  const codeSet = new Set<string>(anchorCodes);
+  for (const pos of heldPositions) {
+    if (VALID_TS_CODE.test(pos.ts_code)) codeSet.add(pos.ts_code);
   }
   // RC-1：执行清单（execution_plan）是完整动作源；first_section 只是一页摘要（<=3 条），
   // 绝不能拿截断摘要当作执行核对清单，否则第 4 条及之后的买卖腿会被静默丢弃。
@@ -296,11 +308,11 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
   const plannedActions: Array<Record<string, any>> = executionPlanActions ?? firstSectionActions ?? [];
   const plannedActionsSource: 'execution_plan' | 'first_section_fallback' | 'none' =
     executionPlanActions !== null ? 'execution_plan' : firstSectionActions !== null ? 'first_section_fallback' : 'none';
-  for (const act of plannedActions) {
-    for (const leg of Array.isArray(act?.legs) ? act.legs : []) {
-      const c = String(leg?.ts_code ?? '').trim().toUpperCase();
-      if (VALID_TS_CODE.test(c)) codeSet.add(c);
-    }
+  const actionLegs = (act: Record<string, any>): any[] => Array.isArray(act?.legs) ? act.legs : [];
+  const legCode = (leg: any) => String(leg?.ts_code ?? '').trim().toUpperCase();
+  const plannedLegCodes = plannedActions.flatMap(act => actionLegs(act).map(legCode));
+  for (const c of plannedLegCodes) {
+    if (VALID_TS_CODE.test(c)) codeSet.add(c);
   }
   const crossBorderMonitors: Array<Record<string, any>> = Array.isArray(brief?.v3_cockpit?.cross_border_monitor) ? brief.v3_cockpit.cross_border_monitor : [];
   for (const cb of crossBorderMonitors) {
@@ -326,9 +338,9 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
   }
   for (const c of extraCodes) codeSet.add(c);
 
-  let quoteMap: Map<string, TencentQuoteRow>;
+  let fetchedQuotes: Map<string, TencentQuoteRow>;
   try {
-    quoteMap = await (opts.fetchQuotes ?? fetchTencentQuotes)([...codeSet]);
+    fetchedQuotes = await (opts.fetchQuotes ?? fetchTencentQuotes)([...codeSet]);
   } catch (err: any) {
     return {
       schema: MIDDAY_CHECK_SCHEMA,
@@ -344,11 +356,18 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
     };
   }
 
-  let todayQuoteCount = 0;
-  for (const q of quoteMap.values()) {
-    if (q.trade_date === clock.date_ymd && q.close !== null && q.close > 0) todayQuoteCount++;
+  // 校验每个请求代码；有一条今日报价不代表其余标的的报价也有效。
+  const quoteMap = new Map<string, LiveQuote>();
+  for (const code of codeSet) {
+    const q = fetchedQuotes.get(code);
+    if (validLiveQuote(q, code, clock.date_ymd)) quoteMap.set(code, q);
   }
-  const quoteFreshForToday = todayQuoteCount > 0;
+  const quoteFreshForToday = quoteMap.size > 0;
+  const heldQuoteCoverage = quoteCoverage(heldPositions.map(pos => pos.ts_code), quoteMap);
+  const anchorQuoteCoverage = quoteCoverage(anchorCodes, quoteMap);
+  const plannedQuoteCoverage = quoteCoverage(plannedLegCodes, quoteMap);
+  const heldQuotesComplete = heldQuoteCoverage.missing_codes.length === 0;
+  const anchorQuotesComplete = anchorQuoteCoverage.missing_codes.length === 0;
   const volFraction = expectedIntradayVolumeFraction(sessionPhase, clock.minute_of_day);
 
   // 1. 大盘双锚盘中温度
@@ -403,40 +422,33 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
     && typeof brief.v3_cockpit.right_side_inflection_watch === 'object'
     ? brief.v3_cockpit.right_side_inflection_watch as Record<string, any>
     : null;
-  const rightSideHintZh = rightSideWatch
+  const rightSideHintZh = rightSideWatch && briefAllowsExecution && heldQuotesComplete && anchorQuotesComplete
     ? rightSideInflectionWatchHintZh(rightSideWatch as any, { middayCoherentThrust: anchorThrust.triggered })
     : null;
 
-  // 2. 按最新市价重估账户资产
+  // 2. 只有持仓报价全齐才能重估整个账户；成本/昨收只能作为参考，不能当作实时市价。
   const cashCents = summary.totals.cash_cents;
   const wealthCents = summary.totals.wealth_cents;
-  let liveHoldingsCents = 0;
-  let live159558Cents = 0;
-
-  const holdingValuation = state.snapshot.positions
-    .filter(p => p.quantity > 0)
-    .map(p => {
-      const q = quoteMap.get(p.ts_code);
-      const hasLive = q?.close !== null && q?.close !== undefined && q.close > 0;
-      const livePrice = hasLive ? q!.close! : roundTo(p.ref_price_milli / 1000, 3);
-      const mvCents = Math.round(livePrice * p.quantity * 100);
-      liveHoldingsCents += mvCents;
-      if (p.ts_code === (deconcPlan?.ts_code ?? '159558.SZ')) live159558Cents = mvCents;
-      return { pos: p, q, hasLive, livePrice, mvCents };
-    });
-
-  const liveTotalAssetsCents = cashCents + wealthCents + liveHoldingsCents;
+  const holdingValuation = heldPositions.map(pos => {
+    const q = quoteMap.get(pos.ts_code);
+    const livePrice = q?.close ?? null;
+    const mvCents = livePrice === null ? null : Math.round(livePrice * pos.quantity * 100);
+    return { pos, q, livePrice, mvCents };
+  });
+  const liveHoldingsCents = holdingValuation.reduce<number | null>(
+    (total, { mvCents }) => total === null || mvCents === null ? null : total + mvCents, 0,
+  );
+  const liveTotalAssetsCents = liveHoldingsCents === null ? null : cashCents + wealthCents + liveHoldingsCents;
   // v3.4.1：天天宝理财在策略声明 treat_wealth_as_cash_equivalent 时并入可投资净值；
   // 否则仍按“现金+证券”剔除。与盘后动作引擎共用 riskValuation 单一实现，
   // 避免“盘后含理财、午间不含理财”两套口径制造假回撤/假熔断。
-  const liveInvestableNavCents = investableNavCents({
+  const liveInvestableNavCents = liveTotalAssetsCents === null ? null : investableNavCents({
     totalAssetsCents: liveTotalAssetsCents,
     wealthCents,
     treatWealthAsCashEquivalent: policy.treat_wealth_as_cash_equivalent,
   });
   const hwmNavScope: 'INVESTABLE' | 'TOTAL' = riskAnchor?.hwm_nav_scope === 'INVESTABLE' ? 'INVESTABLE' : 'TOTAL';
   const navForHwmCents = hwmNavScope === 'INVESTABLE' ? liveInvestableNavCents : liveTotalAssetsCents;
-  const denomForWeightCents = hwmNavScope === 'INVESTABLE' ? liveInvestableNavCents : liveTotalAssetsCents;
 
   const hwmNavCents: number | null = riskAnchor?.hwm_nav_cents
     ? Number(riskAnchor.hwm_nav_cents)
@@ -448,62 +460,64 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
     ? Number(riskAnchor.initial_principal_cents)
     : 10_000_000;
 
-  const live159558WeightPct = denomForWeightCents > 0 ? roundTo((live159558Cents / denomForWeightCents) * 100, 2) : 0;
-  const targetKeepShares = deconcPlan && deconcPlan.anchor_price_milli > 0
-    ? Math.floor(((navForHwmCents * (Number(deconcPlan.target_keep_bps) / 10000)) / (Number(deconcPlan.anchor_price_milli) / 10)) / 100) * 100
-    : 0;
-  const deconcCurrentShares = deconcPlan
-    ? (holdingValuation.find(h => h.pos.ts_code === deconcPlan.ts_code)?.pos.quantity ?? 0)
-    : 0;
-  const deconcExcessShares = Math.max(0, Math.floor((deconcCurrentShares - targetKeepShares) / 100) * 100);
-  const deconcPreemptiveActive = Boolean(
-    deconcPlan && (live159558WeightPct > 30 || deconcExcessShares >= 100),
-  );
+  let deconcPreemptiveActive: boolean | null = deconcPlan ? null : false;
+  if (deconcPlan && navForHwmCents !== null) {
+    const holding = holdingValuation.find(h => h.pos.ts_code === deconcPlan.ts_code);
+    const liveWeightPct = navForHwmCents > 0 ? roundTo(((holding?.mvCents ?? 0) / navForHwmCents) * 100, 2) : 0;
+    const targetKeepShares = deconcPlan.anchor_price_milli > 0
+      ? Math.floor(((navForHwmCents * (Number(deconcPlan.target_keep_bps) / 10000)) / (Number(deconcPlan.anchor_price_milli) / 10)) / 100) * 100
+      : 0;
+    const excessShares = Math.max(0, Math.floor(((holding?.pos.quantity ?? 0) - targetKeepShares) / 100) * 100);
+    deconcPreemptiveActive = liveWeightPct > 30 || excessShares >= 100;
+  }
 
   const l1TriggerPct = roundTo(policy.l1_warn_drawdown_bps / 100, 2);
-  const l2TriggerPct = deconcPreemptiveActive
+  const l2TriggerPct = deconcPreemptiveActive === null ? null : deconcPreemptiveActive
     ? roundTo(policy.l2_preemptive_deconcentration_trigger_drawdown_bps / 100, 2)
     : roundTo(policy.l2_normal_trigger_drawdown_bps / 100, 2);
 
   // 回撤口径 SSOT：真实峰值仅展示；HARD_STEP_LOCK 用真实峰值比较，其余模式用工作高水位。
-  const liveDrawdown = hwmDrawdown({
+  const liveDrawdown = navForHwmCents !== null && hwmNavCents !== null && hwmNavCents > 0 ? hwmDrawdown({
     hwmNavCents,
     workHwmNavCents,
     comparisonNavCents: navForHwmCents,
-  });
-  const hasHwm = Boolean(hwmNavCents && hwmNavCents > 0);
-  const liveHwmDrawdownPct = hasHwm ? liveDrawdown.true_hwm_drawdown_pct : null;
-  const liveWorkHwmDrawdownPct = hasHwm ? liveDrawdown.work_hwm_drawdown_pct : null;
+  }) : null;
+  const liveHwmDrawdownPct = liveDrawdown?.true_hwm_drawdown_pct ?? null;
+  const liveWorkHwmDrawdownPct = liveDrawdown?.work_hwm_drawdown_pct ?? null;
   const useWorkHwmComparison = policy.drawdown_control_mode !== 'HARD_STEP_LOCK';
   const liveReferenceDrawdownPct = useWorkHwmComparison ? liveWorkHwmDrawdownPct : liveHwmDrawdownPct;
-  const liveReferenceDrawdownBps = useWorkHwmComparison ? liveDrawdown.work_hwm_drawdown_bps : liveDrawdown.true_hwm_drawdown_bps;
+  const liveReferenceDrawdownBps = useWorkHwmComparison ? liveDrawdown?.work_hwm_drawdown_bps : liveDrawdown?.true_hwm_drawdown_bps;
 
   // v3.4.1 三档缓冲：-8% -> 50%、-11% -> 25%、-13.5% -> 10% 熔断锁（锁线跟随 L2 触发值）。
   // 熔断后权益上限与路由同口径：重仓换马期用 0% 清零线，常态用 10% 生命线。
-  const postBreakerEquityBps = deconcPreemptiveActive
+  const postBreakerEquityBps = deconcPreemptiveActive === null ? null : deconcPreemptiveActive
     ? policy.l2_deconcentration_post_breaker_equity_bps
     : policy.l2_normal_post_breaker_equity_bps;
   const gradualBuffers = gradualDrawdownBuffers(policy);
-  const gradualResolution = resolveGradualDrawdownStage(liveReferenceDrawdownBps, {
-    ...gradualBuffers,
-    lock: { trigger_bps: Math.round(l2TriggerPct * 100), cap_bps: postBreakerEquityBps },
-  });
+  const gradualResolution = liveReferenceDrawdownBps !== undefined && l2TriggerPct !== null && postBreakerEquityBps !== null
+    ? resolveGradualDrawdownStage(liveReferenceDrawdownBps, {
+        ...gradualBuffers,
+        lock: { trigger_bps: Math.round(l2TriggerPct * 100), cap_bps: postBreakerEquityBps },
+      })
+    : null;
 
   const lifelineRefHwmCents = useWorkHwmComparison
     ? (workHwmNavCents && workHwmNavCents > 0 ? workHwmNavCents : hwmNavCents)
     : hwmNavCents;
-  const lifelineNavCents = computeLifelineNavCents(lifelineRefHwmCents, Math.round(l2TriggerPct * 100));
+  const lifelineNavCents = l2TriggerPct === null ? null : computeLifelineNavCents(lifelineRefHwmCents, Math.round(l2TriggerPct * 100));
 
-  let liveBreakerAlert: 'BREACHED_L2' | 'NEAR_L2' | 'BREACHED_L1' | 'NEAR_L1' | 'NORMAL' = 'NORMAL';
-  if (liveReferenceDrawdownPct !== null) {
+  let liveBreakerAlert: 'BREACHED_L2' | 'NEAR_L2' | 'BREACHED_L1' | 'NEAR_L1' | 'NORMAL' | null = null;
+  if (liveReferenceDrawdownPct !== null && l2TriggerPct !== null) {
     if (liveReferenceDrawdownPct >= l2TriggerPct) liveBreakerAlert = 'BREACHED_L2';
     else if (liveReferenceDrawdownPct >= l2TriggerPct - 2) liveBreakerAlert = 'NEAR_L2';
     else if (liveReferenceDrawdownPct >= l1TriggerPct) liveBreakerAlert = 'BREACHED_L1';
     else if (liveReferenceDrawdownPct >= l1TriggerPct - 2) liveBreakerAlert = 'NEAR_L1';
+    else liveBreakerAlert = 'NORMAL';
   }
-  const liveDrawdownStage: 'NORMAL' | 'L1_WARN' | 'STAGE1_CAP_50' | 'STAGE2_CAP_25' | 'CPPI_CAPPED' | 'L2_LOCKED' =
-    policy.drawdown_control_mode === 'TWO_STAGE_GRADUAL'
-      ? gradualResolution.stage
+  const liveDrawdownStage = policy.drawdown_control_mode === 'TWO_STAGE_GRADUAL'
+    ? gradualResolution?.stage ?? null
+    : liveBreakerAlert === null
+      ? null
       : liveBreakerAlert === 'BREACHED_L2'
         ? 'L2_LOCKED'
         : liveBreakerAlert === 'BREACHED_L1' || liveBreakerAlert === 'NEAR_L1' || liveBreakerAlert === 'NEAR_L2'
@@ -513,21 +527,33 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
     ? [
         { stage: 'STAGE1_CAP_50', trigger_drawdown_pct: roundTo(gradualBuffers.stage1.trigger_bps / 100, 2), equity_cap_pct: roundTo(gradualBuffers.stage1.cap_bps / 100, 2) },
         { stage: 'STAGE2_CAP_25', trigger_drawdown_pct: roundTo(gradualBuffers.stage2.trigger_bps / 100, 2), equity_cap_pct: roundTo(gradualBuffers.stage2.cap_bps / 100, 2) },
-        { stage: 'L2_LOCKED', trigger_drawdown_pct: l2TriggerPct, equity_cap_pct: roundTo(postBreakerEquityBps / 100, 2) },
+        { stage: 'L2_LOCKED', trigger_drawdown_pct: l2TriggerPct, equity_cap_pct: postBreakerEquityBps === null ? null : roundTo(postBreakerEquityBps / 100, 2) },
       ]
     : null;
 
-  const toPrincipalGapCents = Math.max(0, initialPrincipalCents - liveTotalAssetsCents);
-  const toPrincipalReturnPct = liveTotalAssetsCents > 0 && toPrincipalGapCents > 0
-    ? roundTo((toPrincipalGapCents / liveTotalAssetsCents) * 100, 2)
-    : 0;
+  const toPrincipalGapCents = liveTotalAssetsCents === null ? null : Math.max(0, initialPrincipalCents - liveTotalAssetsCents);
+  const toPrincipalReturnPct = liveTotalAssetsCents === null || toPrincipalGapCents === null ? null
+    : liveTotalAssetsCents > 0 && toPrincipalGapCents > 0 ? roundTo((toPrincipalGapCents / liveTotalAssetsCents) * 100, 2) : 0;
 
   // 3. 昨夜日报动作盘中核对（双向护栏：买入防追高 +2%/溢价 +2.5%/净值滞后 3 日；
   //    防御与收敛卖出在盘中推力反转收复 20 日线时暂停，等 14:45–15:00 收盘确认）
   const plannedActionsCheck = plannedActions.map(act => {
-    const legs = (Array.isArray(act?.legs) ? act.legs : []).map((leg: any) => {
-      const tsCode = String(leg?.ts_code ?? '').trim().toUpperCase();
+    const sourceLegs = actionLegs(act);
+    // 多腿动作（如融资卖出+买入）不能在任一腿不可执行或缺行情时拆开复核。
+    const actionExecutable = sourceLegs.every(leg => leg?.executable === true);
+    const actionQuotesComplete = sourceLegs.every(leg => quoteMap.has(legCode(leg)));
+    const legs = sourceLegs.map(leg => {
+      const tsCode = legCode(leg);
       const q = quoteMap.get(tsCode);
+      const briefExecutable = briefAllowsExecution && leg?.executable === true;
+      const blockedCheck = !briefAllowsExecution ? 'BRIEF_NOT_ACTIONABLE'
+        : !briefExecutable ? 'LEG_NOT_EXECUTABLE'
+        : !actionExecutable ? 'ACTION_NOT_EXECUTABLE'
+        : !q ? 'QUOTE_MISSING'
+        : !heldQuotesComplete ? 'ACCOUNT_QUOTES_INCOMPLETE'
+        : !anchorQuotesComplete ? 'ANCHOR_QUOTES_INCOMPLETE'
+        : !actionQuotesComplete ? 'ACTION_QUOTES_INCOMPLETE'
+        : null;
       const refPrice = Number.isFinite(leg?.price_milli) ? roundTo(Number(leg.price_milli) / 1000, 4) : null;
       const livePrice = q?.close ?? null;
       const gapFromRefPct = pctDiff(livePrice, refPrice);
@@ -544,7 +570,7 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
         || (nav?.lag_trade_days !== null && nav?.lag_trade_days !== undefined && nav.lag_trade_days > buyThresholds.max_nav_lag_trade_days),
       );
 
-      const buyEval = side === 'BUY'
+      const buyEval = blockedCheck === null && side === 'BUY'
         ? evaluateBuyExecutionGuard({
             livePriceCny: livePrice,
             refPriceCny: refPrice,
@@ -557,7 +583,7 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
       let sellPreCloseCny: number | null = null;
       let sellInstrumentPctChg: number | null = null;
       let sellInstrumentCounterattackOk = false;
-      const sellEval = side === 'SELL' && guard?.sell
+      const sellEval = blockedCheck === null && side === 'SELL' && guard?.sell
         ? (() => {
             const eod = readEodRefMetrics(opts.marketDb, tsCode, clock.date_ymd, false);
             sellMa20Cny = eod.ma20_cny;
@@ -577,16 +603,7 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
           })()
         : null;
 
-      let executionCheck: string;
-      if (livePrice === null) {
-        executionCheck = 'QUOTE_MISSING';
-      } else if (side === 'BUY' && buyEval) {
-        executionCheck = buyEval.status;
-      } else if (sellEval) {
-        executionCheck = sellEval.status;
-      } else {
-        executionCheck = 'SELL_CHECK_ORDER';
-      }
+      const executionCheck = blockedCheck ?? buyEval?.status ?? sellEval?.status ?? 'SELL_CHECK_ORDER';
 
       return {
         side,
@@ -605,6 +622,7 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
         nav_lag_trade_days: nav?.lag_trade_days ?? null,
         live_premium_pct: livePremiumPct,
         premium_blocked: isEtf ? premiumBlocked : false,
+        brief_executable: briefExecutable,
         execution_check: executionCheck,
         execution_guard: guard ?? null,
         ...(side === 'SELL'
@@ -637,20 +655,22 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
 
   // 4. 持仓午间防线巡检
   const pendingTranche = deconcTranches.find(t => t.status === 'PENDING' || t.status === 'TRIGGERED') ?? null;
-  const holdingsCheck = holdingValuation.map(({ pos, q, hasLive, livePrice, mvCents }) => {
+  const holdingsCheck = holdingValuation.map(({ pos, q, livePrice, mvCents }) => {
     const eod = readEodRefMetrics(opts.marketDb, pos.ts_code, clock.date_ymd, false);
     const isEtf = isEtfOrFundCode(pos.ts_code);
     const nav = isEtf ? readLatestFundNav(opts.marketDb, pos.ts_code, clock.date_ymd) : null;
     const dilutedCost = briefDilutedCost.get(pos.ts_code) ?? roundTo(pos.ref_cost_milli / 1000, 3);
-    const liveWeightPct = denomForWeightCents > 0 ? roundTo((mvCents / denomForWeightCents) * 100, 2) : 0;
+    const liveWeightPct = mvCents === null || navForHwmCents === null
+      ? null
+      : navForHwmCents > 0 ? roundTo((mvCents / navForHwmCents) * 100, 2) : 0;
     const hardStopMilli = stopMap.get(pos.ts_code) ?? (!isEtf ? Math.round(dilutedCost * 1000 * 0.92) : null);
     const hardStopCny = hardStopMilli ? roundTo(hardStopMilli / 1000, 3) : null;
 
     const flags: string[] = [];
-    if (!isEtf && hardStopCny !== null && livePrice <= hardStopCny) {
+    if (livePrice !== null && !isEtf && hardStopCny !== null && livePrice <= hardStopCny) {
       flags.push('STOP_BREACHED_INTRADAY_WATCH_CLOSE');
     }
-    if (!isEtf && eod.ma20_cny !== null && livePrice < eod.ma20_cny) {
+    if (livePrice !== null && !isEtf && eod.ma20_cny !== null && livePrice < eod.ma20_cny) {
       flags.push('BELOW_MA20_WATCH_CLOSE');
     }
 
@@ -660,11 +680,11 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
       const supportFloor = deconcPlan.support_floor_milli ? roundTo(Number(deconcPlan.support_floor_milli) / 1000, 3) : null;
       const deepBreak = supportFloor !== null ? roundTo(supportFloor * 0.96, 3) : null;
       const rebound8Pct = roundTo((refMilli * 1.08) / 1000, 3);
-      if (supportFloor !== null && livePrice < supportFloor) {
+      if (livePrice !== null && supportFloor !== null && livePrice < supportFloor) {
         flags.push(deepBreak !== null && livePrice <= deepBreak ? 'DEEP_BELOW_SUPPORT_FLOOR' : 'BELOW_SUPPORT_FLOOR_WATCH_CLOSE');
       }
-      if (livePrice >= rebound8Pct) flags.push('ABOVE_REBOUND_8PCT_TARGET');
-      if (liveWeightPct >= 34) flags.push('OVERWEIGHT_DRIFT_34PCT');
+      if (livePrice !== null && livePrice >= rebound8Pct) flags.push('ABOVE_REBOUND_8PCT_TARGET');
+      if (liveWeightPct !== null && liveWeightPct >= 34) flags.push('OVERWEIGHT_DRIFT_34PCT');
       deconcLevels = {
         plan_mode: deconcPlan.plan_mode,
         reference_price_cny: roundTo(refMilli / 1000, 3),
@@ -686,7 +706,7 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
       name: q?.name || pos.name,
       is_etf: isEtf,
       quantity: pos.quantity,
-      price_source: hasLive ? 'tencent_live' : 'fallback_cache_close',
+      price_source: q ? 'tencent_live' : null,
       quote_date: q?.trade_date ?? null,
       quote_time: q?.quote_time ?? null,
       live_price_cny: livePrice,
@@ -757,10 +777,28 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
   // 7. 下午重点核对清单
   const checklist: string[] = [];
   if (!quoteFreshForToday) {
-    checklist.push(`注意：腾讯实时行情返回日期尚未更新至今日（${clock.date_ymd}），以下按最新可得报价计算，请结合开盘后时段再看。`);
+    checklist.push(`腾讯行情没有可用的今日（${clock.date_ymd}）报价，不使用旧报价生成盘中核对。`);
+  }
+  if (!heldQuotesComplete) {
+    checklist.push(`持仓今日报价缺失（${heldQuoteCoverage.missing_codes.join('、')}）：实时净值和账户回撤不可用，不提供计划执行核对。`);
+  }
+  if (!anchorQuotesComplete) {
+    checklist.push(`指数锚点今日报价缺失（${anchorQuoteCoverage.missing_codes.join('、')}）：盘中风险观测不完整，不提供计划执行核对。`);
+  }
+  if (!brief) {
+    checklist.push('没有与本账户和本交易日匹配的上一交易日日报，不提供计划执行核对。');
+  } else if (!briefAllowsExecution) {
+    checklist.push('上一交易日日报不可执行，计划腿仅供参考。');
+  } else {
+    if (plannedQuoteCoverage.missing_codes.length) {
+      checklist.push(`部分计划腿缺少今日报价（${plannedQuoteCoverage.missing_codes.join('、')}），相应动作仅供参考。`);
+    }
+    if (plannedActionsCheck.some(act => act.legs.some(leg => !leg.brief_executable))) {
+      checklist.push('日报未标记为可执行的计划腿及其所属动作仅供参考。');
+    }
   }
   if (extremeCrashWarning) {
-    checklist.push(`⚠️ 大盘触发单日暴跌预警（沪深300 ${hs300Pct}% / 中证500 ${csi500Pct}% / 创业板指 ${chinextPct}%），暂停主动新增风险仓位，尾盘优先控险。`);
+    checklist.push(`⚠️ 大盘触发单日暴跌预警（沪深300 ${hs300Pct ?? '未知'}% / 中证500 ${csi500Pct ?? '未知'}% / 创业板指 ${chinextPct ?? '未知'}%），暂停主动新增风险仓位，尾盘优先控险。`);
   }
   if (rightSideHintZh) {
     checklist.push(`🎯 ${rightSideHintZh}`);
@@ -786,7 +824,8 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
       }
     }
   }
-  for (const h of holdingsCheck) {
+  // 单标的有效报价仍保留在 holdings_check；账户估值不完整时不生成持仓操作提示。
+  for (const h of heldQuotesComplete ? holdingsCheck : []) {
     if (h.intraday_flags.includes('STOP_BREACHED_INTRADAY_WATCH_CLOSE')) {
       checklist.push(`🔎 持仓 ${h.ts_code} 盘中跌破 -8% 硬止损参考位（¥${h.hard_stop_cny}），若 14:45–15:00 未收回按规则执行止损/次日离场。`);
     }
@@ -803,21 +842,26 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
     }
   }
   if (!checklist.length) {
-    checklist.push('当前持仓与计划均处于受控区间：无需在 13:00 紧急市价改单，继续按昨夜预案执行并在 14:45 复核收盘确认线即可。');
+    checklist.push('当前没有新增盘中预警；请在 14:45 复核收盘确认线。');
   }
 
   return {
     schema: MIDDAY_CHECK_SCHEMA,
-    status: 'OK',
+    status: !quoteFreshForToday ? 'QUOTE_UNAVAILABLE'
+      : !heldQuotesComplete || !anchorQuotesComplete || plannedQuoteCoverage.missing_codes.length || cal.isOpen !== true ? 'DEGRADED' : 'OK',
     read_only: true,
     shanghai_date: clock.date_ymd,
     shanghai_time: clock.iso_shanghai,
     is_trade_day: cal.isOpen,
     session_phase: sessionPhase,
+    // 兼容旧字段的“至少一条”语义；实际覆盖率以下列分类为准。
     quote_fresh_for_today: quoteFreshForToday,
+    quote_coverage: { holdings: heldQuoteCoverage, market_anchors: anchorQuoteCoverage, planned_legs: plannedQuoteCoverage },
     account_id: account.account_id,
     policy_version: policy.version,
-    latest_brief_date: latestBriefDate,
+    latest_brief_date: brief?.as_of_trade_date ?? null,
+    latest_brief_status: brief?.status ?? null,
+    latest_brief_actionable: briefAllowsExecution,
     latest_brief_regime: brief?.v3_cockpit?.market_regime?.regime ?? null,
     latest_brief_regime_label_zh: brief?.v3_cockpit?.market_regime?.regime_label_zh ?? null,
     market_anchors: marketAnchors,
@@ -858,7 +902,7 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
       l2_trigger_pct: l2TriggerPct,
       lifeline_nav_cents: lifelineNavCents,
       distance_to_l1_pct: liveReferenceDrawdownPct !== null ? roundTo(l1TriggerPct - liveReferenceDrawdownPct, 2) : null,
-      distance_to_l2_pct: liveReferenceDrawdownPct !== null ? roundTo(l2TriggerPct - liveReferenceDrawdownPct, 2) : null,
+      distance_to_l2_pct: liveReferenceDrawdownPct !== null && l2TriggerPct !== null ? roundTo(l2TriggerPct - liveReferenceDrawdownPct, 2) : null,
       live_breaker_alert: liveBreakerAlert,
       initial_principal_cents: initialPrincipalCents,
       to_principal_gap_cents: toPrincipalGapCents,
