@@ -1,15 +1,20 @@
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
+const SUBMODULE_ROOT = join(REPO_ROOT, 'submodules', 'TactiCore');
+
 // v3.4.1 防守蓄水池路由：已签 JSON 必须通过 strict schema，并在运行时映射为
 // CASH_EQUIVALENT + treat_wealth_as_cash_equivalent=true。v3.4.0 缺省仍为 TREASURY_ETF。
-const V341_PATH = '/home/jcshi/workspace/AShareInvestor/docs/v3-offensive-system/fee-profiles/v3_offensive_policy_release_v3.4.1.json';
-const V340_PATH = '/home/jcshi/workspace/AShareInvestor/docs/v3-offensive-system/fee-profiles/v3_offensive_policy_release_v3.4.0.json';
+const V341_PATH = join(SUBMODULE_ROOT, 'research/ashare/releases/v3_offensive_policy_release_v3.4.1.json');
+const V340_PATH = join(SUBMODULE_ROOT, 'research/ashare/releases/v3_offensive_policy_release_v3.4.0.json');
 const V341_HASH = '58f5b5acca881d95da364caf6c802efa936e005ce239415483283860b4db4bbe';
 const V340_HASH = 'de6879a2ea178453a7772bd51dbf0e4418380ff7d4f8f4bfd4d4904c9f128ebb';
+
 
 const dir = mkdtempSync(join(tmpdir(), 'ashare-v341-policy-'));
 process.env.ASHARE_DATA_DIR = dir;
@@ -40,11 +45,7 @@ function withPolicyEnv(releasePath, hash, fn) {
   }
 }
 
-test('v3.4.1 signed release passes strict schema and loads as CASH_EQUIVALENT', t => {
-  if (!existsSync(V341_PATH)) {
-    t.skip(`v3.4.1 release missing at ${V341_PATH}`);
-    return;
-  }
+test('v3.4.1 signed release passes strict schema and loads as CASH_EQUIVALENT', () => {
   const release = loadRelease(V341_PATH);
   assert.equal(release.strategy.version, '3.4.1');
   assert.equal(release.content_hash, V341_HASH);
@@ -72,11 +73,7 @@ test('v3.4.1 signed release passes strict schema and loads as CASH_EQUIVALENT', 
   assert.equal(policy.ice10_equity_bps, 3500);
 });
 
-test('v3.4.0 release remains byte-compatible and defaults to TREASURY_ETF', t => {
-  if (!existsSync(V340_PATH)) {
-    t.skip(`v3.4.0 release missing at ${V340_PATH}`);
-    return;
-  }
+test('v3.4.0 release remains byte-compatible and defaults to TREASURY_ETF', () => {
   const release = loadRelease(V340_PATH);
   assert.equal(release.content_hash, V340_HASH);
   assert.deepEqual(validateV340Parameters(release.parameters), []);
@@ -88,11 +85,7 @@ test('v3.4.0 release remains byte-compatible and defaults to TREASURY_ETF', t =>
   assert.equal(policy.treat_wealth_as_cash_equivalent, false);
 });
 
-test('v3.4.1 schema rejects an invalid mode, missing wealth switch, and B2 keys', t => {
-  if (!existsSync(V341_PATH)) {
-    t.skip(`v3.4.1 release missing at ${V341_PATH}`);
-    return;
-  }
+test('v3.4.1 schema rejects an invalid mode, missing wealth switch, and B2 keys', () => {
   const release = loadRelease(V341_PATH);
 
   const badMode = structuredClone(release);

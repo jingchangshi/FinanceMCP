@@ -1,8 +1,13 @@
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
+const SUBMODULE_ROOT = join(REPO_ROOT, 'submodules', 'TactiCore');
 
 const dir = mkdtempSync(join(tmpdir(), 'ashare-v330-'));
 process.env.ASHARE_DATA_DIR = dir;
@@ -26,12 +31,10 @@ const { runActionEngine } = await import('../build/portfolio/actionEngine.js');
 const { buildDailyReport } = await import('../build/portfolio/dailyReport.js');
 const { renderDailyReport, assertUserReportClean } = await import('../build/portfolio/reportRenderer.js');
 const { weekdays } = await import('./ashare-fixture.mjs');
+const { V3_ARCHIVE_RELEASE_FILE_SHA256 } = await import('../build/contracts/generated/v3ActiveBundle.js');
 
 const V330_HASH = 'e192ffc764f2bcf5ccd020e62254d1e1b518a6ab7a9074acd1d91c74a5462051';
-const TACTICORE_RELEASE = (process.env.TACTICORE_ROOT?.trim() || '/home/jcshi/workspace/TactiCore')
-  + '/research/ashare/releases/v3_offensive_policy_release_v3.3.0.json';
-const INVESTOR_RELEASE = (process.env.ASHARE_INVESTOR_ROOT?.trim() || '/home/jcshi/workspace/AShareInvestor')
-  + '/docs/v3-offensive-system/fee-profiles/v3_offensive_policy_release_v3.3.0.json';
+const TACTICORE_RELEASE = join(SUBMODULE_ROOT, 'research/ashare/releases/v3_offensive_policy_release_v3.3.0.json');
 
 function candidateRow({
   code,
@@ -134,30 +137,29 @@ function makeV330Policy(overrides = {}) {
     sector_pioneer_max_weight_bps: 2000,
     stock_bp1_min_investable_nav_cny: 100_000,
     stock_bp1_block_during_deconcentration: true,
+    deconcentration_plan_enabled: true,
+    lowvol_core_permanent_share_bps: 3000,
+    gold_core_share_bps: 0,
+    strategic_bond_core_share_bps: 0,
+    lowvol_core_mode: 'LEGACY',
+    align_trigger_mode: 'STANDARD',
+    equity_align_drift_band_bps: 500,
+    defensive_bond_reservoir_min_trade_cny: 0,
+    quality_core_version: 'v1',
+    fundamental_envelope_enabled: false,
     ...overrides,
   };
 }
 
-test('v3.3.0 release JSON cross-repo parity and runtime override verification', t => {
-  if (!existsSync(TACTICORE_RELEASE)) {
-    t.skip(`TactiCore release not present at ${TACTICORE_RELEASE}`);
-    return;
-  }
+test('v3.3.0 signed release matches generated archive hash and runtime override verification', () => {
   const raw = readFileSync(TACTICORE_RELEASE);
   const parsed = JSON.parse(raw.toString('utf8'));
   assert.equal(validateStrategyRelease(parsed), V330_HASH);
-  if (existsSync(INVESTOR_RELEASE)) {
-    assert.ok(readFileSync(INVESTOR_RELEASE).equals(raw), 'TactiCore and AShareInvestor v3.3.0 JSONs must be byte-identical');
-  }
-
-  const savedPath = process.env.ASHARE_V3_POLICY_RELEASE_PATH;
-  const savedAllowed = process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
-  t.after(() => {
-    if (savedPath === undefined) delete process.env.ASHARE_V3_POLICY_RELEASE_PATH;
-    else process.env.ASHARE_V3_POLICY_RELEASE_PATH = savedPath;
-    if (savedAllowed === undefined) delete process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
-    else process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = savedAllowed;
-  });
+  assert.equal(
+    createHash('sha256').update(raw).digest('hex'),
+    V3_ARCHIVE_RELEASE_FILE_SHA256['3.3.0'],
+    'signed v3.3.0 release bytes must match the generated bundle archive hash',
+  );
 
   process.env.ASHARE_V3_POLICY_RELEASE_PATH = TACTICORE_RELEASE;
   process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = V330_HASH;
@@ -509,7 +511,6 @@ test('10A_TOP1_BLEND_MA60 sector pioneer + BP1 >=100k / deconcentration gate + c
   assert.equal(out120k.router.targets.pioneer_bps, 3500);
 
   // Render daily report cleanly under v3.3.0
-  if (existsSync(TACTICORE_RELEASE)) {
     const repDir = join(dir, 'reports', asOf);
     mkdirSync(repDir, { recursive: true });
     writeFileSync(join(repDir, `ASR-${asOf}-V330.json`), JSON.stringify({
@@ -582,7 +583,6 @@ test('10A_TOP1_BLEND_MA60 sector pioneer + BP1 >=100k / deconcentration gate + c
       if (savedAllowed === undefined) delete process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
       else process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = savedAllowed;
     }
-  }
 
   pdb.close();
   mdb.close();

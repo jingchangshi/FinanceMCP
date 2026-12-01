@@ -212,6 +212,12 @@ test('MIDDAY_BREAK evaluates INVESTABLE HWM drawdown, +2% chase, +2.5% QDII prem
     portfolioDb,
     marketDb,
     accountId: 'acc-midday',
+    policy: {
+      ...loadApprovedV3Policy(),
+      deconcentration_plan_enabled: true,
+      l2_preemptive_deconcentration_trigger_drawdown_bps: 1200,
+      l2_deconcentration_post_breaker_equity_bps: 0,
+    },
     extraCodes: ['511010.SH', 'INVALID', '511010.SH'],
     briefDir,
     nowMs,
@@ -224,14 +230,15 @@ test('MIDDAY_BREAK evaluates INVESTABLE HWM drawdown, +2% chase, +2.5% QDII prem
   assert.equal(res.session_phase, 'MIDDAY_BREAK');
   assert.equal(res.extreme_crash_warning, true);
 
-  // Investable NAV = cash 900,000 + holdings (2,656,800 + 1,820,000) = 5,376,800 cents; HWM = 6,000,000 => DD = 10.39%
+  // v3.4.1 treats the 100,000-cent Tiantianbao wealth balance as cash equivalent, so it joins
+  // investable NAV: cash 1,000,000 + holdings (2,656,800 + 1,820,000) = 5,476,800 cents.
   assert.equal(res.live_account.hwm_nav_scope, 'INVESTABLE');
-  assert.equal(res.live_account.live_investable_nav_cents, 5_376_800);
-  assert.equal(res.live_account.live_total_assets_cents, 5_476_800); // wealth 100k included in total, excluded in investable HWM
-  assert.equal(res.live_account.live_hwm_drawdown_pct, 10.39);
+  assert.equal(res.live_account.live_investable_nav_cents, 5_476_800);
+  assert.equal(res.live_account.live_total_assets_cents, 5_476_800); // wealth 100k included in total
+  assert.equal(res.live_account.live_hwm_drawdown_pct, 8.72);
   assert.equal(res.live_account.deconcentration_preemptive_active, true);
   assert.equal(res.live_account.l2_trigger_pct, 12);
-  assert.equal(res.live_account.live_breaker_alert, 'NEAR_L2');
+  assert.equal(res.live_account.live_breaker_alert, 'BREACHED_L1');
 
   const buy300 = res.planned_actions_check[1].legs[0];
   assert.equal(buy300.execution_check, 'SKIP_CHASE_ABOVE_2PCT');
@@ -285,7 +292,11 @@ test('endpoint isolation: private-only, readOnlyHint=true, no write scope', asyn
 
 /** v3.4.1 已签参数口径（天天宝现金等价物 + TWO_STAGE_GRADUAL 三档控撤）。 */
 function tianTianBaoPolicy() {
-  const base = loadApprovedV3Policy();
+  const base = {
+    ...loadApprovedV3Policy(),
+    defensive_reservoir_mode: 'TREASURY_ETF',
+    treat_wealth_as_cash_equivalent: false,
+  };
   return {
     ...base,
     version: 'v3.4.1',

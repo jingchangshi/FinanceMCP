@@ -2,12 +2,15 @@
 // fvoChanged alignment idempotency and CLI daily-brief cache refresh.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
+const SUBMODULE_ROOT = join(REPO_ROOT, 'submodules', 'TactiCore');
 
 const dir = mkdtempSync(join(tmpdir(), 'ashare-v341-fvo-attr-'));
 process.env.ASHARE_DATA_DIR = dir;
@@ -17,15 +20,8 @@ delete process.env.ASHARE_V3_POLICY_RELEASE_PATH;
 delete process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
 delete process.env.ASHARE_V3_ADMISSION_DB;
 
-const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
-const RELEASE_V341_PATH = '/home/jcshi/workspace/AShareInvestor/docs/v3-offensive-system/fee-profiles/v3_offensive_policy_release_v3.4.1.json';
+const RELEASE_V341_PATH = join(SUBMODULE_ROOT, 'research/ashare/releases/v3_offensive_policy_release_v3.4.1.json');
 const RELEASE_V341_HASH = '58f5b5acca881d95da364caf6c802efa936e005ce239415483283860b4db4bbe';
-const RELEASE_AVAILABLE = existsSync(RELEASE_V341_PATH);
-if (!RELEASE_AVAILABLE) {
-  // 非本机环境（无跨仓签发件）时，CLI 缓存刷新用例无法加载已签策略，显式跳过而非伪造。
-  process.emitWarning(`v3.4.1 signed release missing at ${RELEASE_V341_PATH}; CLI refresh test will skip`);
-}
-
 const { openAshareDb, upsertRows } = await import('../build/ashare/db.js');
 const { openPortfolioDb } = await import('../build/portfolio/db.js');
 const {
@@ -265,14 +261,6 @@ function loadV341Policy(asOf) {
 }
 
 /** 依赖已签 v3.4.1 策略的用例在无跨仓签发件的环境下显式跳过，绝不伪造策略夹具。 */
-function skipUnlessRelease(t) {
-  if (!RELEASE_AVAILABLE) {
-    t.skip(`v3.4.1 signed release missing at ${RELEASE_V341_PATH}`);
-    return true;
-  }
-  return false;
-}
-
 function runEngine(pdb, policy, asOf, { fvoOverride, regimeOrStyleChanged = false } = {}) {
   return runActionEngine({
     portfolioDb: pdb,
@@ -290,7 +278,6 @@ function runEngine(pdb, policy, asOf, { fvoOverride, regimeOrStyleChanged = fals
 }
 
 test('RC-5: fvoChanged fires for a same-day newly created FVO and stays idempotent on same-day reruns', t => {
-  if (skipUnlessRelease(t)) return;
   const pdb = openPortfolioDb(join(dir, 'fvo-changed-portfolio.sqlite'), { marketPath: join(dir, 'fvo-changed-market.sqlite') });
   try {
     const day1 = '20261127';
@@ -342,7 +329,6 @@ test('RC-5: fvoChanged fires for a same-day newly created FVO and stays idempote
 });
 
 test('RC-5: an old FVO without a persisted prior value does not fabricate a same-day change', t => {
-  if (skipUnlessRelease(t)) return;
   const pdb = openPortfolioDb(join(dir, 'fvo-legacy-portfolio.sqlite'), { marketPath: join(dir, 'fvo-legacy-market.sqlite') });
   try {
     const day1 = '20261127';
@@ -370,7 +356,6 @@ test('RC-5: an old FVO without a persisted prior value does not fabricate a same
 });
 
 test('RC-5: no prior FVO value plus a same-day newly created nonzero FVO sets fvoChanged=true', t => {
-  if (skipUnlessRelease(t)) return;
   const pdb = openPortfolioDb(join(dir, 'fvo-fresh-portfolio.sqlite'), { marketPath: join(dir, 'fvo-fresh-market.sqlite') });
   try {
     const day = '20261127';
@@ -419,7 +404,6 @@ test('RC-5: 同一创建日多条 ACTIVE 时按插入序（rowid）取最后写�
 });
 
 test('RC-5: CLI portfolio-fvo set/revoke refreshes the latest cached daily brief atomically', t => {
-  if (skipUnlessRelease(t)) return;
   const base = join(dir, 'cli-refresh');
   const marketPath = join(base, 'ashare.sqlite');
   const portfolioPath = join(base, 'portfolio.sqlite');

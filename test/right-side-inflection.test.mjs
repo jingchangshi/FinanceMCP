@@ -1,10 +1,14 @@
 // RC-6 regressions: RightSideInflectionWatch pure fields, FVO governance,
 // overlay scan coverage, midday hint, and v3_cockpit/dailyBrief injection.
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
+const SUBMODULE_ROOT = join(REPO_ROOT, 'submodules', 'TactiCore');
 
 const dir = mkdtempSync(join(tmpdir(), 'ashare-v341-right-side-'));
 process.env.ASHARE_DATA_DIR = dir;
@@ -14,19 +18,8 @@ delete process.env.ASHARE_V3_POLICY_RELEASE_PATH;
 delete process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
 delete process.env.ASHARE_V3_ADMISSION_DB;
 
-const RELEASE_V341_PATH = '/home/jcshi/workspace/AShareInvestor/docs/v3-offensive-system/fee-profiles/v3_offensive_policy_release_v3.4.1.json';
+const RELEASE_V341_PATH = join(SUBMODULE_ROOT, 'research/ashare/releases/v3_offensive_policy_release_v3.4.1.json');
 const RELEASE_V341_HASH = '58f5b5acca881d95da364caf6c802efa936e005ce239415483283860b4db4bbe';
-const RELEASE_AVAILABLE = existsSync(RELEASE_V341_PATH);
-
-/** 依赖已签 v3.4.1 策略的用例在无跨仓签发件的环境下显式跳过，绝不伪造策略夹具。 */
-function skipUnlessRelease(t) {
-  if (!RELEASE_AVAILABLE) {
-    t.skip(`v3.4.1 signed release missing at ${RELEASE_V341_PATH}`);
-    return true;
-  }
-  return false;
-}
-
 const {
   buildRightSideInflectionWatch,
   rightSideInflectionWatchHintZh,
@@ -225,7 +218,6 @@ test('RC-6: overlay market-scan coverage is max(stateLookback, icepointLookback 
 });
 
 test('RC-6: v3_cockpit carries right_side_inflection_watch into the daily brief', t => {
-  if (skipUnlessRelease(t)) return;
   const marketPath = join(dir, 'right-side-market.sqlite');
   const portfolioPath = join(dir, 'right-side-portfolio.sqlite');
   const days = weekdays('20260901', 45);

@@ -68,10 +68,10 @@ services:
       # Caddy reaches the container through the Docker bridge; trust it for X-Forwarded-For.
       MCP_TRUST_PROXY: loopback,uniquelocal
     volumes:
-      - ${ASHARE_HOST_DATA_DIR:-/home/jcshi/.local/share/finance-mcp-ashare}:/data
+      - ${ASHARE_HOST_DATA_DIR:-$HOME/.local/share/finance-mcp-ashare}:/data
       # Private account directory (mode 700 on the host). Holds portfolio.sqlite
       # only; never committed to Git and never exposed on the public endpoint.
-      - ${ASHARE_PRIVATE_HOST_DIR:-/home/jcshi/.local/share/ashare-private}:/private
+      - ${ASHARE_PRIVATE_HOST_DIR:-$HOME/.local/share/ashare-private}:/private
     # Loopback only: the public entry point is the existing Caddy :443 listener.
     ports:
       - "127.0.0.1:8130:3000"

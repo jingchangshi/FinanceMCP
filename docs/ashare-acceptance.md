@@ -227,7 +227,7 @@ next_elapse=Mon 2026-10-19 10:41:17 UTC（= 18:41:17 CST，含 RandomizedDelaySe
 last_trigger=（空，timer 尚未自动触发过）
 OnCalendar=Mon..Fri 18:40:00 / 21:10:00 Asia/Shanghai
 service=finance-ashare-daily.service
-ExecStart=/home/jcshi/workspace/FinanceMCP/deploy/ashare/run-daily.sh
+ExecStart=/path/to/FinanceMCP/deploy/ashare/run-daily.sh
 script_sha256=a15ba73022271b54930bccb71199294f7efa5d92dfae6d17581b4e9a21c1176a
 系统级 A 股 timer：0（不是“没有任何定时任务”）
 ```

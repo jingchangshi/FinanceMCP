@@ -19,7 +19,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 const EXPECTED_SHA = 'ac31a9eb0b65c756758e2af6bb97ec718775ae030454fbcadfc5a8d19e234dd1';
 const SEED_DATE = '20261016';
-const snapshotPath = resolve(process.argv[2] ?? '/home/jcshi/ashare-research/ashare-20261016.sqlite');
+const snapshotPath = resolve(process.argv[2] ?? join(homedir(), 'ashare-research/ashare-20261016.sqlite'));
 const outputPath = resolve(process.argv[3] ?? 'docs/ashare-samples/phaseb-common-start-real-cache.json');
 const requestedPairs = process.argv.slice(4);
 if (!existsSync(snapshotPath)) throw new Error(`Snapshot not found: ${snapshotPath}`);

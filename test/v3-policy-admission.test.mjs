@@ -19,10 +19,12 @@ const {
   V3_OFFENSIVE_POLICY_RELEASE_V3_1_0,
   V3_OFFENSIVE_POLICY_RELEASE_V3_2_0,
   V3_POLICY_V3_1_0_HASH,
+  V3_POLICY_LEGACY_V3_2_0_HASH,
   V3_POLICY_EXPECTED_HASH,
   loadApprovedV3Policy,
 } = await import('../build/portfolio/v3Policy.js');
 const { openPortfolioDb } = await import('../build/portfolio/db.js');
+const { V3_ACTIVE_RELEASE } = await import('../build/portfolio/v3ActivePolicy.js');
 const { runActionEngine } = await import('../build/portfolio/actionEngine.js');
 
 const ASOF = '20261231'; // 未来交易日：保证测试中“现在”记录的事件早于目标日北京时间收盘
@@ -77,7 +79,7 @@ function privateAdmissionPath(name) {
   return join(admissionDir, 'admission.sqlite');
 }
 
-function scopeOf(release = V3_OFFENSIVE_POLICY_RELEASE_V3_2_0, account = ACCOUNT) {
+function scopeOf(release = V3_ACTIVE_RELEASE, account = ACCOUNT) {
   return {
     account,
     market: release.applicability.market,
@@ -85,7 +87,7 @@ function scopeOf(release = V3_OFFENSIVE_POLICY_RELEASE_V3_2_0, account = ACCOUNT
   };
 }
 
-function grantRelease(store, release = V3_OFFENSIVE_POLICY_RELEASE_V3_2_0) {
+function grantRelease(store, release = V3_ACTIVE_RELEASE) {
   store.record('GRANT', release, scopeOf(release), {
     reason: 'test grant',
     validFrom: '2020-01-01T00:00:00.000Z',
@@ -93,7 +95,7 @@ function grantRelease(store, release = V3_OFFENSIVE_POLICY_RELEASE_V3_2_0) {
   });
 }
 
-function recordAction(path, action, release = V3_OFFENSIVE_POLICY_RELEASE_V3_2_0) {
+function recordAction(path, action, release = V3_ACTIVE_RELEASE) {
   const store = new StrategyAdmissionStore(path);
   try {
     store.record(action, release, scopeOf(release), { reason: `test ${action}` });
@@ -107,7 +109,7 @@ test('P1-3: 覆盖路径缺失/非法 JSON 回退内嵌基线并停新增买入�
     process.env.ASHARE_V3_POLICY_RELEASE_PATH = join(dir, 'does-not-exist.json');
     const missing = load();
     assert.equal(missing.content_hash, V3_POLICY_EXPECTED_HASH);
-    assert.equal(missing.version, 'v3.2.0');
+    assert.equal(missing.version, 'v3.4.1');
     assert.ok(missing.override_diagnostics.some(line => line.includes('v3_policy_override_missing')));
     assert.equal(missing.runtime_can_open, true, '未部署覆盖文件不得阻断');
 
@@ -155,10 +157,10 @@ test('P1-3: 篡改哈希/未列白名单/身份不符均回退内嵌基线并停
   }
 });
 
-test('P1-3: 内嵌 v3.2.0 无需覆盖即通过哈希校验', () => {
+test('P1-3: 内嵌 v3.4.1 无需覆盖即通过哈希校验', () => {
   const policy = load();
   assert.equal(policy.content_hash, V3_POLICY_EXPECTED_HASH);
-  assert.equal(policy.version, 'v3.2.0');
+  assert.equal(policy.version, 'v3.4.1');
   assert.deepEqual(policy.override_diagnostics, []);
   assert.equal(policy.runtime_can_open, true);
   assert.equal(policy.runtime_admission.configured, false);
@@ -167,14 +169,16 @@ test('P1-3: 内嵌 v3.2.0 无需覆盖即通过哈希校验', () => {
 test('P1-3: 命中白名单的覆盖文件按文件内容加载（v3.2.0 与 v3.1.0）', () => {
   try {
     process.env.ASHARE_V3_POLICY_RELEASE_PATH = writeRelease('v320.json', V3_OFFENSIVE_POLICY_RELEASE_V3_2_0);
+    process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = V3_POLICY_LEGACY_V3_2_0_HASH;
     const v320 = load();
     assert.equal(v320.version, 'v3.2.0');
-    assert.equal(v320.content_hash, V3_POLICY_EXPECTED_HASH);
+    assert.equal(v320.version, 'v3.2.0');
+    assert.equal(v320.content_hash, V3_POLICY_LEGACY_V3_2_0_HASH);
     assert.deepEqual(v320.override_diagnostics, []);
     assert.equal(v320.runtime_can_open, true);
 
     process.env.ASHARE_V3_POLICY_RELEASE_PATH = writeRelease('v310-allowlisted.json', V3_OFFENSIVE_POLICY_RELEASE_V3_1_0);
-    process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = `${V3_POLICY_EXPECTED_HASH},${V3_POLICY_V3_1_0_HASH}`;
+    process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = `${V3_POLICY_LEGACY_V3_2_0_HASH},${V3_POLICY_V3_1_0_HASH}`;
     const v310 = load();
     assert.equal(v310.version, 'v3.1.0');
     assert.equal(v310.content_hash, V3_POLICY_V3_1_0_HASH);
@@ -215,9 +219,8 @@ test('P1-3: 准入账本按实际 accountId/asOf 评估 GRANT/SUSPEND/RESUME/REV
     assert.equal(revoked.runtime_admission.latest_action, 'REVOKE');
     assert.equal(revoked.runtime_can_open, false);
 
-    // 实际账户不同 → 该账户没有事件，不阻断。
+    // Actual account/date are required before the admission ledger can revoke trading.
     assert.equal(load({ accountId: 'other-account' }).runtime_can_open, true);
-    // 未提供实际账户/日期 → 跳过准入评估，不使用环境变量或墙钟。
     assert.equal(loadApprovedV3Policy().runtime_can_open, true);
   } finally {
     delete process.env.ASHARE_V3_ADMISSION_DB;
@@ -229,7 +232,7 @@ test('P1-3: 准入按北京时间收盘评估，只取评估时刻前已记录�
   const store = new StrategyAdmissionStore(path, { create: true });
   store.close();
   const raw = new DatabaseSync(path);
-  const release = V3_OFFENSIVE_POLICY_RELEASE_V3_2_0;
+  const release = V3_ACTIVE_RELEASE;
   const scope = scopeOf(release);
   const insert = raw.prepare(`
     INSERT INTO admission_events
@@ -291,7 +294,7 @@ test('P1-3: SUSPEND 只冻结新增买入，P1 止损卖单照常生成', () => 
   const store = new StrategyAdmissionStore(path, { create: true });
   try {
     grantRelease(store);
-    store.record('SUSPEND', V3_OFFENSIVE_POLICY_RELEASE_V3_2_0, scopeOf(), { reason: 'test suspend' });
+    store.record('SUSPEND', V3_ACTIVE_RELEASE, scopeOf(), { reason: 'test suspend' });
   } finally {
     store.close();
   }

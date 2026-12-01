@@ -99,7 +99,7 @@ docker exec finance-mcp-ashare node build/ashare/cli.js oauth-client-create \
 ```
 
 若已在本机生成，私有凭证保存在：
-`/home/jcshi/.local/share/ashare-private/gemini-oauth-client.json`
+`$HOME/.local/share/ashare-private/gemini-oauth-client.json`
 
 ### 2. 在 Gemini 网页版注册自定义 MCP 应用
 

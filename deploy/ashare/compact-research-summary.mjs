@@ -173,7 +173,7 @@ export function compactResearchSummary(full, { sourceLabel = null, fullSha256 = 
   // audit's own hash (that would be circular); it only points at the audit.
   if (pairedSensitivity) out.audit = {
     file: 'docs/ashare-samples/phaseb-research-audit.json',
-    command: 'node deploy/ashare/verify-research-summary.mjs --summary docs/ashare-samples/phaseb-research-summary.json --research-db /home/jcshi/ashare-research/phaseb/research.sqlite --run-id PHB-2853b1b630df4bcc98c4 --snapshot /home/jcshi/ashare-research/ashare-20261016.sqlite --output docs/ashare-samples/phaseb-research-audit.json',
+    command: 'node deploy/ashare/verify-research-summary.mjs --summary docs/ashare-samples/phaseb-research-summary.json --research-db "$HOME/ashare-research/phaseb/research.sqlite" --run-id PHB-2853b1b630df4bcc98c4 --snapshot "$HOME/ashare-research/ashare-20261016.sqlite" --output docs/ashare-samples/phaseb-research-audit.json',
   };
   out.full_evidence = {
     note: 'The complete experiment result is preserved outside the repository; this file is a lossless projection of its protocol, per-date metrics, denominators, benchmark coverage and quality status. Per-stock detail, the full quantile/correlation matrix and per-date rank-change lists are only in the full file.',

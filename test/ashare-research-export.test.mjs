@@ -1,7 +1,7 @@
 // Phase 1: FinanceMCP -> TactiCore read-only research data export contract.
 //
 // Failure-first: each test names the failure it must prevent. Run after a build:
-//   (cd /home/jcshi/workspace/FinanceMCP && npm run build)
+//   (cd <repo-root> && npm run build)
 //   node --test test/ashare-research-export.test.mjs
 //
 // No network, no docker. The export opens a synthetic read-only database and

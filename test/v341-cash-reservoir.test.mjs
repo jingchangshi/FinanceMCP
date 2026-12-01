@@ -1,13 +1,18 @@
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { after } from 'node:test';
 
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
+const SUBMODULE_ROOT = join(REPO_ROOT, 'submodules', 'TactiCore');
+
 // V3.4.1 防守蓄水池路由：CASH_EQUIVALENT（东财天天宝/现金）不得生成任何国债 ETF 目标槽、
 // 国债买入腿或国债漂移阻断；现金蓄水池勾稽必须逐分恒等。
-const RELEASE_V340_PATH = '/home/jcshi/workspace/AShareInvestor/docs/v3-offensive-system/fee-profiles/v3_offensive_policy_release_v3.4.0.json';
+const RELEASE_V340_PATH = join(SUBMODULE_ROOT, 'research/ashare/releases/v3_offensive_policy_release_v3.4.0.json');
 const EXPECTED_V340_HASH = 'de6879a2ea178453a7772bd51dbf0e4418380ff7d4f8f4bfd4d4904c9f128ebb';
+
 
 const dir = mkdtempSync(join(tmpdir(), 'ashare-v341-cash-'));
 process.env.ASHARE_DATA_DIR = dir;
@@ -15,14 +20,8 @@ process.env.ASHARE_DB_PATH = join(dir, 'ashare.sqlite');
 process.env.ASHARE_PORTFOLIO_DB_PATH = join(dir, 'portfolio.sqlite');
 delete process.env.ASHARE_V3_ADMISSION_DB;
 
-const RELEASE_AVAILABLE = existsSync(RELEASE_V340_PATH);
-if (RELEASE_AVAILABLE) {
-  process.env.ASHARE_V3_POLICY_RELEASE_PATH = RELEASE_V340_PATH;
-  process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = EXPECTED_V340_HASH;
-} else {
-  delete process.env.ASHARE_V3_POLICY_RELEASE_PATH;
-  delete process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
-}
+process.env.ASHARE_V3_POLICY_RELEASE_PATH = RELEASE_V340_PATH;
+process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = EXPECTED_V340_HASH;
 
 const { openAshareDb, upsertRows } = await import('../build/ashare/db.js');
 const { openPortfolioDb } = await import('../build/portfolio/db.js');
@@ -32,15 +31,7 @@ const { weekdays } = await import('./ashare-fixture.mjs');
 
 const BOND_CODES = new Set(['159649.SZ', '511260.SH', '511010.SH']);
 const START_CASH_CENTS = 10_000_000; // ¥100,000
-const BASE_POLICY = RELEASE_AVAILABLE ? loadApprovedV3Policy({ asOf: '20261126' }) : null;
-
-function skipUnlessRelease(t) {
-  if (!RELEASE_AVAILABLE) {
-    t.skip(`v3.4.0 signed release missing at ${RELEASE_V340_PATH}`);
-    return true;
-  }
-  return false;
-}
+const BASE_POLICY = loadApprovedV3Policy({ asOf: '20261126' });
 
 function cashPolicy(overrides = {}) {
   return {
@@ -316,7 +307,6 @@ function applyAllLegs(out, baseHoldings, startCashCents, asOf) {
 }
 
 test('DEFENSIVE + zero bond holdings + CASH_EQUIVALENT: no bond slot/leg/blocker, align_due only from real equity drift', t => {
-  if (skipUnlessRelease(t)) return;
   assert.equal(BASE_POLICY.version, 'v3.4.0');
   assert.equal(BASE_POLICY.runtime_can_open, true);
 
@@ -356,7 +346,6 @@ test('DEFENSIVE + zero bond holdings + CASH_EQUIVALENT: no bond slot/leg/blocker
 });
 
 test('ICE_10 + zero bond holdings + CASH_EQUIVALENT: no bond slot/leg/blocker, core equity buys still occur within cap', t => {
-  if (skipUnlessRelease(t)) return;
   const db = freshPortfolioDb();
   const out = runEngine({
     db,
@@ -390,7 +379,6 @@ test('ICE_10 + zero bond holdings + CASH_EQUIVALENT: no bond slot/leg/blocker, c
 });
 
 test('CASH_EQUIVALENT cash_reservoir: starting + sell net - buy net == ending to the cent across SELL and BUY legs', t => {
-  if (skipUnlessRelease(t)) return;
   const db = freshPortfolioDb();
   // ¥30,000 non-target legacy (30%) + ¥70,000 cash: glide sells the legacy, then rebuilds
   // the low-vol/gold chassis, so both sell proceeds and buy outflow are non-zero.
@@ -418,7 +406,6 @@ test('CASH_EQUIVALENT cash_reservoir: starting + sell net - buy net == ending to
 });
 
 test('two-day silence: after applying day-1 legs, day 2 CASH_EQUIVALENT has align_due=false and no bond action', t => {
-  if (skipUnlessRelease(t)) return;
   const db = freshPortfolioDb();
   const day1 = runEngine({ db, asOf: '20261126', policy: cashPolicy() });
   assert.ok(buyLegs(day1).length > 0, 'day 1 must build the chassis');
@@ -451,7 +438,6 @@ test('two-day silence: after applying day-1 legs, day 2 CASH_EQUIVALENT has alig
 });
 
 test('backward compatibility: absent mode defaults to TREASURY_ETF and still buys 159649.SZ reservoir', t => {
-  if (skipUnlessRelease(t)) return;
   assert.equal(BASE_POLICY.defensive_reservoir_mode, 'TREASURY_ETF');
   assert.equal(BASE_POLICY.treat_wealth_as_cash_equivalent, false);
 
@@ -472,7 +458,6 @@ test('backward compatibility: absent mode defaults to TREASURY_ETF and still buy
 });
 
 test('CASH_EQUIVALENT with an existing 159649.SZ holding: no additional bond BUY, no bond-drift action/blocker', t => {
-  if (skipUnlessRelease(t)) return;
   const db = freshPortfolioDb();
   const out = runEngine({
     db,
@@ -501,7 +486,6 @@ test('CASH_EQUIVALENT with an existing 159649.SZ holding: no additional bond BUY
 });
 
 test('treat_wealth_as_cash_equivalent adds wealth_cents to starting cash and investable NAV', t => {
-  if (skipUnlessRelease(t)) return;
   const db = freshPortfolioDb();
   const withWealthAsCash = runEngine({
     db,

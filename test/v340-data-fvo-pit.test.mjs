@@ -3,8 +3,11 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 const dir = mkdtempSync(join(tmpdir(), 'ashare-v340-data-'));
 process.env.ASHARE_DATA_DIR = dir;
@@ -210,7 +213,7 @@ test('FVO DB CRUD, TTL <= 20 trade-day guard, 60d attribution halving, L1 positi
   const cliOut = execFileSync(process.execPath, [
     'build/ashare/cli.js', 'portfolio-fvo', 'list', '--account', 'acc-1',
   ], {
-    cwd: '/home/jcshi/workspace/FinanceMCP',
+    cwd: REPO_ROOT,
     env: { ...process.env, ASHARE_PORTFOLIO_DB_PATH: join(dir, 'fvo-portfolio.sqlite'), ASHARE_DB_PATH: join(dir, 'fvo-market.sqlite') },
     encoding: 'utf8',
   });

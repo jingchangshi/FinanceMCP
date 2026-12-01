@@ -11,7 +11,7 @@
 // Usage: node deploy/ashare/verify-research-snapshot.mjs SNAPSHOT OUTPUT.json
 import { createHash } from 'node:crypto';
 import { createReadStream, existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
@@ -22,7 +22,7 @@ const NEXT = '20261019';
 const REPORT_ID = 'ASR-20261016-20261016163620-ddd0d0';
 const HORIZON = 10;
 
-const snapshotPath = resolve(process.argv[2] ?? '/home/jcshi/ashare-research/ashare-20261016.sqlite');
+const snapshotPath = resolve(process.argv[2] ?? join(homedir(), 'ashare-research/ashare-20261016.sqlite'));
 const outputPath = resolve(process.argv[3] ?? 'docs/ashare-samples/phaseb-forward-snapshot-real-cache.json');
 if (!existsSync(snapshotPath)) throw new Error(`Snapshot not found: ${snapshotPath}`);
 
