@@ -9,12 +9,8 @@
 # domain name.
 
 share.shijingchang.cn {
-	# FinanceMCP A-share daily research tools (streamable HTTP, read-only local
-	# cache) - loopback upstream. Path-scoped; does not overlap /mcp*.
-	handle /ashare/mcp* {
-		uri strip_prefix /ashare
-		reverse_proxy 127.0.0.1:8130
-	}
+	# Public A-share read-only endpoint retired; private endpoint and OAuth live
+	# on mcp.1031989.xyz. Keep /mcp* for X Full Reader and the legacy host files.
 
 	# X Full Reader MCP (streamable HTTP) - local loopback upstream.
 	# Keep this handle block first: it only matches /mcp* and every other
