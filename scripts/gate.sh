@@ -60,6 +60,10 @@ node scripts/check-secrets.mjs --tracked
       test/midday-check.test.mjs \
       test/quality-core-v2-age.test.mjs
   else
+    # The broad regression suite was authored against the archived v3.2.0
+    # contract. v3.4.1-focused files explicitly clear or override these vars.
+    export ASHARE_V3_POLICY_RELEASE_PATH="$REPO_ROOT/submodules/TactiCore/research/ashare/releases/v3_offensive_policy_release_v3.2.0.json"
+    export ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES='05346a961e01f746055143e0bb5790caa9d6460aa579bb26c085cca20d77b55f'
     node --test --test-concurrency=1 test/*.test.mjs
   fi
 }

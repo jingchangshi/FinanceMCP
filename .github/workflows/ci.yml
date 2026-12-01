@@ -32,4 +32,7 @@ jobs:
       - name: build
         run: npm run build
       - name: test
+        env:
+          ASHARE_V3_POLICY_RELEASE_PATH: ./submodules/TactiCore/research/ashare/releases/v3_offensive_policy_release_v3.2.0.json
+          ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES: 05346a961e01f746055143e0bb5790caa9d6460aa579bb26c085cca20d77b55f
         run: node --test test/*.test.mjs
