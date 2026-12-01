@@ -60,7 +60,7 @@ node scripts/check-secrets.mjs --tracked
       test/midday-check.test.mjs \
       test/quality-core-v2-age.test.mjs
   else
-    node --test test/*.test.mjs
+    node --test --test-concurrency=1 test/*.test.mjs
   fi
 }
 
