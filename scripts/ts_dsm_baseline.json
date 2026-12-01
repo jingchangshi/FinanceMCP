@@ -3,10 +3,6 @@
   "note": "AST-measured SCC ratchet for Wave-1 (value+type+dynamic edges). Wave-1 end state deletes this file and requires zero SCCs.",
   "file_sccs": [
     [
-      "portfolio/fees.ts",
-      "portfolio/rules.ts"
-    ],
-    [
       "portfolio/forwardViewOverlay.ts",
       "portfolio/strategyRouter.ts"
     ],

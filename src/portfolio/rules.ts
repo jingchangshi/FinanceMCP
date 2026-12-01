@@ -8,10 +8,12 @@
  * 金额单位：分（整数）。价格单位：厘（0.001 元，即 A 股 ETF 报价的最小变动价位）。
  */
 
+import type { FeeResolution } from './feeTypes.js';
+
 /** 费率规则。所有字段均为假设值，见 FEE_RULE_PROVENANCE。 */
 export interface FeeRules {
   /** Resolved per-field evidence and billing uncertainty, when resolved by fees.ts. */
-  fee_model?: import('./fees.js').FeeResolution;
+  fee_model?: FeeResolution;
   /** 佣金费率（单边）。 */
   commission_rate: number;
   /** 单笔最低佣金（分）。 */
