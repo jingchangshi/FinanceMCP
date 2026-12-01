@@ -80,11 +80,17 @@ export function runPortfolioResearchTool(name: string, args: Record<string, any>
         const account = resolveAccountId(db, args.account_id);
         const session = resolveResearchDate(market, ymd(args.as_of_trade_date, 'as_of_trade_date'));
         const asOf = session.as_of_trade_date ?? null;
-        if (asOf) {
+        let reason = session.status === 'READY' ? 'daily_brief_not_ready' : (session.reason ?? 'daily_brief_not_ready');
+        if (asOf && session.status === 'READY') {
           const path = dailyBriefPath(asOf);
           const brief = readDailyBrief(path);
           if (brief && brief.as_of_trade_date === asOf) {
-            return json({ ...brief, brief_source: 'cached', cache_path: path, account_id: account.account_id });
+            // The file is keyed by date, not by account. Never relabel it or
+            // return another account's holdings, even if the caller is authorized.
+            if (brief.account_id === account.account_id) {
+              return json({ ...brief, brief_source: 'cached', cache_path: path, account_id_source: account.source });
+            }
+            reason = 'daily_brief_account_mismatch';
           }
         }
         // 缓存未命中时才查询最新日期；report 表在市场库，不在账户库。任何查询失败都必须
@@ -102,11 +108,15 @@ export function runPortfolioResearchTool(name: string, args: Record<string, any>
           status: 'DATA_INSUFFICIENT',
           actionable: false,
           as_of_trade_date: asOf,
-          reason: 'daily_brief_not_ready',
+          account_id: account.account_id,
+          account_id_source: account.source,
+          reason,
           session,
           latest_cached_date: latestCached,
           latest_report_date: latestReport,
-          message_zh: `${asOf ?? '目标日'} 的简报尚未生成；每日流水线通常在 19:45 后生成。最新缓存：${latestCached ?? '无'}；最新市场报告：${latestReport ?? '无'}。请在该时间后重试；本工具不会重算全市场，因此不会等待或超时。`,
+          message_zh: reason === 'daily_brief_account_mismatch'
+            ? '指定日期的简报缓存未通过账户归属核验；不会返回其持仓或执行清单。'
+            : `${asOf ?? '目标日'} 的简报当前不可用。最新缓存：${latestCached ?? '无'}；最新市场报告：${latestReport ?? '无'}。请核对交易日和流水线状态后重试；本工具不会重算。`,
         });
       } finally { db.close(); }
     }

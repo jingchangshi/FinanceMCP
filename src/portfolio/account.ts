@@ -300,7 +300,7 @@ export interface AccountSummary {
   concentration: { hhi: number; effective_positions: number };
   top_position: { ts_code: string; name: string; weight: number } | null;
   theme_exposure: { theme: string; label: string; weight: number; weight_of_securities: number; market_value_cents: number }[];
-  equity_theme_exposure: { weight_of_securities: number; note: string };
+  equity_theme_exposure: { weight_of_securities: number | null; note: string };
   historical_performance: { available: false; reason: 'no_history' };
   max_drawdown: { available: false; reason: 'no_history' };
   disclaimer: string;
@@ -366,13 +366,18 @@ export function accountSummary(snapshot: AccountSnapshot): AccountSummary {
     concentration: { hhi, effective_positions: hhi > 0 ? round(1 / hhi, 4) : 0 },
     top_position: top ? { ts_code: top.ts_code, name: top.name, weight: top.weight } : null,
     theme_exposure: themeExposure,
-    equity_theme_exposure: {
+    equity_theme_exposure: snapshot.snapshot_id === DEMO_SNAPSHOT_ID ? {
       weight_of_securities: rows.length > 0 ? 1 : 0,
-      note: '五只持仓均为权益行业/主题 ETF；占证券市值 100%，占总资产约 98.13%',
+      note: '五只演示持仓均为权益行业/主题 ETF；占证券市值 100%，占演示总资产约 98.13%',
+    } : {
+      weight_of_securities: null,
+      note: '该汇总未按已核验品种计算权益仓位；请使用同日盘后简报中的权益仓位。',
     },
     historical_performance: NO_HISTORY,
     max_drawdown: NO_HISTORY,
-    disclaimer: '本账户为 PRD §3 截图基线的只读演示数据，不是用户当前账户；历史净值、回撤、成交与出入金均未知，不做推断。',
+    disclaimer: snapshot.snapshot_id === DEMO_SNAPSHOT_ID
+      ? '本账户为 PRD §3 截图基线的只读演示数据，不是用户当前账户；历史净值、回撤、成交与出入金均未知，不做推断。'
+      : '只读账户视图；参考估值不是当日收盘估值，不代表券商余额或对账凭证。',
   };
 }
 

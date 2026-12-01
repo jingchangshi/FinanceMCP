@@ -1,6 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { existsSync } from 'node:fs';
-import { accountSummary, currentSnapshot, latestSnapshot, readSnapshot, reconcile } from './account.js';
+import { resolveResearchDate } from '../ashare/researchDate.js';
+import { accountSummary, DEMO_SNAPSHOT_ID, reconcile } from './account.js';
+import { settlementCalendarFromDb } from './ledger.js';
 import { openPortfolioDb, portfolioDbPath, portfolioEnabled } from './db.js';
 import { buildScenarioQuotes, openMarketCache, type ScenarioMode } from './quotes.js';
 import type { EtfQuoteInput, ScenarioAction, ScenarioEvidence } from './scenario.js';
@@ -37,18 +39,60 @@ function readDb(): DatabaseSync {
 
 function summaryTool(args: Record<string, any>): ToolResult {
   const db = readDb();
+  const market = openMarketCache();
   try {
-    const accountId = resolveAccountId(db, args.account_id).account_id;
-    const resolved = resolveAccountSnapshot(db, accountId, args.snapshot_id);
-    const snapshot = resolveAccountState(db, accountId, ymdOr(args.as_of_trade_date, resolved.snapshot.as_of.replace(/-/g, '')), args.snapshot_id).snapshot;
-    if (!snapshot) throw new Error('账户库中没有任何快照，请先运行 finance-ashare portfolio-import');
-    const body: Record<string, unknown> = {
-      summary: accountSummary(snapshot),
-      reconciliation: args.include_checks === false ? { ok: reconcile(snapshot).ok, reasons: reconcile(snapshot).reasons } : reconcile(snapshot),
-      db: portfolioDbPath(),
+    const account = resolveAccountId(db, args.account_id);
+    const resolved = resolveAccountSnapshot(db, account.account_id, args.snapshot_id);
+    const baseline = resolved.snapshot;
+    const isDemo = baseline.snapshot_id === DEMO_SNAPSHOT_ID;
+    const accountFields = {
+      account_id: account.account_id,
+      account_id_source: account.source,
+      baseline_snapshot_id: baseline.snapshot_id,
+      baseline_as_of_trade_date: baseline.as_of.replace(/-/g, ''),
+      baseline_is_current: baseline.is_current,
     };
-    return json(body);
+    const session = resolveResearchDate(market, args.as_of_trade_date);
+    const snapshotOnly = isDemo || (session.requested_trade_date === null && resolved.source === 'explicit');
+    const date = snapshotOnly ? accountFields.baseline_as_of_trade_date : session.as_of_trade_date;
+    const unavailable = !snapshotOnly && (session.status !== 'READY' || !date || date < accountFields.baseline_as_of_trade_date);
+    const reason = unavailable
+      ? (session.status === 'READY' ? 'requested_date_precedes_account_snapshot' : session.reason)
+      : null;
+    // A missing calendar may still return the baseline for reference, but never
+    // claim it is the requested session or silently replay an unclosed session.
+    if (unavailable && session.requested_trade_date !== null) {
+      return json({ ...accountFields, status: 'DATA_INSUFFICIENT', reason, session, as_of_trade_date: null, summary: null, reconciliation: null });
+    }
+    const state = !snapshotOnly && !unavailable && date
+      ? resolveAccountState(db, account.account_id, date, args.snapshot_id, { calendar: market ? settlementCalendarFromDb(market) : undefined })
+      : null;
+    const replayed = state?.reconstruction != null;
+    const snapshotDateMismatch = !snapshotOnly && !unavailable && !replayed && date !== accountFields.baseline_as_of_trade_date;
+    const snapshot = replayed && date ? {
+      ...state.snapshot,
+      as_of: `${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6)}`,
+      // is_current is a flag on a stored snapshot, not on a replayed view.
+      is_current: false,
+    } : baseline;
+    const check = reconcile(snapshot);
+    return json({
+      ...accountFields,
+      status: unavailable || snapshotDateMismatch ? 'DATA_INSUFFICIENT' : 'OK',
+      reason: snapshotDateMismatch ? 'account_reconstruction_unavailable' : reason,
+      as_of_trade_date: unavailable || snapshotDateMismatch ? null : (replayed ? date : accountFields.baseline_as_of_trade_date),
+      account_state_basis: replayed ? 'ledger_reconstruction' : 'stored_snapshot',
+      cash_basis: replayed ? 'ledger_balance' : 'stored_snapshot',
+      wealth_basis: 'stored_snapshot',
+      reconstruction: state?.reconstruction ?? null,
+      valuation_basis: replayed ? 'baseline_reference_prices_or_cost' : 'snapshot_reference_prices',
+      session: snapshotOnly ? null : session,
+      summary: accountSummary(snapshot),
+      reconciliation: args.include_checks === false ? { ok: check.ok, reasons: check.reasons } : check,
+      db: portfolioDbPath(),
+    });
   } finally {
+    market?.close();
     db.close();
   }
 }

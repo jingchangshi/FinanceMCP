@@ -243,13 +243,13 @@ export const portfolioToolDefinitions: { name: string; description: string; inpu
   },
   {
     name: 'ashare_portfolio_summary',
-    description: `只读账户快照汇总：五只 ETF 的数量、参考价/成本、市值、权重、现金、理财、总资产、赫芬达尔集中度、主题暴露与对账结果。${PORTFOLIO_NOTE} 历史净值与历史最大回撤未知，显式返回 available=false。需要 ASHARE_PORTFOLIO_ENABLED=1。`,
+    description: `只读账户汇总：按已确认基线与账本事件核对持仓数量、现金及理财分项，分别标注基线日、实际回放日、参考估值口径与勾稽结果。参考市值不是同日收盘估值，对账通过不代表已与券商独立核对。${PORTFOLIO_NOTE} 历史净值与历史最大回撤未知，显式返回 available=false。需要 ASHARE_PORTFOLIO_ENABLED=1。`,
     inputSchema: {
       type: 'object',
       properties: {
         account_id: { type: 'string', description: '账户标识；省略取唯一真实账户，显式查询演示账户必须指定' },
-        as_of_trade_date: { type: 'string', description: 'YYYYMMDD；按基线与已记录事件重建至此日' },
-        snapshot_id: { type: 'string', description: '该账户所属基线快照 ID；禁止读取其他账户快照' },
+        as_of_trade_date: { type: 'string', description: 'YYYYMMDD；按已记录事件回放至指定的已收盘交易日，省略则按交易日历取最近已收盘交易日' },
+        snapshot_id: { type: 'string', description: '该账户所属基线快照 ID；禁止跨账户读取。单独指定快照且不传日期时，仅汇总该静态快照' },
         include_checks: { type: 'boolean', description: '是否附带逐项对账明细，默认 true' },
       },
     },

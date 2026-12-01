@@ -59,6 +59,7 @@ node scripts/check-secrets.mjs --tracked
       test/v331-execution-architecture.test.mjs \
       test/v340-data-fvo-pit.test.mjs \
       test/midday-check.test.mjs \
+      test/private-daily-account-consistency.test.mjs \
       test/quality-core-v2-age.test.mjs
   else
     # The broad regression suite was authored against the archived v3.2.0
