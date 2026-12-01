@@ -267,20 +267,23 @@ export function explainFreezeMismatch(options:{dbPath:string;asOf:string;impleme
  * composition into one of the other modules would narrow this further. `freeProviderRouter`,
  * `dividendYield` and `etfDeclarations` are listed because the composite router now lives directly
  * under ashare/ and is part of fetch's same-directory import closure; they decide which bars the
- * observation can see.
+ * observation can see. `utils/securityCode` is hashed separately because `inferBoard` moved there
+ * during the Wave-1 dependency cleanup; it still decides which main-board names the screener can see.
  * test/upgrade-validation.test.mjs asserts this list covers the import closure of
  * analysis/watchlist/evaluation/validation, so a new scoring dependency cannot be forgotten.
  */
 export const IMPLEMENTATION_MODULES = ['analysis','bars','data','db','dividendYield','etfDeclarations','evaluation','fetch','freeProviderRouter','fundamentals','indicators','ingest','signals','validation','validationCli','watchlist'] as const;
 export const IMPLEMENTATION_SCHEME = 'signal-modules-v1';
 
-export function implementationHash(dirs: { ashare?: string; portfolio?: string } = {}): string {
+export function implementationHash(dirs: { ashare?: string; portfolio?: string; utils?: string } = {}): string {
   const ashare = dirs.ashare ?? fileURLToPath(new URL('./',import.meta.url));
   const portfolio = dirs.portfolio ?? fileURLToPath(new URL('../portfolio/',import.meta.url));
+  const utils = dirs.utils ?? fileURLToPath(new URL('../utils/',import.meta.url));
   const h = createHash('sha256').update(IMPLEMENTATION_SCHEME).update('\0');
   for (const name of [...IMPLEMENTATION_MODULES].sort()) h.update(name).update('\0').update(readFileSync(join(ashare,`${name}.js`))).update('\0');
   const feeImplementation = createHash('sha256').update(readFileSync(join(portfolio,'fees.js'))).update(readFileSync(join(portfolio,'rules.js'))).digest('hex');
-  return digest({scheme:IMPLEMENTATION_SCHEME,signal_build:h.digest('hex'),fee_implementation:feeImplementation});
+  const securityImplementation = createHash('sha256').update(readFileSync(join(utils,'securityCode.js'))).digest('hex');
+  return digest({scheme:IMPLEMENTATION_SCHEME,signal_build:h.digest('hex'),fee_implementation:feeImplementation,security_implementation:securityImplementation});
 }
 
 export function researchIdentity() {
