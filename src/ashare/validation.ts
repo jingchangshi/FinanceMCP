@@ -264,11 +264,14 @@ export function explainFreezeMismatch(options:{dbPath:string;asOf:string;impleme
  * research module silently made every existing freeze unmatchable (2026-10-23 18:41 CST).
  *
  * `validationCli` is listed on purpose: `observe` composes and slices the top-40 there. Moving that
- * composition into one of the other modules would narrow this further.
+ * composition into one of the other modules would narrow this further. `freeProviderRouter`,
+ * `dividendYield` and `etfDeclarations` are listed because the composite router now lives directly
+ * under ashare/ and is part of fetch's same-directory import closure; they decide which bars the
+ * observation can see.
  * test/upgrade-validation.test.mjs asserts this list covers the import closure of
  * analysis/watchlist/evaluation/validation, so a new scoring dependency cannot be forgotten.
  */
-export const IMPLEMENTATION_MODULES = ['analysis','bars','data','db','evaluation','fetch','fundamentals','indicators','ingest','signals','validation','validationCli','watchlist'] as const;
+export const IMPLEMENTATION_MODULES = ['analysis','bars','data','db','dividendYield','etfDeclarations','evaluation','fetch','freeProviderRouter','fundamentals','indicators','ingest','signals','validation','validationCli','watchlist'] as const;
 export const IMPLEMENTATION_SCHEME = 'signal-modules-v1';
 
 export function implementationHash(dirs: { ashare?: string; portfolio?: string } = {}): string {

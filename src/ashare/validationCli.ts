@@ -2,7 +2,6 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
-import { calculateFees, resolveFeeRules } from '../portfolio/fees.js';
 import { evaluateWatchlist } from './evidence.js';
 import { scanMarket, SCORE_RULES } from './analysis.js';
 import { updateWatchlist, WATCHLIST_RULES } from './watchlist.js';
@@ -198,11 +197,11 @@ export async function runValidationCommand(args: string[], injectedFee?: Researc
           }
         }
       }
-      const fee: ResearchFee = injectedFee ?? (order => {
-        const rules=resolveFeeRules({code:order.ts_code,kind:'STOCK',asOf:order.date});
-        // Price already includes adverse slippage; avoid charging the estimate twice.
-        const quote=calculateFees(order.price_cents*order.quantity,order.side==='BUY'?'buy':'sell',{...rules,slippage_rate_per_side:0});
-        return {total_cents:quote.actual_fee_estimate_cents ?? quote.commission_cents+quote.transfer_fee_cents+quote.stamp_duty_cents,version:quote.fee_model?.version,evidence:quote.fee_model?.evidence};
+      // The default fee assembly lives in the L4 CLI (`cli/ashareCli.ts`); the
+      // market layer only consumes the injected estimator. An audit/study run
+      // without one cannot silently invent broker costs.
+      const fee: ResearchFee = injectedFee ?? (() => {
+        throw new Error('runValidationCommand: audit/study funded simulation requires an injected ResearchFee assembled by the CLI');
       });
       const funded=Object.fromEntries(CONTROL_MODELS.map(model=>[model,simulateFunded(db,dates.map(date=>({date,codes:events.get(model)!.filter(e=>e.date===date).map(e=>e.ts_code)})),{asOf,initial_cents:Number(arg('initial-cents','7600000')),horizon:5,max_exit_delay:costs.max_exit_delay,slippage_bps:costs.slippage_bps,fee})]));
       const walkForward = walkForwardFolds(days,dates,split,20,5,costs.max_exit_delay).map(fold => ({ ...fold,

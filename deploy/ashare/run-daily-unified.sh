@@ -334,7 +334,7 @@ if [ -z "$BUNDLE_HOST_PATH" ] || [ ! -f "$BUNDLE_HOST_PATH" ]; then
   DATA_DELAYED=1
   mkdir -p "$PRIVATE_DIR/logs"
   live_bundle="$PRIVATE_DIR/logs/live-bundle-$STAMP.json"
-  if docker exec "$CONTAINER" node build/ashare/cli.js investment-research-bundle --account "$ACCOUNT_ID" --date "$EXPECTED_DATE" >"$live_bundle" 2>"$PRIVATE_DIR/logs/live-bundle-$STAMP.err"; then
+  if docker exec "$CONTAINER" node build/cli/ashareCli.js investment-research-bundle --account "$ACCOUNT_ID" --date "$EXPECTED_DATE" >"$live_bundle" 2>"$PRIVATE_DIR/logs/live-bundle-$STAMP.err"; then
     bundle_date="$(bundle_as_of "$live_bundle")"
     if [ "$bundle_date" = "$EXPECTED_DATE" ]; then
       BUNDLE_HOST_PATH="$live_bundle"

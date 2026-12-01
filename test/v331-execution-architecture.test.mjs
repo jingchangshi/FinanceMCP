@@ -806,7 +806,7 @@ test('T1_SELLABLE_LT_QTY + PARTIAL_FILL_DAY2 + idempotency + QUOTE_NOT_READY ear
   db.close();
 
   const cliOut = JSON.parse(execFileSync('node', [
-    'build/ashare/cli.js',
+    'build/cli/ashareCli.js',
     'portfolio-deconcentration-calibrate',
     '--db', pdbPath,
     '--account', 'real-main',

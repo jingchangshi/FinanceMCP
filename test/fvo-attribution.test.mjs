@@ -472,7 +472,7 @@ test('RC-5: CLI portfolio-fvo set/revoke refreshes the latest cached daily brief
   const expiresTradeDate = days[days.length - 1];
   const createdDate = days[days.length - 3];
   const setOut = JSON.parse(execFileSync(process.execPath, [
-    'build/ashare/cli.js', 'portfolio-fvo', 'set',
+    'build/cli/ashareCli.js', 'portfolio-fvo', 'set',
     '--account', 'main', '--delta', '500', '--created', createdDate, '--expires', expiresTradeDate,
     '--invalidation', '{"rule":"fixture"}', '--thesis', '缓存刷新夹具',
     '--market-db', marketPath, '--db', portfolioPath,
@@ -487,7 +487,7 @@ test('RC-5: CLI portfolio-fvo set/revoke refreshes the latest cached daily brief
   // --no-refresh-brief：不重建，返回 null。
   writeFileSync(briefPath, JSON.stringify({ schema: 'ashare-daily-brief/1.0', as_of_trade_date: asOf, stale_marker: true }));
   const revokeOut = JSON.parse(execFileSync(process.execPath, [
-    'build/ashare/cli.js', 'portfolio-fvo', 'revoke',
+    'build/cli/ashareCli.js', 'portfolio-fvo', 'revoke',
     '--account', 'main', '--no-refresh-brief', '--market-db', marketPath, '--db', portfolioPath,
   ], { cwd: REPO_ROOT, env: cliEnv, encoding: 'utf8' }));
   assert.equal(revokeOut.refreshed_daily_brief_date, null);
@@ -495,7 +495,7 @@ test('RC-5: CLI portfolio-fvo set/revoke refreshes the latest cached daily brief
 
   // 正常 revoke：刷新并写入 0 偏移。
   const revokeOut2 = JSON.parse(execFileSync(process.execPath, [
-    'build/ashare/cli.js', 'portfolio-fvo', 'revoke',
+    'build/cli/ashareCli.js', 'portfolio-fvo', 'revoke',
     '--account', 'main', '--market-db', marketPath, '--db', portfolioPath,
   ], { cwd: REPO_ROOT, env: cliEnv, encoding: 'utf8' }));
   assert.equal(revokeOut2.refreshed_daily_brief_date, asOf);

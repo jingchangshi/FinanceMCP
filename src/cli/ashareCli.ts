@@ -68,9 +68,9 @@ function ymd(value: string | undefined, label: string): string {
 const print = (value: unknown) => process.stdout.write(JSON.stringify(value, null, 2) + '\n');
 
 async function main() {
-  const { openAshareDb } = await import('./db.js');
-  const { checkQuality, shanghaiToday } = await import('./ingest.js');
-  const { syncRange } = await import('./sync.js');
+  const { openAshareDb } = await import('../ashare/db.js');
+  const { checkQuality, shanghaiToday } = await import('../ashare/ingest.js');
+  const { syncRange } = await import('../ashare/sync.js');
   const command = process.argv[2];
   if (command === 'investment-research-record') {
     const { runBundleRecordCommand } = await import('../portfolio/bundleRecordCli.js');
@@ -88,14 +88,25 @@ async function main() {
     return;
   }
   if (command === 'research-validation') {
-    const { runValidationCommand } = await import('./validationCli.js');
-    print(await runValidationCommand(process.argv.slice(3)));
+    const { runValidationCommand } = await import('../ashare/validationCli.js');
+    const { calculateFees, resolveFeeRules } = await import('../portfolio/fees.js');
+    const defaultResearchFee = (order: { ts_code: string; date: string; side: 'BUY' | 'SELL'; price_cents: number; quantity: number }) => {
+      const rules = resolveFeeRules({ code: order.ts_code, kind: 'STOCK', asOf: order.date });
+      // Price already includes adverse slippage; avoid charging the estimate twice.
+      const quote = calculateFees(order.price_cents * order.quantity, order.side === 'BUY' ? 'buy' : 'sell', { ...rules, slippage_rate_per_side: 0 });
+      return {
+        total_cents: quote.actual_fee_estimate_cents ?? quote.commission_cents + quote.transfer_fee_cents + quote.stamp_duty_cents,
+        version: quote.fee_model?.version,
+        evidence: quote.fee_model?.evidence,
+      };
+    };
+    print(await runValidationCommand(process.argv.slice(3), defaultResearchFee));
     return;
   }
   // Research commands open the live cache read-only themselves and must not
   // create or migrate a writable live connection.
   if (command === 'research-snapshot' || command === 'research-evaluate' || command === 'research-seed') {
-    const { runCommand } = await import('./commands.js');
+    const { runCommand } = await import('../ashare/commands.js');
     if (!(await runCommand(undefined as any, command, { arg, flag, ymd, print }))) process.exitCode = 2;
     return;
   }
@@ -103,7 +114,7 @@ async function main() {
   // own as-of cutoff check before any file is written), so it is handled here
   // too rather than falling through to openAshareDb().
   if (command === 'research-export') {
-    const { runResearchExportCommand } = await import('./researchExport.js');
+    const { runResearchExportCommand } = await import('../ashare/researchExport.js');
     print(await runResearchExportCommand(process.argv.slice(3)));
     return;
   }
@@ -119,17 +130,17 @@ async function main() {
   // SQLite readOnly and must never fall through to openAshareDb() (which can
   // create or migrate a writable connection).
   if (command === 'technical-preview') {
-    const { runTechnicalPreviewCommand } = await import('./technicalPreviewCli.js');
+    const { runTechnicalPreviewCommand } = await import('../ashare/technicalPreviewCli.js');
     print(runTechnicalPreviewCommand(process.argv.slice(3)));
     return;
   }
   if (command === 'technical-study') {
-    const { runTechnicalStudyCommand } = await import('./technicalStudy.js');
+    const { runTechnicalStudyCommand } = await import('../ashare/technicalStudy.js');
     print(runTechnicalStudyCommand(process.argv.slice(3)));
     return;
   }
   if (command === 'portfolio-strategy-admission') {
-    const { handleStrategyAdmission } = await import('./strategyAdmissionCli.js');
+    const { handleStrategyAdmission } = await import('../ashare/strategyAdmissionCli.js');
     const result = handleStrategyAdmission(process.argv.slice(3));
     print(result);
     if (typeof result === 'object' && result !== null && 'admitted' in result && !result.admitted) process.exitCode = 1;
@@ -168,7 +179,7 @@ async function main() {
     return;
   }
   if (command === 'import-v34-pit-seed') {
-    const { runImportV34PitSeed } = await import('./pitSeedImporter.js');
+    const { runImportV34PitSeed } = await import('../ashare/pitSeedImporter.js');
     print(runImportV34PitSeed({ cacheDir: arg('cache-dir'), targetDbPath: arg('db') }));
     return;
   }
@@ -182,7 +193,7 @@ async function main() {
       break;
     }
     case 'migrate': {
-      const { migrateAshareDb } = await import('./db.js');
+      const { migrateAshareDb } = await import('../ashare/db.js');
       print({ migrated: migrateAshareDb(db) });
       break;
     }
@@ -191,7 +202,7 @@ async function main() {
       break;
     }
     default: {
-      const { runCommand } = await import('./commands.js');
+      const { runCommand } = await import('../ashare/commands.js');
       if (!command || !(await runCommand(db, command, { arg, flag, ymd, print }))) {
         process.stderr.write(USAGE + '\n');
         process.exitCode = 2;

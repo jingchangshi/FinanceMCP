@@ -12,7 +12,7 @@ process.env.ASHARE_RESEARCH_DB_PATH = join(dir, 'research.sqlite');
 process.env.ASHARE_PORTFOLIO_DB_PATH = join(dir, 'portfolio.sqlite');
 process.env.PORTFOLIO_DB_PATH = join(dir, 'portfolio.sqlite');
 
-const { cadenceProducers, runRealCadence } = await import('../build/ashare/cadenceProducers.js');
+const { cadenceProducers, runRealCadence } = await import('../build/cli/cadenceProducers.js');
 const { openAshareDb } = await import('../build/ashare/db.js');
 const { openPortfolioDb } = await import('../build/portfolio/db.js');
 const { weekdays, seedReferenceUniverse } = await import('./ashare-fixture.mjs');

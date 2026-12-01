@@ -564,7 +564,7 @@ test('10.1-9 历史快照重放：历史目标日由账本重建降级执行，�
   assert.equal(sameDay.account_status.state_basis, 'same_day_snapshot');
   // (d) 生产真实快照回放（数据驱动，不在本合成 fixture 内伪造）：
   t.diagnostic('真实回放（需宿主环境变量 ASHARE_DATA_DIR/ASHARE_PORTFOLIO_DB_PATH/ASHARE_VALIDATION_DB_PATH）：'
-    + 'node build/ashare/cli.js portfolio-daily-report --account real-main --date 20261023');
+    + 'node build/cli/ashareCli.js portfolio-daily-report --account real-main --date 20261023');
 });
 
 // ================================================================ 10.2 研究与证据（10 项）

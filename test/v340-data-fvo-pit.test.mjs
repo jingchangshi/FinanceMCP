@@ -197,7 +197,7 @@ test('FVO DB CRUD, TTL <= 20 trade-day guard, 60d attribution halving, L1 positi
   });
   assert.equal(afterRevoke.effective_delta_bps, 0);
 
-  // CLI roundtrip check via compiled build/ashare/cli.js
+  // CLI roundtrip check via compiled build/cli/ashareCli.js
   importSnapshot(pdb, {
     snapshot_id: 'snap-acc1',
     as_of: days[0],
@@ -211,7 +211,7 @@ test('FVO DB CRUD, TTL <= 20 trade-day guard, 60d attribution halving, L1 positi
   initBaseline(pdb, 'acc-1', { asOf: days[0], snapshotId: 'snap-acc1' });
   confirmRealAccount(pdb, 'acc-1', { confirm: true, note: 'test' });
   const cliOut = execFileSync(process.execPath, [
-    'build/ashare/cli.js', 'portfolio-fvo', 'list', '--account', 'acc-1',
+    'build/cli/ashareCli.js', 'portfolio-fvo', 'list', '--account', 'acc-1',
   ], {
     cwd: REPO_ROOT,
     env: { ...process.env, ASHARE_PORTFOLIO_DB_PATH: join(dir, 'fvo-portfolio.sqlite'), ASHARE_DB_PATH: join(dir, 'fvo-market.sqlite') },

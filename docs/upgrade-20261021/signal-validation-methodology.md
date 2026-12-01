@@ -57,9 +57,9 @@ node --input-type=module -e 'import("./build/ashare/validationCli.js").then(asyn
 可操作前瞻命令（必须使用实际未来日期，不倒填20261020；实际执行后才有freeze ID）：
 
 ```sh
-node build/ashare/cli.js research-validation freeze --source /path/to/market.sqlite --research-db /independent/validation.sqlite --start YYYYMMDD
-node build/ashare/cli.js research-validation observe --source /path/to/market.sqlite --research-db /independent/validation.sqlite --freeze-id FRZ_ID --as-of YYYYMMDD
-node build/ashare/cli.js research-validation evaluate --source /path/to/market.sqlite --research-db /independent/validation.sqlite --freeze-id FRZ_ID --as-of YYYYMMDD
+node build/cli/ashareCli.js research-validation freeze --source /path/to/market.sqlite --research-db /independent/validation.sqlite --start YYYYMMDD
+node build/cli/ashareCli.js research-validation observe --source /path/to/market.sqlite --research-db /independent/validation.sqlite --freeze-id FRZ_ID --as-of YYYYMMDD
+node build/cli/ashareCli.js research-validation evaluate --source /path/to/market.sqlite --research-db /independent/validation.sqlite --freeze-id FRZ_ID --as-of YYYYMMDD
 ```
 
 ## 实际验证状态

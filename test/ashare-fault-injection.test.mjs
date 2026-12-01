@@ -278,7 +278,7 @@ test('a market cache that exists but is not a database is an outage, not an empt
   writeFileSync(junk, 'this is not a sqlite database', 'utf8');
   t.after(() => { try { require('node:fs').unlinkSync(junk); } catch {} });
 
-  const { runRealCadence } = await import('../build/ashare/cadenceProducers.js');
+  const { runRealCadence } = await import('../build/cli/cadenceProducers.js');
   const result = await runRealCadence('weekly', {
     asOf: AS_OF, env: { RESEARCH_CADENCE_ENABLED: '1' },
     marketDbPath: junk, portfolioDbPath: join(dir, 'p-absent.sqlite'),

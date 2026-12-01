@@ -12,9 +12,9 @@
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { ashareDbPath } from './db.js';
+import { ashareDbPath } from '../ashare/db.js';
 import { runRealCadence } from './cadenceProducers.js';
-import type { ResearchCadence } from './researchCadence.js';
+import type { ResearchCadence } from '../ashare/researchCadence.js';
 
 export const CADENCE_USAGE = 'research-cadence <weekly|monthly> --as-of <YYYYMMDD|latest> --account-id <ID> [--dry-run] [--force]';
 

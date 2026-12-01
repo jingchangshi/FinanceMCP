@@ -22,7 +22,7 @@ function cli(args, extraEnv = {}, seed = null) {
   delete env.RESEARCH_CADENCE_ENABLED;
   Object.assign(env, extraEnv);
   if (seed) seed(dir);
-  const r = spawnSync(process.execPath, [join(ROOT, 'build/ashare/cli.js'), 'research-cadence', ...args], { cwd: dir, env, encoding: 'utf8' });
+  const r = spawnSync(process.execPath, [join(ROOT, 'build/cli/ashareCli.js'), 'research-cadence', ...args], { cwd: dir, env, encoding: 'utf8' });
   let json = null; try { json = JSON.parse(r.stdout); } catch {}
   return { ...r, json, dir };
 }

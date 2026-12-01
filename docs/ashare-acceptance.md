@@ -56,7 +56,7 @@ npm test   → tests 66, pass 66, fail 0（上游 46 + 新增 20）
 ## 3. 历史回填（真实数据）
 
 ```
-node build/ashare/cli.js sync --start 20240102 --end 20261016
+node build/cli/ashareCli.js sync --start 20240102 --end 20261016
 ```
 
 - 673 个交易日（20240102~20261016），每日 4 个全市场批量请求；共 2709 次 Tushare 调用，0 次重试，14,676,800 行，1907 秒
@@ -68,7 +68,7 @@ node build/ashare/cli.js sync --start 20240102 --end 20261016
 ## 4. 信号历史检验（evi-1.0.0）
 
 ```
-docker exec finance-mcp-ashare node build/ashare/cli.js evidence    → 136 s，1,473,812 个事件，533 个信号日
+docker exec finance-mcp-ashare node build/cli/ashareCli.js evidence    → 136 s，1,473,812 个事件，533 个信号日
 ```
 
 10 日超额收益（次日开盘进场，相对等权市场，按日期聚类 t 值）：
@@ -91,8 +91,8 @@ docker exec finance-mcp-ashare node build/ashare/cli.js evidence    → 136 s，
 ## 5. 历史日期重放
 
 ```
-docker exec finance-mcp-ashare node build/ashare/cli.js replay --start 20260701 --end 20261015   → 606 s
-docker exec finance-mcp-ashare node build/ashare/cli.js pool-eval --start 20260701 --end 20261015
+docker exec finance-mcp-ashare node build/cli/ashareCli.js replay --start 20260701 --end 20261015   → 606 s
+docker exec finance-mcp-ashare node build/cli/ashareCli.js pool-eval --start 20260701 --end 20261015
 ```
 
 - 71 个交易日全部 `READY`，股票池规模 33~40，单行业最多 4 只
@@ -111,7 +111,7 @@ docker exec finance-mcp-ashare node build/ashare/cli.js pool-eval --start 202607
 先删除 20261016 的 daily/daily_basic/adj_factor/stk_limit/index_daily 行与同步记录，确保流水线重新下载：
 
 ```
-deploy/ashare/run-daily.sh --date 20261016   （= docker exec finance-mcp-ashare node build/ashare/cli.js daily --date 20261016）
+deploy/ashare/run-daily.sh --date 20261016   （= docker exec finance-mcp-ashare node build/cli/ashareCli.js daily --date 20261016）
 ```
 
 - 同步最近 5 个交易日（20261012~20261016）：24 次调用，46,500 行，13 秒；20261014/15/16 质量 `READY`
@@ -189,7 +189,7 @@ systemd 用户 journal 读取：报告工作日北京时间 19:30:00–19:35:59 
 deploy/ashare/check-schedule.sh <YYYYMMDD>
 ls -la ~/.local/share/finance-mcp-ashare/logs/ | grep daily-<YYYYMMDD>
 # 2. 流水线证据：当日判定（逐项 failed 列表、live_runs、daily_fetches[].refresh_status、final、mcp_report_id、watchlist）
-docker exec finance-mcp-ashare node build/ashare/cli.js acceptance --days 1 --end <YYYYMMDD>
+docker exec finance-mcp-ashare node build/cli/ashareCli.js acceptance --days 1 --end <YYYYMMDD>
 # 3. 公网 MCP 返回的报告 ID（与上一步 final.report_id 对比）
 node deploy/ashare/mcp-e2e.mjs https://share.shijingchang.cn/ashare/mcp <YYYYMMDD>
 # 4. 容器重启/存储/权限
@@ -197,7 +197,7 @@ docker inspect -f '{{.State.StartedAt}} restarts={{.RestartCount}} health={{.Sta
 df -h ~ ; ls -la ~/.local/share/finance-mcp-ashare/reports/<YYYYMMDD>/
 ```
 
-10-21 21:20 之后执行 `docker exec finance-mcp-ashare node build/ashare/cli.js acceptance --days 3`；`passed: true` 只满足流水线部分，还须独立证明每个交易日 19:30 的 timer 触发（`check-schedule.sh` 的 journal 证据）与飞书发布 E2E 成功，才可把
+10-21 21:20 之后执行 `docker exec finance-mcp-ashare node build/cli/ashareCli.js acceptance --days 3`；`passed: true` 只满足流水线部分，还须独立证明每个交易日 19:30 的 timer 触发（`check-schedule.sh` 的 journal 证据）与飞书发布 E2E 成功，才可把
 “连续 3 个真实交易日”改为 ✅。任何一天 FAIL：记录 `failed` 列表与日志，不得用手动补跑替代（手动 `report` 为 `run_mode=manual`，不计入）。
 
 ### 8.3 ChatGPT 侧（用户账号操作，PENDING）
@@ -360,7 +360,7 @@ node deploy/ashare/mcp-e2e.mjs https://share.shijingchang.cn/ashare/mcp 20261016
   `generateReport(…, 'manual')`，重写当日正式股票池、评分与 `latest.json`，且该手动报告生成时间更晚，`latestReportMeta` 只降级 replay，
   MCP 会改为返回这份手动报告。
 - 修改：`src/ashare/commands.ts`（`report --date` 一律使用研究库）、`src/ashare/report.ts`（`generateReport` 在正式库只接受 `live`、
-  在研究库拒绝 `live`；`latestReportMeta` 同日排序 live → manual → 无 run_mode → replay）、`src/ashare/cli.ts`（用法说明）。
+  在研究库拒绝 `live`；`latestReportMeta` 同日排序 live → manual → 无 run_mode → replay）、`src/cli/ashareCli.ts`（用法说明）。
 - 测试：最新 live 日期、更早 live 日期、研究库中尚未生成的日期各执行一次 `report`，结果均为 `space=research`、路径在 `research/reports/`；
   正式 watchlist / watchlist_change / stock_score / report / latest.json 前后完全一致；MCP 仍返回原 live report_id；正式库上
   `generateReport(…, 'manual'|'replay')` 抛错；下一 live 日的 `previous_date` 与数量连续。排序测试覆盖“同日更晚生成的 manual 不胜过 live”。

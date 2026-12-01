@@ -4,7 +4,7 @@
  * production daily pipeline may accidentally acquire a path that promotes a
  * candidate. The intended usages:
  *
- *   node build/ashare/cli.js candidate <subcommand> ...    # (if a future owner wires it)
+ *   node build/cli/ashareCli.js candidate <subcommand> ...    # (if a future owner wires it)
  *   node --input-type=module -e "import('./build/ashare/candidateCli.js').then(m => m.main())" candidate ...
  *   imported by tests: `runCandidateCommand(argv, env)`
  *

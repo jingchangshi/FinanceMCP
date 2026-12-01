@@ -88,7 +88,7 @@ test('CLI requires explicit confirmation and status fails closed', t => {
 test('main CLI routes admission and feedback without opening account databases', t => {
   const { dir, path } = setup(t);
   const r = release(); const file = join(dir, 'release.json'); writeFileSync(file, JSON.stringify(r));
-  const s = scope(r); const cli = new URL('../build/ashare/cli.js', import.meta.url).pathname;
+  const s = scope(r); const cli = new URL('../build/cli/ashareCli.js', import.meta.url).pathname;
   const denied = spawnSync(process.execPath, [cli, 'portfolio-strategy-admission', 'status', '--db', path, '--release', file, '--account', s.account, '--market', s.market, '--environment', s.environment], { encoding: 'utf8' });
   assert.equal(denied.status, 1, denied.stderr);
   assert.equal(JSON.parse(denied.stdout).admitted, false);
