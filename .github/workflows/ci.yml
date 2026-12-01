@@ -1,0 +1,35 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  ASHARE_INVESTOR_ROOT: /nonexistent-ci-guard
+  TACTICORE_ROOT: /nonexistent-ci-guard
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - name: check-secrets --tracked
+        run: node scripts/check-secrets.mjs --tracked
+      - name: no_machine_paths_lint
+        run: node scripts/no_machine_paths_lint.mjs
+      - name: ts_dsm_lint
+        run: node scripts/ts_dsm_lint.mjs
+      - name: sync_tacticore_contracts --check
+        run: node scripts/sync_tacticore_contracts.mjs --check
+      - name: build
+        run: npm run build
+      - name: test
+        run: node --test test/*.test.mjs

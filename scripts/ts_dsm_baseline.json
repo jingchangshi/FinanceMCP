@@ -1,0 +1,39 @@
+{
+  "schema": "ts-dsm-report/1",
+  "note": "Wave-0B carried-over cycles from FinanceMCP/main @1f056b3; Wave-1 must reach zero.",
+  "file_sccs": [
+    [
+      "portfolio/account.ts",
+      "portfolio/db.ts",
+      "portfolio/ledger.ts",
+      "portfolio/riskPolicy.ts"
+    ],
+    [
+      "portfolio/cli.ts",
+      "portfolio/decisionCli.ts",
+      "portfolio/feeCli.ts",
+      "portfolio/researchCli.ts",
+      "portfolio/riskPolicyCli.ts"
+    ],
+    [
+      "tools/crawler/baiduNews.ts",
+      "tools/crawler/utils.ts",
+      "tools/financeNews.ts"
+    ]
+  ],
+  "directory_sccs": [
+    [
+      ".",
+      "utils"
+    ],
+    [
+      "ashare",
+      "ashare/providers",
+      "portfolio"
+    ],
+    [
+      "tools",
+      "tools/crawler"
+    ]
+  ]
+}
