@@ -1,6 +1,6 @@
 {
-  "schema": "ts-dsm-report/1",
-  "note": "Wave-0B carried-over cycles from FinanceMCP/main @1f056b3; Wave-1 must reach zero.",
+  "schema": "ts-dsm-baseline/2",
+  "note": "AST-measured SCC ratchet for Wave-1 (value+type+dynamic edges). Wave-1 end state deletes this file and requires zero SCCs.",
   "file_sccs": [
     [
       "portfolio/account.ts",
@@ -16,6 +16,14 @@
       "portfolio/riskPolicyCli.ts"
     ],
     [
+      "portfolio/fees.ts",
+      "portfolio/rules.ts"
+    ],
+    [
+      "portfolio/forwardViewOverlay.ts",
+      "portfolio/strategyRouter.ts"
+    ],
+    [
       "tools/crawler/baiduNews.ts",
       "tools/crawler/utils.ts",
       "tools/financeNews.ts"
@@ -24,16 +32,15 @@
   "directory_sccs": [
     [
       ".",
+      "tools",
+      "tools/crawler",
       "utils"
     ],
     [
       "ashare",
       "ashare/providers",
+      "oauth",
       "portfolio"
-    ],
-    [
-      "tools",
-      "tools/crawler"
     ]
   ]
 }

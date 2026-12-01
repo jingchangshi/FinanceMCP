@@ -14,7 +14,7 @@ L0  contracts  <  L1  db/providers  <  (L2  ashare || L2G  gateway/tools)  <  L3
 - `portfolio`：账户、动作引擎、策略路由；可依赖 L2 与 L1。
 - `cli/http`：入口与工具注册；可依赖所有下层，下层不得回指入口。
 
-`scripts/ts_dsm_lint.mjs` 检测目录级与文件级 SCC。Wave-0B 基线允许 3 组目录级 + 3 组文件级既有环（记录在 `scripts/ts_dsm_baseline.json`），禁止新增；Wave-1 必须清零。
+`scripts/ts_dsm_lint.mjs` 基于 TypeScript 编译器 AST 构建值边/类型边/动态边，检测目录级与文件级 SCC。Wave-1 使用 `scripts/ts_dsm_baseline.json` 作为手工棘轮（仅允许收缩，lint 不得自动写入）；最终必须删除基线文件并达到 0 目录级 + 0 文件级 SCC。
 
 ## Submodule Bottom-Up
 
