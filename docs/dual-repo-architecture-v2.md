@@ -80,6 +80,15 @@ L2 tacticore/{evidence,ledger}
 - `implementationHash` 覆盖 signal import closure、fee/rules 以及迁出的 `utils/securityCode.js`；任何影响观察身份的字节变化必须显式导致 mismatch，并要求重新 freeze。
 - 生产 freeze 重新登记只能在部署窗口、旧观察完成之后、下一交易日开始前执行；保留旧观察，不回填、不倒签。
 
+### 4.1 FinanceMCP → TactiCore brief ingest 契约
+
+FinanceMCP 日报是 TactiCore 前瞻账本的生产者，契约固定如下：
+
+- `execution_guard` 是展示/执行提示字段，不是成交事实。TactiCore 在推荐腿投影时显式剥离，不得持久化、不得生成 `CONFIRMED_FILL`。
+- `v3_cockpit.router.effective_regime` 使用包含 `ICE_10` 的封闭枚举；`market_regime.regime` / `raw_regime` 仍只允许四个签名市场档位，不得放宽。
+- 任意未知字段仍导致整份 brief 拒绝，不允许用“宽泛白名单”吞掉未来字段。
+- 跨仓回归：`TactiCore/tests/test_v3_prospective_ledger.py` 中含 `execution_guard`、`ICE_10` 和任意未知字段拒绝的端到端入账测试。
+
 ## 5. 门禁与测试
 
 ### 5.1 Fast gate
@@ -119,6 +128,8 @@ L2 tacticore/{evidence,ledger}
 5. `test:fast` 8 个既有失败需按语义逐例处理。
 6. Wave-3 测试归并与日常 Mode-E 示例（如 `actionEngine.ts` 拆分）未纳入本次。
 7. Mode-S 真实开盲需独立预注册、冻结期授权与唯一一次运行。
+8. 跨仓复审 P1（后续工单）：费用适配器（`ashareCli` 内费率/滑点换算）未纳入 `implementationHash`；旧镜像回滚需要匹配旧 CLI 的启动配置；证据追加/verifier 注册需要并发与覆盖测试；历史日报重建应绑定历史 release/hash；旧门面未显式重导出两个已迁移私有符号。
+9. 跨仓复审 P2：`ledger/schema.py` 与 `evidence/rqalpha_artifact.py` 仍偏大；大规模测试归并与 `actionEngine` 拆分继续后置。
 
 ## 9. 变更记录
 
