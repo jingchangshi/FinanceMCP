@@ -26,7 +26,7 @@
            │
            │ HTTPS + Bearer Access Token (portfolio:read [research:append])
            ▼
-  Caddy（https://share.shijingchang.cn）
+  Caddy（https://mcp.1031989.xyz）
     ├─ /.well-known/oauth-protected-resource*   ──► 127.0.0.1:8130
     ├─ /.well-known/oauth-authorization-server* ──► 127.0.0.1:8130
     ├─ /oauth/*                                 ──► 127.0.0.1:8130
@@ -106,7 +106,7 @@ docker exec finance-mcp-ashare node build/cli/ashareCli.js oauth-client-create \
 1. 打开 `https://gemini.google.com`（或调试工作台 `https://gemini.google.com/devmode`）。
 2. 进入 **Settings > Connected Apps**（或 Developer Mode 下点击 **+ Create new**）。
 3. 填写自定义 MCP 服务端点：
-   - **MCP Server URL**：`https://share.shijingchang.cn/private/mcp`
+   - **MCP Server URL**：`https://mcp.1031989.xyz/private/mcp`
    - **Transport**：`Streamable HTTP`
 4. 认证配置：
    - 若 Gemini 自动走 OAuth Discovery / DCR，可直接点击连接并在弹出的授权页输入部署密码（对应容器环境变量 `ASHARE_OAUTH_LOGIN_PASSWORD`）完成授权；
@@ -173,7 +173,7 @@ docker exec finance-mcp-ashare node build/cli/ashareCli.js oauth-client-create \
 
 与晚间 `20:15` 盘后正式日报互补，可在 Gemini 网页版 **Scheduled Actions** 新增一条午间排程：
 - **建议时间**：每个交易日 **`11:45` 或 `12:30` Asia/Shanghai**（此时早盘已收盘、腾讯午盘快照已固定，留出 30～75 分钟思考下午挂单）；
-- **复用连接**：同一个已授权的 `https://share.shijingchang.cn/private/mcp` 应用（无需重新配置 OAuth）；
+- **复用连接**：同一个已授权的 `https://mcp.1031989.xyz/private/mcp` 应用（无需重新配置 OAuth）；
 - **纪律边界**：纯只读核对工具 `ashare_intraday_midday_check`，不写库、不生成前瞻评测记录，不在 13:00 因盘中短暂破位盲目市价情绪化割肉（常规均线破位与收盘防线确认仍待 `14:45–15:00` 尾盘确认）。
 
 粘贴以下提示词到午间 Scheduled Action：

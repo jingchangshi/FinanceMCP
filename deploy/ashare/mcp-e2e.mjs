@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // End-to-end check of the public MCP endpoint: initialize → tools/list → every
 // A-share tool. Usage: node mcp-e2e.mjs [url] [YYYYMMDD]
-const url = process.argv[2] || 'https://share.shijingchang.cn/ashare/mcp';
+const url = process.argv[2] || 'https://mcp.1031989.xyz/ashare/mcp';
 const date = process.argv[3];
 let id = 0;
 let session;

@@ -40,8 +40,8 @@ services:
       # endpoint accepts only tokens issued by this authorization server unless
       # ASHARE_PRIVATE_ALLOW_STATIC_TOKEN=1 is set explicitly.
       ASHARE_OAUTH_ENABLED: ${ASHARE_OAUTH_ENABLED:-0}
-      ASHARE_OAUTH_ISSUER: ${ASHARE_OAUTH_ISSUER:-https://share.shijingchang.cn}
-      ASHARE_OAUTH_RESOURCE: ${ASHARE_OAUTH_RESOURCE:-https://share.shijingchang.cn/private/mcp}
+      ASHARE_OAUTH_ISSUER: ${ASHARE_OAUTH_ISSUER:-https://mcp.1031989.xyz}
+      ASHARE_OAUTH_RESOURCE: ${ASHARE_OAUTH_RESOURCE:-https://mcp.1031989.xyz/private/mcp}
       ASHARE_OAUTH_LOGIN_PASSWORD: ${ASHARE_OAUTH_LOGIN_PASSWORD:-}
       ASHARE_OAUTH_DB_PATH: /private/oauth.sqlite
       ASHARE_PRIVATE_ALLOW_STATIC_TOKEN: ${ASHARE_PRIVATE_ALLOW_STATIC_TOKEN:-0}
@@ -60,7 +60,7 @@ services:
       ASHARE_DATA_PROVIDER: ${ASHARE_DATA_PROVIDER:-free}
       # Never take data-source credentials from requests.
       MCP_ACCEPT_REQUEST_CREDENTIALS: "0"
-      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-share.shijingchang.cn,localhost,127.0.0.1}
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-mcp.1031989.xyz,share.shijingchang.cn,localhost,127.0.0.1}
       MCP_RATE_LIMIT: ${MCP_RATE_LIMIT:-30}
       # Anonymous endpoint: tool calls are tiny, so reject large bodies and bound the session map.
       MCP_BODY_LIMIT: ${MCP_BODY_LIMIT:-64kb}
