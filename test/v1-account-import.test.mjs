@@ -25,7 +25,7 @@ const { readSnapshot, currentSnapshot } = await import('../build/portfolio/accou
 const { initBaseline, readAccountCompleteness } = await import('../build/portfolio/ledger.js');
 
 const ROOT = process.cwd();
-const CLI = join(ROOT, 'build', 'ashare', 'cli.js');
+const CLI = join(ROOT, 'build', 'cli', 'ashareCli.js');
 
 function runCli(args) {
   const r = spawnSync(process.execPath, [CLI, ...args], {

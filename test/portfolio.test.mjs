@@ -419,14 +419,14 @@ test('13b. CLI 导入不会写市场库，且输出对账结果', () => {
   const marketDb = openAshareDb();
   const before = marketDb.prepare("SELECT COUNT(*) n FROM sqlite_master WHERE type='table'").get().n;
   marketDb.close();
-  const run = spawnSync(process.execPath, [join(ROOT, 'build', 'ashare', 'cli.js'), 'portfolio-import'], {
+  const run = spawnSync(process.execPath, [join(ROOT, 'build', 'cli', 'ashareCli.js'), 'portfolio-import'], {
     cwd: dir, env: { ...process.env, ASHARE_DB_PATH: LIVE, ASHARE_PORTFOLIO_DB_PATH: join(dir, 'cli.sqlite') }, encoding: 'utf8',
   });
   assert.equal(run.status, 0, run.stderr);
   const out = JSON.parse(run.stdout);
   assert.equal(out.inserted, true);
   assert.equal(out.reconciliation.ok, true);
-  const reuse = spawnSync(process.execPath, [join(ROOT, 'build', 'ashare', 'cli.js'), 'portfolio-import'], {
+  const reuse = spawnSync(process.execPath, [join(ROOT, 'build', 'cli', 'ashareCli.js'), 'portfolio-import'], {
     cwd: dir, env: { ...process.env, ASHARE_DB_PATH: LIVE, ASHARE_PORTFOLIO_DB_PATH: join(dir, 'cli.sqlite') }, encoding: 'utf8',
   });
   assert.equal(JSON.parse(reuse.stdout).inserted, false, 'second CLI import is a no-op');
@@ -437,7 +437,7 @@ test('13b. CLI 导入不会写市场库，且输出对账结果', () => {
 
 test('13c. CLI portfolio-scenario 输出 JSON，exit 0', () => {
   const run = spawnSync(process.execPath, [
-    join(ROOT, 'build', 'ashare', 'cli.js'), 'portfolio-scenario', '--account', 'demo', '--action', 'sell-buy',
+    join(ROOT, 'build', 'cli', 'ashareCli.js'), 'portfolio-scenario', '--account', 'demo', '--action', 'sell-buy',
     '--sell', '159558.SZ', '--buy', '510300.SH', '--shares', '10000', '--mode', 'research',
     '--sell-price', '0.935', '--buy-price', '4.0', '--advantage', 'yes', '--basis', '测试',
     '--db', join(dir, 'cli.sqlite'),

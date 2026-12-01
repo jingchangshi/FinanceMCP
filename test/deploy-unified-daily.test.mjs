@@ -78,7 +78,7 @@ case "$1" in
     shift; shift
     case "$*" in
       "test -f "*) exit ${validationExists ? 0 : 1} ;;
-      *"cli.js daily"*)
+      *"ashareCli.js daily"*)
         c=$(cat "${counterFile}")
         c=$((c + 1))
         printf '%s' "$c" > "${counterFile}"
@@ -87,27 +87,27 @@ case "$1" in
         cat "$f"
         exit 0
         ;;
-      *"cli.js research-validation observe"*)
+      *"ashareCli.js research-validation observe"*)
         cat "${dir}/observe.json"
         exit 0
         ;;
-      *"cli.js hotspot-sync"*)
+      *"ashareCli.js hotspot-sync"*)
         echo '{"ok":true}'
         exit 0
         ;;
-      *"cli.js hotspot-snapshot"*)
+      *"ashareCli.js hotspot-snapshot"*)
         echo '{"snapshot":{"as_of":"${TRADE_DATE}"},"readiness":{"status":"READY"}}'
         exit 0
         ;;
-      *"cli.js investment-research-record"*)
+      *"ashareCli.js investment-research-record"*)
         echo '{"status":"READY","recorded":true,"as_of_trade_date":"${recordAsOf}","private_output":"/private/research-bundles/VPS-BUNDLE-${TRADE_DATE}-mock.json"}'
         exit ${recordExit}
         ;;
-      *"cli.js portfolio-journal-review"*)
+      *"ashareCli.js portfolio-journal-review"*)
         echo '{"ok":true}'
         exit 0
         ;;
-      *"cli.js investment-research-bundle"*)
+      *"ashareCli.js investment-research-bundle"*)
         echo '{"as_of_trade_date":"${liveBundleAsOf}"}'
         exit 0
         ;;
@@ -186,10 +186,10 @@ test('U2 READY on first pass runs all stages sequentially without sleeping or de
   assert.match(res.stdout, /finance-ashare feishu ok:/);
 
   const dockerCalls = h.readDockerLog();
-  const idxDaily = dockerCalls.indexOf('cli.js daily');
-  const idxHotspot = dockerCalls.indexOf('cli.js hotspot-sync');
-  const idxAcct = dockerCalls.indexOf('cli.js investment-research-record');
-  const idxReview = dockerCalls.indexOf('cli.js portfolio-journal-review');
+  const idxDaily = dockerCalls.indexOf('ashareCli.js daily');
+  const idxHotspot = dockerCalls.indexOf('ashareCli.js hotspot-sync');
+  const idxAcct = dockerCalls.indexOf('ashareCli.js investment-research-record');
+  const idxReview = dockerCalls.indexOf('ashareCli.js portfolio-journal-review');
   assert.ok(idxDaily >= 0 && idxHotspot > idxDaily && idxAcct > idxHotspot && idxReview > idxAcct);
 
   const pyCalls = h.readPythonLog();
@@ -478,7 +478,7 @@ test('U13 without --date the most recent closed trading day from trade_cal is us
   });
   assert.equal(res.status, 0, res.stderr);
   assert.match(res.stdout, /expected date: 20261113/);
-  assert.match(h.readDockerLog(), /cli\.js daily --date 20261113/);
+  assert.match(h.readDockerLog(), /ashareCli\.js daily --date 20261113/);
   assert.match(res.stdout, /Stage 1 READY on attempt 1/);
   assert.doesNotMatch(h.readPythonLog(), /--data-delayed/);
 });

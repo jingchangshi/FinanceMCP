@@ -40,7 +40,7 @@ const ACCOUNT_TOOLS = [
 ];
 
 // 先准备好合成账户库（CLI 导入，幂等）。
-const imported = spawnSync(process.execPath, [join(ROOT, 'build', 'ashare', 'cli.js'), 'portfolio-import'], {
+const imported = spawnSync(process.execPath, [join(ROOT, 'build', 'cli', 'ashareCli.js'), 'portfolio-import'], {
   cwd: dir,
   env: { ...process.env, ASHARE_DATA_DIR: dir, ASHARE_DB_PATH: MARKET_DB, ASHARE_PORTFOLIO_DB_PATH: PORTFOLIO_DB },
   encoding: 'utf8',

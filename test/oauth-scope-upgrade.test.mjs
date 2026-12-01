@@ -28,7 +28,7 @@ const FIXTURE_DIR = mkdtempSync(join(tmpdir(), 'ashare-scope-fixture-'));
 const MARKET_DB = join(FIXTURE_DIR, 'market.sqlite');
 const PORTFOLIO_DB = join(FIXTURE_DIR, 'portfolio.sqlite');
 {
-  const imported = spawnSync(process.execPath, [join(ROOT, 'build', 'ashare', 'cli.js'), 'portfolio-import'], {
+  const imported = spawnSync(process.execPath, [join(ROOT, 'build', 'cli', 'ashareCli.js'), 'portfolio-import'], {
     cwd: FIXTURE_DIR,
     env: { ...process.env, ASHARE_DATA_DIR: FIXTURE_DIR, ASHARE_DB_PATH: MARKET_DB, ASHARE_PORTFOLIO_DB_PATH: PORTFOLIO_DB },
     encoding: 'utf8',
