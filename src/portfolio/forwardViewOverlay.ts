@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import type { FundamentalEnvelopeState } from '../ashare/fundamentalRegime.js';
 import { portfolioTableExists } from './db.js';
-import type { CircuitBreakerStatus } from './strategyRouter.js';
+import type { CircuitBreakerStatus } from './circuitBreakerTypes.js';
 
 export type FvoStatus = 'ACTIVE' | 'REVOKED' | 'EXPIRED';
 

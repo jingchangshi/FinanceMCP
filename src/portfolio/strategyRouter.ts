@@ -21,8 +21,9 @@ import {
   resolveGradualDrawdownStage,
 } from './riskValuation.js';
 import { loadApprovedV3Policy, type ApprovedV3Policy } from './v3Policy.js';
+import type { CircuitBreakerStatus } from './circuitBreakerTypes.js';
 
-export type CircuitBreakerStatus = 'NORMAL' | 'L1_WARN' | 'L2_LOCKED';
+export type { CircuitBreakerStatus } from './circuitBreakerTypes.js';
 export type SubStrategyStatus = 'ACTIVE' | 'STOP_ONLY' | 'REDUCE_ONLY' | 'LOCKED_PENDING_VALIDATION';
 
 export type DrawdownControlStage =
