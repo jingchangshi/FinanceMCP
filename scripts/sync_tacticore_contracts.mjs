@@ -25,7 +25,7 @@ const ACTIVE_RELEASE_NAME = `v3_offensive_policy_release_v${ACTIVE_VERSION}.json
 const EXPECTED_ACTIVE_FILE_SHA256 = 'e6ce50d85fe75959f0a0467aae308e94acdaa019e04fb28a3d175e2b120548b1';
 const EXPECTED_ACTIVE_CONTENT_HASH = '58f5b5acca881d95da364caf6c802efa936e005ce239415483283860b4db4bbe';
 const EXPECTED_WHITELIST_SHA256 = 'd0c30ecc2c4f18de21827b02bff1db78cc29b853fe40481a17ad8d9facbb07c0';
-const ARCHIVE_VERSIONS = ['3.1.0', '3.2.0', '3.3.0', '3.3.1', '3.4.0'];
+const ARCHIVE_VERSIONS = ['3.1.0', '3.2.0', '3.2.1', '3.3.0', '3.3.1', '3.4.0'];
 
 function sha256(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
@@ -67,7 +67,7 @@ if (recomputedHash !== EXPECTED_ACTIVE_CONTENT_HASH) {
 }
 void droppedHash;
 
-readVerifiedJson(WHITELIST_PATH, EXPECTED_WHITELIST_SHA256, 'super ETF whitelist');
+const whitelist = readVerifiedJson(WHITELIST_PATH, EXPECTED_WHITELIST_SHA256, 'super ETF whitelist');
 
 const archiveHashes = {};
 for (const version of ARCHIVE_VERSIONS) {
@@ -77,6 +77,7 @@ for (const version of ARCHIVE_VERSIONS) {
 }
 
 const jsonLiteral = JSON.stringify(active.value, null, 2);
+const whitelistLiteral = JSON.stringify(whitelist.value, null, 2);
 const archiveLiteral = JSON.stringify(archiveHashes, null, 2)
   .split('\n')
   .map((line, index) => index === 0 ? line : `  ${line}`)
@@ -115,6 +116,9 @@ export const V3_ACTIVE_RELEASE_CONTENT_HASH = '${EXPECTED_ACTIVE_CONTENT_HASH}';
 
 /** File-byte SHA-256 of the super-ETF whitelist this release refers to. */
 export const V3_ACTIVE_WHITELIST_SHA256 = '${EXPECTED_WHITELIST_SHA256}';
+
+/** Verified super-ETF whitelist content from the pinned TactiCore submodule. */
+export const V3_ACTIVE_WHITELIST = ${whitelistLiteral};
 
 /** File-byte SHA-256 of archived signed releases retained for override compatibility. */
 export const V3_ARCHIVE_RELEASE_FILE_SHA256: Readonly<Record<string, string>> = ${archiveLiteral};

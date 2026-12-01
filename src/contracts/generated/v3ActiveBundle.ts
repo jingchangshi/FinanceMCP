@@ -457,10 +457,197 @@ export const V3_ACTIVE_RELEASE_CONTENT_HASH = '58f5b5acca881d95da364caf6c802efa9
 /** File-byte SHA-256 of the super-ETF whitelist this release refers to. */
 export const V3_ACTIVE_WHITELIST_SHA256 = 'd0c30ecc2c4f18de21827b02bff1db78cc29b853fe40481a17ad8d9facbb07c0';
 
+/** Verified super-ETF whitelist content from the pinned TactiCore submodule. */
+export const V3_ACTIVE_WHITELIST = {
+  "schema": "v3-eastmoney-super-etf-whitelist/1.0",
+  "account_id": "real-main",
+  "verified_on": "2026-11-15",
+  "effective_from": "20261111",
+  "source": "东方财富超级ETF白名单人工核验（33只）：佣金万0.5，免5元最低消费",
+  "values": {
+    "commission_rate": 0.00005,
+    "commission_min_cents": 0
+  },
+  "minimum_billing_unit": "NONE",
+  "counts": {
+    "total": 33,
+    "broad_based": 10,
+    "industry_theme": 23
+  },
+  "entries": [
+    {
+      "ts_code": "159205.SZ",
+      "name": "东财创业板ETF",
+      "category": "broad_based"
+    },
+    {
+      "ts_code": "159290.SZ",
+      "name": "东财创业板综合增强策略ETF",
+      "category": "broad_based"
+    },
+    {
+      "ts_code": "159330.SZ",
+      "name": "东财沪深300ETF",
+      "category": "broad_based"
+    },
+    {
+      "ts_code": "159337.SZ",
+      "name": "东财中证500ETF",
+      "category": "broad_based"
+    },
+    {
+      "ts_code": "159380.SZ",
+      "name": "东财中证A500ETF",
+      "category": "broad_based"
+    },
+    {
+      "ts_code": "510140.SH",
+      "name": "华夏上证综合ETF",
+      "category": "broad_based"
+    },
+    {
+      "ts_code": "530050.SH",
+      "name": "东财上证50ETF",
+      "category": "broad_based"
+    },
+    {
+      "ts_code": "589060.SH",
+      "name": "东财上证科创板综合价格ETF",
+      "category": "broad_based"
+    },
+    {
+      "ts_code": "589330.SH",
+      "name": "东财上证科创板200ETF",
+      "category": "broad_based"
+    },
+    {
+      "ts_code": "589850.SH",
+      "name": "东财上证科创板50成份ETF",
+      "category": "broad_based"
+    },
+    {
+      "ts_code": "158049.SZ",
+      "name": "广发创业板算力基础设施ETF",
+      "category": "industry_theme"
+    },
+    {
+      "ts_code": "159045.SZ",
+      "name": "大成中证稀有金属主题ETF",
+      "category": "industry_theme"
+    },
+    {
+      "ts_code": "159052.SZ",
+      "name": "嘉实国证储能电池ETF",
+      "category": "industry_theme"
+    },
+    {
+      "ts_code": "159107.SZ",
+      "name": "富国创业板软件ETF",
+      "category": "industry_theme"
+    },
+    {
+      "ts_code": "159153.SZ",
+      "name": "鹏华国证消费电子主题ETF",
+      "category": "industry_theme"
+    },
+    {
+      "ts_code": "159160.SZ",
+      "name": "东财中证电池主题ETF",
+      "category": "industry_theme"
+    },
+    {
+      "ts_code": "159161.SZ",
+      "name": "东财中证工程机械主题ETF",
+      "category": "industry_theme"
+    },
+    {
+      "ts_code": "159207.SZ",
+      "name": "广发中证智选高股息策略ETF",
+      "category": "industry_theme"
+    },
+    {
+      "ts_code": "159241.SZ",
+      "name": "天弘国证航天航空行业ETF",
+      "category": "industry_theme"
+    },
+    {
+      "ts_code": "159278.SZ",
+      "name": "鹏华国证机器人产业ETF",
+      "category": "industry_theme"
+    },
+    {
+      "ts_code": "159321.SZ",
+      "name": "华安中证沪深港黄金产业股票ETF",
+      "category": "industry_theme"
+    },
+    {
+      "ts_code": "159549.SZ",
+      "name": "天弘中证红利低波动100ETF",
+      "category": "industry_theme"
+    },
+    {
+      "ts_code": "159550.SZ",
+      "name": "东财中证沪港深互联网ETF",
+      "category": "industry_theme"
+    },
+    {
+      "ts_code": "159599.SZ",
+      "name": "东财中证芯片产业ETF",
+      "category": "industry_theme"
+    },
+    {
+      "ts_code": "159622.SZ",
+      "name": "东财中证沪港深创新药产业ETF",
+      "category": "industry_theme"
+    },
+    {
+      "ts_code": "159637.SZ",
+      "name": "东财中证新能源汽车ETF",
+      "category": "industry_theme"
+    },
+    {
+      "ts_code": "159692.SZ",
+      "name": "东财中证证券公司30ETF",
+      "category": "industry_theme"
+    },
+    {
+      "ts_code": "159994.SZ",
+      "name": "银华中证5G通信主题ETF",
+      "category": "industry_theme"
+    },
+    {
+      "ts_code": "510170.SH",
+      "name": "国联安上证大宗商品股票ETF",
+      "category": "industry_theme"
+    },
+    {
+      "ts_code": "515040.SH",
+      "name": "华夏中证工业有色金属主题ETF",
+      "category": "industry_theme"
+    },
+    {
+      "ts_code": "516150.SH",
+      "name": "嘉实中证稀土产业ETF",
+      "category": "industry_theme"
+    },
+    {
+      "ts_code": "560480.SH",
+      "name": "招商中证全指电力公用事业ETF",
+      "category": "industry_theme"
+    },
+    {
+      "ts_code": "588750.SH",
+      "name": "汇添富上证科创板芯片ETF",
+      "category": "industry_theme"
+    }
+  ]
+};
+
 /** File-byte SHA-256 of archived signed releases retained for override compatibility. */
 export const V3_ARCHIVE_RELEASE_FILE_SHA256: Readonly<Record<string, string>> = {
     "3.1.0": "d714c5d86662d14aa34bc8bf9e14b6a07a1d3656168a2c28c2a32584fe65fc1e",
     "3.2.0": "f5837f16686b0f152beb739ea5be1b999d0db3bb90d312c0869901a8be7e4104",
+    "3.2.1": "9b979fc69817103a84956bc06bf79deb2c500a2d8cfc482168cf8fbe6815a810",
     "3.3.0": "0e98a9169863745c4f990197552d448f8b45a09e051c42cc786eda3ebcf04999",
     "3.3.1": "6e5b5cec9096342f6c064d6e323a0fee26344d02a312871ff985b7608751147d",
     "3.4.0": "c6f0dd8b2c9ee32ace41cfdfd9159c40307dde164d5537fa090cf961f0f17328"
