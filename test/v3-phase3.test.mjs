@@ -337,7 +337,7 @@ test('T1: 签名策略版本 v3.2.0 哈希校验与准入账本放行（含 v3.1
 test('T2: 个股波段选股器仅启用 BP1_PULLBACK+QualityCore 并淘汰 BP2 与不合规标的', () => withLegacyV320Policy(() => {
   const { db, asOf } = seedPhase3StockMarket('screener');
   try {
-    const res = screenStockSwingCandidates(db, asOf);
+    const res = screenStockSwingCandidates(db, asOf, { policy: loadApprovedV3Policy({ asOf }) });
     assert.equal(res.bp1_pullback_enabled, true);
     assert.equal(res.bp2_breakout_enabled, false);
     assert.equal(res.bp2_status, 'DROPPED_NEGATIVE_OOS');

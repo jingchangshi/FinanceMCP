@@ -19,6 +19,7 @@ const { openAshareDb, upsertRows } = await import('../build/ashare/db.js');
 const { openPortfolioDb, ensurePortfolioV3Schema } = await import('../build/portfolio/db.js');
 const { evaluateMarketRegime } = await import('../build/ashare/marketRegime.js');
 const { screenStockSwingCandidates } = await import('../build/ashare/stockSwingScreener.js');
+const { loadApprovedV3Policy } = await import('../build/portfolio/v3Policy.js');
 const { runActionEngine, syncAccountV3State } = await import('../build/portfolio/actionEngine.js');
 const { inferBoard, tradabilityOf } = await import('../build/portfolio/rules.js');
 const { feeRulesFor } = await import('../build/portfolio/fees.js');
@@ -517,12 +518,12 @@ test('P0-2 ETF tracker rows keep the armed-only MA20 semantics', () => withLegac
 test('P0-2 requireIndustryTop30 defaults to false (EXP-V3-02) and stays explicitly opt-in', () => withLegacyV320Policy(() => {
   const { db: mDb, asOf } = seedDepthMarket('ind30');
   try {
-    const dflt = screenStockSwingCandidates(mDb, asOf, { maxCandidates: 10 });
+    const dflt = screenStockSwingCandidates(mDb, asOf, { maxCandidates: 10, policy: loadApprovedV3Policy({ asOf }) });
     assert.equal(dflt.qualified_count, 10, '默认不得按行业前 30% 过滤');
     assert.equal(dflt.candidates.length, 10);
     assert.ok(dflt.candidates.some(c => c.industry === '弱行业'), '行业排名靠后的合格回踩股默认应入围');
 
-    const gated = screenStockSwingCandidates(mDb, asOf, { maxCandidates: 10, requireIndustryTop30: true });
+    const gated = screenStockSwingCandidates(mDb, asOf, { maxCandidates: 10, requireIndustryTop30: true, policy: loadApprovedV3Policy({ asOf }) });
     assert.ok(gated.qualified_count > 0);
     assert.ok(gated.candidates.every(c => c.industry === '强行业'), '显式开启行业过滤后仅前 30% 行业入围');
     assert.ok(!gated.candidates.some(c => c.industry === '弱行业'));
@@ -685,7 +686,7 @@ test('P1-7 actionEngine scans 10 deep internally but discloses only Top2', () =>
   const { db: mDb, asOf } = seedDepthMarket('depth');
   const pDb = openPortfolioDb(join(dir, 'depth-portfolio.sqlite'), { marketPath: join(dir, 'depth-market.sqlite') });
   try {
-    const screened = screenStockSwingCandidates(mDb, asOf);
+    const screened = screenStockSwingCandidates(mDb, asOf, { policy: loadApprovedV3Policy({ asOf }) });
     assert.equal(screened.qualified_count, 10, `应筛出 10 只合格回踩股，实际=${screened.qualified_count}`);
     assert.equal(screened.candidates.length, 2, '直接调用默认仍按持仓上限截断');
 
@@ -695,7 +696,7 @@ test('P1-7 actionEngine scans 10 deep internally but discloses only Top2', () =>
       marketRegime: evaluateMarketRegime(mDb, asOf),
     });
     assert.equal(out.router.sub_strategies.s_stock_swing, 'ACTIVE');
-    const top10 = screenStockSwingCandidates(mDb, asOf, { maxCandidates: 10 }).candidates;
+    const top10 = screenStockSwingCandidates(mDb, asOf, { maxCandidates: 10, policy: loadApprovedV3Policy({ asOf }) }).candidates;
     assert.equal(out.stock_swing_candidates.length, 2, '对外只披露 policy.stock_max_positions 个候选');
     assert.deepEqual(
       out.stock_swing_candidates.map(c => c.ts_code),

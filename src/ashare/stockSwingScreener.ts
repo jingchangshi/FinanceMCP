@@ -1,6 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { inferBoard } from '../utils/securityCode.js';
-import { loadApprovedV3Policy, type ApprovedV3Policy } from '../portfolio/v3Policy.js';
 import { scanMarket } from './analysis.js';
 import { addDays, recentTradeDays } from './ingest.js';
 import { annualizeQuarterMultiplier, evaluateQualityCoreV2 } from './qualityCore.js';
@@ -60,6 +59,20 @@ export interface StockSwingScreenResult {
   candidates: StockSwingCandidate[];
 }
 
+/**
+ * Policy fields the stock swing screener consumes. The upper adapter
+ * (`portfolio/actionEngine`) owns loading and admission checks; the market
+ * layer only reads the resolved values, so it does not import the portfolio
+ * policy engine.
+ */
+export interface StockSwingPolicy {
+  version: string;
+  content_hash: string;
+  quality_core_version: 'v1' | 'v2';
+  stock_max_positions: number;
+  stock_price_cap_cny: number;
+}
+
 export interface ScreenStockSwingOptions {
   maxCandidates?: number;
   priceCapCny?: number;
@@ -70,7 +83,7 @@ export interface ScreenStockSwingOptions {
   /** When true, zero sector buckets fail closed; default skips sector ranking only when <5 stocks exist in every industry. */
   strictSectorGate?: boolean;
   /** 调用方已加载的策略（与 router/engine 共用），避免重复读取覆盖文件/准入库。 */
-  policy?: ApprovedV3Policy;
+  policy: StockSwingPolicy;
   /** 显式指定 QualityCore 版本（v3.4.0 默认 v2，v3.1.0..v3.3.1 默认 v1）。 */
   qualityCoreVersion?: 'v1' | 'v2';
 }
@@ -100,9 +113,9 @@ interface PreQualifiedStock {
 export function screenStockSwingCandidates(
   db: DatabaseSync | null | undefined,
   asOf: string,
-  options: ScreenStockSwingOptions = {},
+  options: ScreenStockSwingOptions,
 ): StockSwingScreenResult {
-  const policy = options.policy ?? loadApprovedV3Policy({ asOf });
+  const policy = options.policy;
   const qcVersion: 'v1' | 'v2' = options.qualityCoreVersion ?? (policy.quality_core_version === 'v2' ? 'v2' : 'v1');
   const maxCandidates = options.maxCandidates ?? policy.stock_max_positions;
   const priceCapCny = options.priceCapCny ?? policy.stock_price_cap_cny;
