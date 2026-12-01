@@ -214,6 +214,8 @@ test('MIDDAY_BREAK evaluates INVESTABLE HWM drawdown, +2% chase, +2.5% QDII prem
     accountId: 'acc-midday',
     policy: {
       ...loadApprovedV3Policy(),
+      defensive_reservoir_mode: 'CASH_EQUIVALENT',
+      treat_wealth_as_cash_equivalent: true,
       deconcentration_plan_enabled: true,
       l2_preemptive_deconcentration_trigger_drawdown_bps: 1200,
       l2_deconcentration_post_breaker_equity_bps: 0,
