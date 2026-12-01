@@ -13,8 +13,9 @@
 //
 // Usage: node deploy/ashare/verify-common-start.mjs SNAPSHOT OUTPUT.json [PAIR ...]
 import { createHash } from 'node:crypto';
+import { homedir } from 'node:os';
 import { createReadStream, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 const EXPECTED_SHA = 'ac31a9eb0b65c756758e2af6bb97ec718775ae030454fbcadfc5a8d19e234dd1';
