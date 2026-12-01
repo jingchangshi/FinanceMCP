@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { inferBoard } from '../portfolio/rules.js';
+import { inferBoard } from '../utils/securityCode.js';
 import { loadApprovedV3Policy, type ApprovedV3Policy } from '../portfolio/v3Policy.js';
 import { scanMarket } from './analysis.js';
 import { addDays, recentTradeDays } from './ingest.js';
