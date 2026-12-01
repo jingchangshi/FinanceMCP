@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { ashareDataDir, ashareDbPath } from '../ashare/db.js';
-import { PORTFOLIO_RISK_POLICY_DDL } from './riskPolicy.js';
+import { PORTFOLIO_RISK_POLICY_DDL } from './riskPolicySchema.js';
 
 /**
  * 私有账户账本（P2）。与公开市场库物理隔离：默认写入
