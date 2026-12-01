@@ -457,13 +457,14 @@ export function reconcile(snapshot: AccountSnapshot): ReconcileResult {
       expected_cents: computed,
       actual_cents: p.market_value_cents,
       delta_cents: d,
-      detail: `${p.ts_code} ${p.quantity} 份 × ${yuanFromMilli(p.ref_price_milli)} 元 = ${yuan(computed)} 元 vs 截图市值 ${yuan(p.market_value_cents)} 元`,
+      detail: `${p.ts_code} ${p.quantity} 份 × ${yuanFromMilli(p.ref_price_milli)} 元 = ${yuan(computed)} 元 vs 视图市值 ${yuan(p.market_value_cents)} 元`,
     });
   }
 
   const costBasis = positions.reduce((acc, p) => acc + valueCents(p.quantity, p.ref_cost_milli), 0);
   const recomputedPnl = sumMv - costBasis;
   const dPnl = recomputedPnl - totals.unrealized_pnl_cents;
+  const ledgerReconstruction = snapshot.source === 'ledger_reconstruction';
   checks.push({
     id: 'unrealized_pnl_recomputed_vs_stated',
     severity: 'advisory',
@@ -471,13 +472,16 @@ export function reconcile(snapshot: AccountSnapshot): ReconcileResult {
     expected_cents: totals.unrealized_pnl_cents,
     actual_cents: recomputedPnl,
     delta_cents: dPnl,
-    detail: `按 数量×(市价−成本价) 重算浮亏 ${yuan(recomputedPnl)} 元 vs 截图 ${yuan(totals.unrealized_pnl_cents)} 元（成本合计 ${yuan(costBasis)} 元）`,
+    detail: `按 数量×(市价−成本价) 重算浮动盈亏 ${yuan(recomputedPnl)} 元 vs ${ledgerReconstruction ? '账本汇总' : '快照记录'} ${yuan(totals.unrealized_pnl_cents)} 元（成本合计 ${yuan(costBasis)} 元）`,
   });
 
   for (const c of checks) {
     if (c.ok) continue;
     if (c.severity === 'advisory') {
-      reasons.push(`unrealized_pnl_mismatch: ${c.detail}，差 ${yuan(c.delta_cents!)} 元；可能是截图中成本价含费用或口径不同，未做调整`);
+      const basisNote = ledgerReconstruction
+        ? '逐项重算使用舍入至厘的单位成本，账本汇总直接使用累计成本再按分取整；差异仅作提示，不是券商对账结果'
+        : '快照单位成本精度、费用或成本口径可能不同；未做调整';
+      reasons.push(`unrealized_pnl_mismatch: ${c.detail}，差 ${yuan(c.delta_cents!)} 元；${basisNote}`);
     } else {
       reasons.push(`reconcile_failed:${c.id}: ${c.detail}，差 ${yuan(c.delta_cents!)} 元`);
     }

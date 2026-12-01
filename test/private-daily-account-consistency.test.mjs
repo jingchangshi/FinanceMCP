@@ -4,10 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { closeAshareDb, openAshareDb } from '../build/ashare/db.js';
-import { importDemoSnapshot, importSnapshot } from '../build/portfolio/account.js';
+import { importDemoSnapshot, importSnapshot, reconcile } from '../build/portfolio/account.js';
 import { DAILY_BRIEF_SCHEMA, dailyBriefPath, writeDailyBrief } from '../build/portfolio/dailyBrief.js';
 import { openPortfolioDb } from '../build/portfolio/db.js';
-import { importEvents, initBaseline } from '../build/portfolio/ledger.js';
+import { importEvents, initBaseline, setAccountCompleteness } from '../build/portfolio/ledger.js';
 import { runPortfolioResearchTool } from '../build/portfolio/researchTools.js';
 import { runPortfolioTool } from '../build/portfolio/tools.js';
 import { parseTradeCsv } from '../build/portfolio/tradeImport.js';
@@ -67,6 +67,7 @@ function fixture(t, { calendar = true, otherAccount = false } = {}) {
     schema: DAILY_BRIEF_SCHEMA, as_of_trade_date: DATE, account_id: ACCOUNT, account_id_source: 'explicit',
     holdings: [{ ts_code: '159999.SZ', quantity: 100 }],
   });
+  return { portfolioPath, marketPath };
 }
 
 test('default and explicitly dated private summary agree with the brief quantities, without claiming close prices', async t => {
@@ -128,6 +129,46 @@ test('before close, both tools default to the previous closed session and refuse
   assert.equal(unclosed.reason, 'session_not_closed');
   assert.equal(unclosed.summary, null);
   assert.equal(brief({ as_of_trade_date: DATE }).brief_source, 'not_ready');
+});
+
+test('summary distinguishes recorded positions from dated event coverage and calculates reference risk exposure', async t => {
+  const { portfolioPath, marketPath } = fixture(t);
+  const undeclared = await summary({ as_of_trade_date: DATE });
+  assert.equal(undeclared.event_completeness.coverage, 'NOT_DECLARED');
+  assert.equal(undeclared.strategy_risk_exposure.basis, 'reference_values_v3_risk_bucket');
+  assert.equal(undeclared.strategy_risk_exposure.market_value_cents, undeclared.summary.positions[0].market_value_cents);
+  assert.equal(undeclared.strategy_risk_exposure.weight_of_total_assets,
+    undeclared.summary.positions[0].market_value_cents / undeclared.summary.totals.total_assets_cents);
+  assert.deepEqual(undeclared.strategy_risk_exposure.unclassified_theme_codes, ['159999.SZ']);
+  const portfolio = openPortfolioDb(portfolioPath, { marketPath });
+  try {
+    const declare = (asOf, through) => setAccountCompleteness(portfolio, ACCOUNT, {
+      as_of: asOf, reported_events_through: through, unreported_trade_risk: false,
+    }, { confirm: true, recordedBy: 'fixture' });
+    declare(DATE, BASELINE);
+    const stale = await summary({ as_of_trade_date: DATE });
+    assert.equal(stale.as_of_trade_date, DATE);
+    assert.equal(stale.reconstruction.last_event_date, DATE);
+    assert.equal(stale.event_completeness.reported_events_through, BASELINE);
+    assert.equal(stale.event_completeness.coverage, 'NOT_CONFIRMED_THROUGH_REPLAY_DATE');
+    assert.equal(stale.event_completeness.broker_verified, false);
+    declare(DATE, DATE);
+    assert.equal((await summary({ as_of_trade_date: DATE })).event_completeness.coverage, 'CONFIRMED_THROUGH_REPLAY_DATE');
+    assert.equal((await summary({ as_of_trade_date: BASELINE })).event_completeness.coverage, 'DECLARATION_AFTER_REPLAY_DATE');
+  } finally { portfolio.close(); }
+});
+
+test('ledger cost precision discrepancy stays advisory and is not described as a screenshot mismatch', () => {
+  const result = reconcile({
+    source: 'ledger_reconstruction',
+    positions: [{ quantity: 100, ts_code: '159999.SZ', ref_price_milli: 1000, ref_cost_milli: 1000, market_value_cents: 10000 }],
+    totals: { securities_mv_cents: 10000, cash_cents: 0, wealth_cents: 0, total_assets_cents: 10000, unrealized_pnl_cents: -8 },
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.deltas.unrealized_pnl_recomputed_vs_stated_cents, 8);
+  assert.equal(result.checks.at(-1).severity, 'advisory');
+  assert.match(result.reasons.join(' '), /账本汇总.*单位成本/);
+  assert.doesNotMatch(result.reasons.join(' '), /截图/);
 });
 
 test('missing calendar never presents a baseline as the requested trading day', async t => {

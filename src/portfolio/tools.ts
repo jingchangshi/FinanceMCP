@@ -2,7 +2,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import { existsSync } from 'node:fs';
 import { resolveResearchDate } from '../ashare/researchDate.js';
 import { accountSummary, DEMO_SNAPSHOT_ID, reconcile } from './account.js';
-import { settlementCalendarFromDb } from './ledger.js';
+import { readAccountCompleteness, settlementCalendarFromDb } from './ledger.js';
+import { isRiskEquityHolding } from './actionEngine.js';
 import { openPortfolioDb, portfolioDbPath, portfolioEnabled } from './db.js';
 import { buildScenarioQuotes, openMarketCache, type ScenarioMode } from './quotes.js';
 import type { EtfQuoteInput, ScenarioAction, ScenarioEvidence } from './scenario.js';
@@ -76,18 +77,44 @@ function summaryTool(args: Record<string, any>): ToolResult {
       is_current: false,
     } : baseline;
     const check = reconcile(snapshot);
+    const summary = accountSummary(snapshot);
+    const servedDate = unavailable || snapshotDateMismatch ? null : (replayed ? date : accountFields.baseline_as_of_trade_date);
+    const declaration = isDemo ? null : readAccountCompleteness(db, account.account_id);
+    const coverage = !servedDate ? 'REPLAY_UNAVAILABLE'
+      : !declaration ? 'NOT_DECLARED'
+      : declaration.as_of > servedDate ? 'DECLARATION_AFTER_REPLAY_DATE'
+      : declaration.unreported_trade_risk ? 'UNREPORTED_TRADE_RISK'
+      : !declaration.reported_events_through || declaration.reported_events_through < servedDate ? 'NOT_CONFIRMED_THROUGH_REPLAY_DATE'
+      : 'CONFIRMED_THROUGH_REPLAY_DATE';
+    const strategyRiskValue = summary.positions.reduce((value, position) => (
+      value + (isRiskEquityHolding(position.ts_code) ? position.market_value_cents : 0)
+    ), 0);
     return json({
       ...accountFields,
       status: unavailable || snapshotDateMismatch ? 'DATA_INSUFFICIENT' : 'OK',
       reason: snapshotDateMismatch ? 'account_reconstruction_unavailable' : reason,
-      as_of_trade_date: unavailable || snapshotDateMismatch ? null : (replayed ? date : accountFields.baseline_as_of_trade_date),
+      as_of_trade_date: servedDate,
       account_state_basis: replayed ? 'ledger_reconstruction' : 'stored_snapshot',
       cash_basis: replayed ? 'ledger_balance' : 'stored_snapshot',
       wealth_basis: 'stored_snapshot',
       reconstruction: state?.reconstruction ?? null,
+      event_completeness: {
+        coverage,
+        declaration_as_of_trade_date: declaration?.as_of ?? null,
+        reported_events_through: declaration?.reported_events_through ?? null,
+        declared_unreported_trade_risk: declaration?.unreported_trade_risk ?? null,
+        broker_verified: false,
+      },
+      strategy_risk_exposure: {
+        basis: 'reference_values_v3_risk_bucket',
+        market_value_cents: strategyRiskValue,
+        weight_of_total_assets: summary.totals.total_assets_cents > 0
+          ? strategyRiskValue / summary.totals.total_assets_cents : null,
+        unclassified_theme_codes: summary.positions.filter(p => p.theme === 'unknown').map(p => p.ts_code),
+      },
       valuation_basis: replayed ? 'baseline_reference_prices_or_cost' : 'snapshot_reference_prices',
       session: snapshotOnly ? null : session,
-      summary: accountSummary(snapshot),
+      summary,
       reconciliation: args.include_checks === false ? { ok: check.ok, reasons: check.reasons } : check,
       db: portfolioDbPath(),
     });
