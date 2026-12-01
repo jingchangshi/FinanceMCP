@@ -41,18 +41,14 @@ import {
   EVIDENCE_STATUSES, ensureEvidenceSchema, readEvidenceStatusHistory, recordResearchEvidence,
   revokeResearchEvidence, type EvidenceStatus,
 } from './evidence.js';
+import type { PortfolioCliHelpers } from './cliTypes.js';
+
+export type { PortfolioCliHelpers } from './cliTypes.js';
 
 /**
  * 账户子命令。输出到 stdout 的永远是 JSON（与 ashare CLI 一致），进度与错误走 stderr。
  * 所有子命令只读写独立的 portfolio.sqlite，不打开市场库，也不写市场库。
  */
-
-export interface PortfolioCliHelpers {
-  arg(name: string): string | undefined;
-  flag(name: string): boolean;
-  ymd(value: string | undefined, label: string): string;
-  print(value: unknown): void;
-}
 
 export const PORTFOLIO_USAGE = `用法: finance-ashare portfolio-<command> [options]
 

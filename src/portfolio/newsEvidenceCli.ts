@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { importNewsEvidence, listNewsEvidence, newsEvidencePath, openNewsEvidenceDb } from '../ashare/newsEvidence.js';
-import type { PortfolioCliHelpers } from './cli.js';
+import type { PortfolioCliHelpers } from './cliTypes.js';
 
 export const NEWS_EVIDENCE_USAGE = `  news-evidence-import --file INPUT.jsonl --confirm [--db PATH]
   news-evidence-list --date YYYYMMDD --codes CODE[,CODE...] [--db PATH]`;

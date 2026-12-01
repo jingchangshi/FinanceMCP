@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { openPortfolioDb, portfolioDbPath } from './db.js';
 import { resolveAccountId } from './accounts.js';
 import { APPROVED_ON, buildPortfolioRiskState, loadActiveRiskPolicy, recordRiskPolicy } from './riskPolicy.js';
-import type { PortfolioCliHelpers } from './cli.js';
+import type { PortfolioCliHelpers } from './cliTypes.js';
 
 export const RISK_POLICY_USAGE = `  portfolio-risk-policy-set --account ID --source TEXT [--approved-on YYYYMMDD] --confirm [--db PATH]
                                                        记录用户已批准的组合回撤政策（10/15/20%，仅限本地管理员；无 MCP 写工具）
