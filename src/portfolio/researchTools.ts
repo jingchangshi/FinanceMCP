@@ -4,7 +4,7 @@ import { ashareDbPath, getAshareDb } from '../ashare/db.js';
 import { resolveAccountId, resolveAccountSnapshot } from './accounts.js';
 import { openPortfolioDb, portfolioDbPath, portfolioEnabled } from './db.js';
 import { buildDailyReport } from './dailyReport.js';
-import { describeBriefReadiness } from './briefReadiness.js';
+import { briefNeedsRiskEvidenceRefresh, describeBriefReadiness } from './briefReadiness.js';
 import { DAILY_BRIEF_SCHEMA, dailyBriefPath, latestDailyBriefDate, readDailyBrief } from './dailyBrief.js';
 import { buildBenchmarkComparison } from './benchmarks.js';
 import { screenEtfCandidates } from '../ashare/etfUniverse.js';
@@ -88,13 +88,16 @@ export function runPortfolioResearchTool(name: string, args: Record<string, any>
           if (brief && brief.as_of_trade_date === asOf) {
             // The file is keyed by date, not by account. Never relabel it or
             // return another account's holdings, even if the caller is authorized.
-            if (brief.account_id === account.account_id) {
+            if (brief.account_id !== account.account_id) {
+              reason = 'daily_brief_account_mismatch';
+            } else if (briefNeedsRiskEvidenceRefresh(brief)) {
+              reason = 'daily_brief_risk_evidence_refresh_required';
+            } else {
               return json({
                 ...brief, brief_source: 'cached', cache_path: path, account_id_source: account.source, session,
                 execution_readiness: describeBriefReadiness({ db, market, accountId: account.account_id, tradeDate: asOf, brief }),
               });
             }
-            reason = 'daily_brief_account_mismatch';
           }
         }
         // 缓存未命中时才查询最新日期；report 表在市场库，不在账户库。任何查询失败都必须
@@ -120,8 +123,10 @@ export function runPortfolioResearchTool(name: string, args: Record<string, any>
           latest_cached_date: latestCached,
           latest_report_date: latestReport,
           message_zh: reason === 'daily_brief_account_mismatch'
-            ? '指定日期的简报缓存未通过账户归属核验；不会返回其持仓或执行清单。'
-            : `${asOf ?? '目标日'} 的简报当前不可用。最新缓存：${latestCached ?? '无'}；最新市场报告：${latestReport ?? '无'}。请核对交易日和流水线状态后重试；本工具不会重算。`,
+            ? '指定日期的简报缓存未通过账户归属核验。'
+            : reason === 'daily_brief_risk_evidence_refresh_required'
+              ? '指定日期的简报须重新生成以核验高水位口径。'
+              : `${asOf ?? '目标日'} 的简报当前不可用。最新缓存：${latestCached ?? '无'}；最新市场报告：${latestReport ?? '无'}。请核对交易日和流水线状态后重试；本工具不会重算。`,
         });
       } finally { db.close(); }
     }

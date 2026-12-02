@@ -286,6 +286,7 @@ test('RC-5: fvoChanged fires for a same-day newly created FVO and stays idempote
     assert.equal(policy.fvo_enabled, true);
 
     // 基线：无 FVO、波段与风格未变、空仓无漂移 => 不对齐。
+    initBaseline(pdb, 'real-main', { asOf: day1, cashCents: 10_000_000 });
     const baseline = runEngine(pdb, policy, day1);
     assert.equal(baseline.align_summary?.align_due, false, '基线不应因 FVO 之外的原因触发对齐');
     syncAccountV3State(pdb, baseline);

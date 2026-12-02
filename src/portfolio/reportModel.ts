@@ -60,8 +60,10 @@ export function buildInvestorReportModel(input: {
   marketAsOf: string | null;
   hotspotAsOf?: string | null;
 }): InvestorReportModel {
+  const cockpit = input.portfolio?.v3_cockpit ?? null;
+  const riskAnchorUnverified = cockpit?.router?.risk_anchor_status === 'UNVERIFIED';
   const decision = input.portfolio?.decision_comparison ?? null;
-  const plans: any[] = decision?.decision_plans ?? [];
+  const plans: any[] = riskAnchorUnverified ? [] : decision?.decision_plans ?? [];
   const preferred = plans.find(plan => plan.role === 'PREFERRED') ?? null;
   const backup = plans.find(plan => plan.role === 'BACKUP') ?? null;
   const holdings: any[] = input.portfolio?.holdings ?? [];
@@ -71,15 +73,13 @@ export function buildInvestorReportModel(input: {
   const userCheckedAt = input.verification?.last_user_reconciled_at ?? null;
   const marketLines: string[] = Array.isArray(input.portfolio?.market_judgement?.judgement)
     ? input.portfolio.market_judgement.judgement.map(String) : [];
-  const cockpit = input.portfolio?.v3_cockpit ?? null;
   const v3Action = (input.portfolio?.actionable && Array.isArray(input.portfolio?.first_section?.actions))
     ? input.portfolio.first_section.actions[0] ?? null
     : null;
-  const gatePassed = input.portfolio?.gate?.satisfied === true;
 
   let conclusion: string;
-  if (cockpit?.router?.risk_anchor_status === 'UNVERIFIED') {
-    conclusion = '高水位口径待核验。本期策略分析仅供参考，不确认新熔断、解除旧锁或可执行委托。';
+  if (riskAnchorUnverified) {
+    conclusion = `高水位口径待核验。${cockpit.router.circuit_breaker_status === 'L2_LOCKED' ? '原有二级熔断锁定继续保留。' : ''}本期策略分析仅供参考，不确认新熔断、解除旧锁或可执行委托。`;
   } else if (cockpit && v3Action) {
     const legDesc = Array.isArray(v3Action.legs)
       ? v3Action.legs
@@ -139,10 +139,12 @@ export function buildInvestorReportModel(input: {
     return `${label}：${row?.status ?? '收益不可得'}`;
   });
 
-  const nextConditions = [
-    ...(input.portfolio?.first_section?.observation_triggers ?? []),
-    ...(decision?.decision_plans ?? []).flatMap((plan: any) => plan.role === 'PREFERRED' ? (plan.conditions ?? []) : []),
-  ].map(String);
+  const nextConditions = riskAnchorUnverified
+    ? ['核验历史高水位口径后重算。']
+    : [
+        ...(input.portfolio?.first_section?.observation_triggers ?? []),
+        ...plans.flatMap(plan => plan.role === 'PREFERRED' ? (plan.conditions ?? []) : []),
+      ].map(String);
 
   const missing: string[] = [];
   if (!verified) missing.push('券商实际对账（用户完整性声明不等于券商对账）');

@@ -797,7 +797,9 @@ function renderSectionA(r: DailyReportResult, view: RenderView): string {
   const accountOf = (withTrend: boolean): string =>
     `总资产 ${yuan(view.total)} 元（${monthDay(r.as_of_trade_date)}收盘重估），`
     + `${focusBits.join('，')}${withTrend && trendClause ? `，${trendClause}` : ''}。`;
-  const action = r.status === 'DATA_INSUFFICIENT'
+  const action = r.v3_cockpit?.router.risk_anchor_status === 'UNVERIFIED'
+    ? '高水位口径待核验，不确认本期调仓结论。'
+    : r.status === 'DATA_INSUFFICIENT'
     ? '数据补齐前不给交易结论。'
     : r.actionable && r.first_section.count > 0
       ? `给出 ${r.first_section.count} 项下一交易日动作，须你确认后手动执行。`
@@ -831,7 +833,9 @@ function renderSectionA(r: DailyReportResult, view: RenderView): string {
 function renderSectionB(r: DailyReportResult): string {
   const items: string[] = [];
   const c = r.v3_cockpit;
-  if (r.status === 'DATA_INSUFFICIENT') {
+  if (c?.router.risk_anchor_status === 'UNVERIFIED') {
+    items.push('【风控数据待核验】不能据此确认回撤状态或给出可执行委托；不表示零调仓。');
+  } else if (r.status === 'DATA_INSUFFICIENT') {
     items.push('【需要核实的事实】当日市场数据未就绪；补齐收盘数据后重跑本期研究，期间不沿用旧数据下结论。');
   } else if (r.actionable && r.first_section.actions.length > 0) {
     for (const action of r.first_section.actions.slice(0, 2)) {
@@ -841,9 +845,7 @@ function renderSectionB(r: DailyReportResult): string {
         .join('；');
       items.push(`【可考虑的交易决策】${zh(action.title)}（${legText}）：${action.reasons.slice(0, 2).map(zh).join('；')}。`);
     }
-  } else if (c?.router.risk_anchor_status === 'UNVERIFIED') {
-    items.push('【风控数据待核验】不能据此确认回撤状态或给出可执行委托；不表示零调仓。');
-  } else if (c) {
+  } else if (c?.deconcentration) {
     const dec = c.deconcentration;
     if (!dec.plan_present || dec.plan_status === 'CANCELLED') {
       items.push(
@@ -956,8 +958,12 @@ function renderSectionD(r: DailyReportResult, view: RenderView): string {
   const lines: string[] = [];
   if (r.v3_cockpit) {
     const mr = r.v3_cockpit.market_regime;
+    const allocation = r.v3_cockpit.router.risk_anchor_status !== 'UNVERIFIED'
+      && mr.target_equity_pct !== undefined && mr.defensive_cash_pct !== undefined
+      ? `（目标权益上限 ${mr.target_equity_pct.toFixed(0)}%、防御现金下限 ${mr.defensive_cash_pct.toFixed(0)}%）`
+      : '';
     lines.push(
-      `- **双锚攻防档位与风格信号**：${mr.regime_label_zh}（目标权益上限 ${mr.target_equity_pct.toFixed(0)}%、防御现金下限 ${mr.defensive_cash_pct.toFixed(0)}%），风格判断「${mr.style_label_zh}」`
+      `- **双锚攻防档位与风格信号**：${mr.regime_label_zh}${allocation}，风格判断「${mr.style_label_zh}」`
       + `${mr.style_spread_20d_pp !== null ? `（20 日大小盘剪刀差 ${mr.style_spread_20d_pp >= 0 ? '+' : ''}${mr.style_spread_20d_pp.toFixed(2)} 个百分点）` : ''}。`,
     );
   }
@@ -1177,9 +1183,11 @@ function renderSectionF(r: DailyReportResult, view: RenderView, annotations: Ann
       : '6. **债券、货币等防御工具**：本期没有完整资格的债券/货币类候选，无法量化资金门槛；防御配置的现实路径是卖出部分持仓换取。');
   }
   lines.push('');
-  lines.push('**结论**：没有可靠优势支持换仓或新增交易；唯一有数据支撑的比较是"集中度 vs 反弹参与度"，它属于风险管理决策，依据是你的风险政策，而不是新的行情信息。');
-  if (r.v3_cockpit) {
-    const c = r.v3_cockpit;
+  lines.push(r.v3_cockpit?.router.risk_anchor_status === 'UNVERIFIED'
+    ? '**结论**：以上比较只作研究参考；高水位口径待核验，不能据此确认本期调仓。'
+    : '**结论**：没有可靠优势支持换仓或新增交易；唯一有数据支撑的比较是"集中度 vs 反弹参与度"，它属于风险管理决策，依据是你的风险政策，而不是新的行情信息。');
+  const c = r.v3_cockpit;
+  if (c && c.router.risk_anchor_status !== 'UNVERIFIED' && c.deconcentration) {
     const deconcCancelled = !c.deconcentration.plan_present || c.deconcentration.plan_status === 'CANCELLED';
     const execCnt = c.deconcentration.tranches.filter(t => t.status === 'EXECUTED').length;
     const totalCnt = c.deconcentration.tranches.length || 4;
@@ -1257,7 +1265,9 @@ function renderSectionG(r: DailyReportResult, view: RenderView): string {
   if (view.reduceStressCents !== null) {
     lines.push(`- **降低风险改善什么**：若把聚焦持仓的权重降下来（同一压力假设），压力损失可降到约 ${yuan(Math.abs(view.reduceStressCents))} 元，权益占比降到约 ${view.reduceEquityWeight?.toFixed(2) ?? '—'}%；代价是失去对应的反弹参与度——按 ${weightPct(focus?.weight ?? null)} 权重，放弃该 ETF 反弹的约 ${focus ? (focus.weight * 100).toFixed(0) : '—'}%。`);
   }
-  if (view.warning) {
+  if (view.warning?.level === 'UNKNOWN') {
+    lines.push('- **风险政策预警**：观察窗口回撤数据不足，不能判定是否触发。');
+  } else if (view.warning) {
     if (view.warning.triggered) {
       const review = r.portfolio_risk?.policy?.tiers?.find?.((tier: any) => tier?.level === view.warning!.level)?.review ?? '复核仓位与风险来源';
       lines.push(`- **风险政策预警**：已触发（${view.warning.level} 档，${r.portfolio_risk?.warning?.required_review ?? review}）——预警只触发研究复核，不自动减仓或清仓，实际交易由你手动决定。`);
@@ -1285,6 +1295,9 @@ function renderSectionG(r: DailyReportResult, view: RenderView): string {
 /** H. 接下来验证什么：≤3 项，具体、可验证、有期限或事件条件。 */
 function renderSectionH(r: DailyReportResult): string {
   const items: string[] = [];
+  if (r.v3_cockpit?.router.risk_anchor_status === 'UNVERIFIED') {
+    items.push('核验历史高水位口径后重算，核验前不得据此判断新熔断或解除旧锁。');
+  }
   const watch = [...r.holdings].sort((a, b) => b.weight - a.weight)
     .map(holding => ({ holding, condition: holding.research.conditions.find(cond => cond.stance === 'WATCH')?.when?.[0] }))
     .find(row => row.condition);
@@ -1397,6 +1410,8 @@ function buildTechnicalSections(
   annotationIndex: AnnotationIndex = new Map(),
   annotationAudit: AnnotationAudit | null = null,
 ): Record<string, unknown> {
+  const router = r.v3_cockpit?.router;
+  const riskKnown = router && router.risk_anchor_status !== 'UNVERIFIED';
   const statusFields: Record<string, unknown> = {};
   collectStatusFields(r, '', statusFields);
   const options = r.decision_comparison.options ?? [];
@@ -1495,25 +1510,27 @@ function buildTechnicalSections(
       to_principal_gap_cents: r.v3_cockpit.principal.to_principal_gap_cents,
       to_principal_gap_abs_cents: Math.abs(r.v3_cockpit.principal.to_principal_gap_cents),
       to_principal_return_needed_pct: r.v3_cockpit.principal.to_principal_return_needed_pct,
-      hwm_nav_cents: r.v3_cockpit.router.hwm_nav_cents,
-      work_hwm_nav_cents: r.v3_cockpit.router.work_hwm_nav_cents ?? null,
-      work_hwm_drawdown_pct: r.v3_cockpit.router.work_hwm_drawdown_pct ?? null,
-      drawdown_equity_cap_pct: r.v3_cockpit.router.drawdown_equity_cap_bps != null
-        ? r.v3_cockpit.router.drawdown_equity_cap_bps / 100
-        : null,
+      ...(riskKnown ? {
+        hwm_nav_cents: router.hwm_nav_cents,
+        work_hwm_nav_cents: router.work_hwm_nav_cents ?? null,
+        work_hwm_drawdown_pct: router.work_hwm_drawdown_pct ?? null,
+        drawdown_equity_cap_pct: router.drawdown_equity_cap_bps != null ? router.drawdown_equity_cap_bps / 100 : null,
+        lifeline_nav_cents: router.lifeline_nav_cents,
+        lifeline_buffer_pct: router.lifeline_buffer_pct,
+        hwm_drawdown_pct: router.hwm_drawdown_pct,
+        target_equity_pct: r.v3_cockpit.market_regime.target_equity_pct,
+        defensive_cash_pct: r.v3_cockpit.market_regime.defensive_cash_pct,
+      } : {}),
       pct_above_ma20_pct: r.v3_cockpit.market_regime.pct_above_ma20 != null
         ? Math.round(r.v3_cockpit.market_regime.pct_above_ma20 * 1000) / 10
         : null,
-      lifeline_nav_cents: r.v3_cockpit.router.lifeline_nav_cents,
-      lifeline_buffer_pct: r.v3_cockpit.router.lifeline_buffer_pct,
-      hwm_drawdown_pct: r.v3_cockpit.router.hwm_drawdown_pct,
-      target_equity_pct: r.v3_cockpit.market_regime.target_equity_pct,
-      defensive_cash_pct: r.v3_cockpit.market_regime.defensive_cash_pct,
       style_spread_20d_pp: r.v3_cockpit.market_regime.style_spread_20d_pp,
-      rebound_trigger_cny: r.v3_cockpit.deconcentration.rebound_trigger_cny,
-      support_floor_cny: r.v3_cockpit.deconcentration.support_floor_cny,
-      ma60_protect_cny: r.v3_cockpit.deconcentration.ma60_protect_cny,
-      downside_protect_cny: r.v3_cockpit.deconcentration.downside_protect_cny,
+      ...(r.v3_cockpit.deconcentration ? {
+        rebound_trigger_cny: r.v3_cockpit.deconcentration.rebound_trigger_cny,
+        support_floor_cny: r.v3_cockpit.deconcentration.support_floor_cny,
+        ma60_protect_cny: r.v3_cockpit.deconcentration.ma60_protect_cny,
+        downside_protect_cny: r.v3_cockpit.deconcentration.downside_protect_cny,
+      } : {}),
       l2_trigger_drawdown_pct: r.v3_cockpit.router.l2_trigger_drawdown_bps / 100,
       post_breaker_equity_pct: r.v3_cockpit.router.post_breaker_equity_bps / 100,
       rule_constants_pct: [18, 1.3, 12, 10, 0, 15, 8, -8, 2.5, 2, 0.5, 3, 30, 13.5, 11, 50, 25, 40, 20, 60],
@@ -1553,13 +1570,13 @@ function buildTechnicalSections(
         amount20_yi: c.amount20_yi,
         circ_mv_yi: c.circ_mv_yi,
       })),
-      align_summary_numbers: r.v3_cockpit.align_summary
+      ...(riskKnown ? { align_summary_numbers: r.v3_cockpit.align_summary
         ? {
             target_equity_cap_pct: r.v3_cockpit.align_summary.target_equity_cap_bps / 100,
             post_action_risk_equity_pct: r.v3_cockpit.align_summary.post_action_risk_equity_bps / 100,
             chassis_target_count: r.v3_cockpit.align_summary.chassis_target_count,
           }
-        : null,
+        : null } : {}),
     } : null,
   };
   return {

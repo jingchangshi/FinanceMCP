@@ -169,6 +169,9 @@ CREATE TABLE IF NOT EXISTS account_risk_anchor (
   hwm_nav_scope TEXT NOT NULL DEFAULT 'TOTAL',
   work_hwm_nav_cents INTEGER,
   work_hwm_date TEXT,
+  work_hwm_applied_same_day_flow_cents INTEGER,
+  hwm_basis_version TEXT,
+  hwm_prior_event_fingerprint TEXT,
   ramp_until_trade_date TEXT,
   circuit_breaker_status TEXT NOT NULL DEFAULT 'NORMAL',
   locked_until_trade_date TEXT,
@@ -283,6 +286,15 @@ export function ensurePortfolioV3Schema(db: DatabaseSync): void {
   }
   if (!anchorCols.has('ramp_until_trade_date')) {
     db.exec('ALTER TABLE account_risk_anchor ADD COLUMN ramp_until_trade_date TEXT;');
+  }
+  if (!anchorCols.has('work_hwm_applied_same_day_flow_cents')) {
+    db.exec('ALTER TABLE account_risk_anchor ADD COLUMN work_hwm_applied_same_day_flow_cents INTEGER;');
+  }
+  if (!anchorCols.has('hwm_basis_version')) {
+    db.exec('ALTER TABLE account_risk_anchor ADD COLUMN hwm_basis_version TEXT;');
+  }
+  if (!anchorCols.has('hwm_prior_event_fingerprint')) {
+    db.exec('ALTER TABLE account_risk_anchor ADD COLUMN hwm_prior_event_fingerprint TEXT;');
   }
   const cols = new Set(
     (db.prepare('PRAGMA table_info(deconcentration_plan)').all() as Array<{ name?: string }>)

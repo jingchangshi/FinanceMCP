@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -75,9 +76,11 @@ function setupFixture(t) {
     INSERT INTO account_risk_anchor (
       account_id, initial_principal_cents, hwm_nav_cents, hwm_date,
       hwm_flows_applied_through, hwm_applied_same_day_flow_cents, hwm_nav_scope,
+      work_hwm_nav_cents, work_hwm_date, work_hwm_applied_same_day_flow_cents, hwm_basis_version, hwm_prior_event_fingerprint,
       circuit_breaker_status, locked_until_trade_date, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run('acc-midday', 10_000_000, 6_000_000, '20261125', null, 0, 'INVESTABLE', 'NORMAL', null, '20261125');
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run('acc-midday', 10_000_000, 6_000_000, '20261125', '20261125', 0, 'INVESTABLE',
+    6_000_000, '20261125', 0, 'v1-investable-with-wealth', createHash('sha256').update('[[],[]]').digest('hex'), 'NORMAL', null, '20261125');
 
   portfolioDb.prepare(`
     INSERT INTO deconcentration_plan (
@@ -331,8 +334,8 @@ function reshapeToTianTianBao(portfolioDb) {
   ).run(10_000, 1_000, 1_000, 1_000_000, 'snap-1', '600001.SH');
   portfolioDb.prepare('UPDATE account_baseline SET cash_cents = ? WHERE account_id = ?').run(400_000, 'acc-midday');
   portfolioDb.prepare(
-    'UPDATE account_risk_anchor SET initial_principal_cents = ?, hwm_nav_cents = ?, hwm_date = ? WHERE account_id = ?',
-  ).run(10_000_000, 10_000_000, '20261125', 'acc-midday');
+    'UPDATE account_risk_anchor SET initial_principal_cents = ?, hwm_nav_cents = ?, work_hwm_nav_cents = ? WHERE account_id = ?',
+  ).run(10_000_000, 10_000_000, 10_000_000, 'acc-midday');
   portfolioDb.prepare(
     'UPDATE position_stop_tracker SET entry_price_milli = ?, initial_stop_milli = ?, current_stop_milli = ? WHERE account_id = ? AND ts_code = ?',
   ).run(1_000, 920, 920, 'acc-midday', '600001.SH');
@@ -558,6 +561,7 @@ function writePlanBrief(briefDir, actions, {
   accountId = 'acc-midday',
   status = 'ACTIONABLE',
   actionable = true,
+  router,
 } = {}) {
   writeDailyBrief(join(briefDir, `${date}.json`), {
     schema: DAILY_BRIEF_SCHEMA,
@@ -580,6 +584,7 @@ function writePlanBrief(briefDir, actions, {
       : {}),
     ...(executionPlan ? { execution_plan: { count: actions.length, actions } } : {}),
     v3_cockpit: {
+      router,
       market_regime: { regime: 'DEFENSIVE', regime_label_zh: '空头防守档' },
       cross_border_monitor: [],
       stock_swing_candidates: [],
@@ -694,7 +699,8 @@ test('C-02 midday reports an unverified legacy work peak as unavailable without 
   portfolioDb.exec(`
     UPDATE account_risk_anchor SET hwm_nav_cents = 2000000, hwm_date = '20261125',
       work_hwm_nav_cents = 4000000, work_hwm_date = '20261125',
-      hwm_flows_applied_through = '20261125', circuit_breaker_status = 'L2_LOCKED',
+      hwm_flows_applied_through = '20261125', hwm_basis_version = NULL,
+      work_hwm_applied_same_day_flow_cents = NULL, circuit_breaker_status = 'L2_LOCKED',
       locked_until_trade_date = '20261130', updated_at = '20261126' WHERE account_id = 'acc-midday';
   `);
   const readAnchor = () => portfolioDb.prepare('SELECT * FROM account_risk_anchor WHERE account_id = ?').get('acc-midday');
@@ -712,6 +718,25 @@ test('C-02 midday reports an unverified legacy work peak as unavailable without 
     assert.equal(res.live_account[field], null, field);
   }
   assert.deepEqual(readAnchor(), before);
+});
+
+test('midday drops stale signed caches and blocks current signed candidates without account evidence', async t => {
+  const fixture = setupFixture(t);
+  const action = buyAction('SIGNED', '510300.SH', 1000, 4000);
+  const run = () => runMidday({ ...fixture, quotes: completeFixtureQuotes({ stockPrice: 9 }) });
+  const router = { policy_version: 'v3.4.1', hwm_nav_cents: 6_000_000 };
+  writePlanBrief(fixture.briefDir, [action], { router });
+  const stale = await run();
+  assert.equal(stale.latest_brief_date, null);
+  assert.deepEqual(stale.planned_actions_check, []);
+
+  writePlanBrief(fixture.briefDir, [action], { router: { ...router, risk_evidence_version: 1, risk_anchor_status: 'VERIFIED' } });
+  const blocked = await run();
+  assert.equal(blocked.execution_readiness.state, 'BLOCKED');
+  assert.equal(blocked.execution_readiness.can_present_as_executable, false);
+  assert.equal(blocked.planned_actions_check[0].legs[0].execution_check, 'ACCOUNT_EVIDENCE_BLOCKED');
+  assert.ok(blocked.holdings_check.some(row => row.intraday_flags.includes('STOP_BREACHED_INTRADAY_WATCH_CLOSE')));
+  assert.ok(blocked.afternoon_checklist_zh.every(line => !line.includes('按规则执行止损')));
 });
 
 test('uses only the previous open session brief for this account and execution date', async t => {

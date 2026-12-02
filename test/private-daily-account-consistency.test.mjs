@@ -120,6 +120,26 @@ test('brief refuses a cache file owned by another configured account or with no 
   assert.equal(brief({ account_id: ACCOUNT }).reason, 'daily_brief_account_mismatch');
 });
 
+test('private brief requires regeneration of a signed v3.4.1 cache without peak provenance', t => {
+  fixture(t);
+  const cached = {
+    schema: DAILY_BRIEF_SCHEMA, as_of_trade_date: DATE, account_id: ACCOUNT, status: 'ACTIONABLE', actionable: true,
+    execution_plan: { count: 1, actions: [{ legs: [{ side: 'BUY', executable: true }] }] },
+    v3_cockpit: { policy_release: { version: 'v3.4.1' }, router: { hwm_nav_cents: 200000 } },
+  };
+  for (const risk_anchor_status of [undefined, 'UNVERIFIED']) {
+    cached.v3_cockpit.router.risk_anchor_status = risk_anchor_status;
+    writeDailyBrief(dailyBriefPath(DATE), cached);
+    const result = brief({});
+    assert.equal(result.brief_source, 'not_ready');
+    assert.equal(result.reason, 'daily_brief_risk_evidence_refresh_required');
+    assert.equal(result.actionable, false);
+    assert.equal(result.v3_cockpit, undefined);
+    assert.equal(result.execution_plan, undefined);
+    assert.equal(result.execution_readiness.can_present_as_executable, false);
+  }
+});
+
 test('before close, both tools default to the previous closed session and refuse explicitly requested unclosed data', async t => {
   fixture(t);
   t.mock.timers.setTime(new Date('2026-10-19T06:59:00Z').getTime());

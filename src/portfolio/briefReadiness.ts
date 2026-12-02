@@ -59,6 +59,14 @@ const shanghaiDateFormat = new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
 });
 
+export function briefNeedsRiskEvidenceRefresh(brief: Record<string, unknown>): boolean {
+  const cockpit = record(brief.v3_cockpit);
+  const router = record(cockpit?.router);
+  const signedV341 = record(cockpit?.policy_release)?.version === 'v3.4.1' || router?.policy_version === 'v3.4.1';
+  return signedV341 && (router?.risk_evidence_version !== 1
+    || (router.risk_anchor_status !== 'VERIFIED' && router.risk_anchor_status !== 'UNVERIFIED'));
+}
+
 /** MCP presentation only: do not persist these fields or send them through prospective ingest. */
 export function describeBriefReadiness(options: {
   db: DatabaseSync;

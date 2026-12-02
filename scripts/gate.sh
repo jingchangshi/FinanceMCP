@@ -58,6 +58,8 @@ node scripts/check-secrets.mjs --tracked
       test/v3-policy-admission.test.mjs \
       test/v331-execution-architecture.test.mjs \
       test/v340-data-fvo-pit.test.mjs \
+      test/v3-hwm-cashflow.test.mjs \
+      test/v3-report-actions.test.mjs \
       test/midday-check.test.mjs \
       test/private-daily-account-consistency.test.mjs \
       test/quality-core-v2-age.test.mjs

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
   REGIME_TARGET_EQUITY_BPS,
@@ -12,7 +13,7 @@ import {
   type EvaluatedFvoState,
   type ForwardViewOverlayRow,
 } from './forwardViewOverlay.js';
-import { buildNavSeries, readBaseline } from './ledger.js';
+import { buildNavSeries, loadReplayEvents, readBaseline, type EventRow } from './ledger.js';
 import { buildLedgerPriceTable } from './riskPolicy.js';
 import {
   gradualDrawdownBuffers,
@@ -47,6 +48,9 @@ export interface PersistedRiskAnchor {
   hwm_nav_scope: 'INVESTABLE' | 'TOTAL' | null;
   work_hwm_nav_cents?: number | null;
   work_hwm_date?: string | null;
+  work_hwm_applied_same_day_flow_cents?: number | null;
+  hwm_basis_version?: string | null;
+  hwm_prior_event_fingerprint?: string | null;
   ramp_until_trade_date?: string | null;
   circuit_breaker_status: CircuitBreakerStatus;
   locked_until_trade_date: string | null;
@@ -80,6 +84,9 @@ export interface StrategyRouterResult {
   risk_anchor_unverified?: boolean;
   /** Persistence uses the original work peak, never its comparison-date equivalent. */
   work_hwm_original_nav_cents?: number;
+  work_hwm_applied_same_day_flow_cents?: number;
+  hwm_basis_version?: string;
+  hwm_prior_event_fingerprint?: string;
   anchor_snapshot: {
     initial_principal_cents: number;
     /** 展示口径 NAV（默认含理财 wealth），用于本金盈亏/回本展示。 */
@@ -246,6 +253,9 @@ export function readRiskAnchor(
        ${flowCols ? 'hwm_flows_applied_through, hwm_applied_same_day_flow_cents' : 'NULL AS hwm_flows_applied_through, 0 AS hwm_applied_same_day_flow_cents'},
        ${scopeCol ? 'hwm_nav_scope' : "'TOTAL' AS hwm_nav_scope"},
        ${workCols ? 'work_hwm_nav_cents, work_hwm_date, ramp_until_trade_date' : 'NULL AS work_hwm_nav_cents, NULL AS work_hwm_date, NULL AS ramp_until_trade_date'},
+       ${cols.has('work_hwm_applied_same_day_flow_cents') ? 'work_hwm_applied_same_day_flow_cents' : 'NULL AS work_hwm_applied_same_day_flow_cents'},
+       ${cols.has('hwm_basis_version') ? 'hwm_basis_version' : 'NULL AS hwm_basis_version'},
+       ${cols.has('hwm_prior_event_fingerprint') ? 'hwm_prior_event_fingerprint' : 'NULL AS hwm_prior_event_fingerprint'},
        circuit_breaker_status, locked_until_trade_date, updated_at
      FROM account_risk_anchor WHERE account_id = ?`,
   ).get(accountId) as PersistedRiskAnchor | undefined;
@@ -280,7 +290,9 @@ function readUnitSharePair(
     const baseline = readBaseline(portfolioDb, accountId);
     if (!baseline || baseline.as_of > fromDate) return null;
     const prices = buildLedgerPriceTable(portfolioDb, marketDb ?? null, accountId, baseline.as_of, toDate);
-    const series = buildNavSeries(portfolioDb, accountId, { from: baseline.as_of, to: toDate, prices, includeBaselineWealth });
+    const series = buildNavSeries(portfolioDb, accountId, {
+      from: baseline.as_of, to: toDate, prices, includeBaselineWealth, valuationDates: [fromDate], startUnitsWhenFunded: includeBaselineWealth,
+    });
     if (includeBaselineWealth && series.points.some(point => point.external_flow_cents !== 0 && point.confidence !== 'exact')) return null;
     const fromPoint = series.points.find(point => point.date === fromDate);
     const toPoint = series.points.find(point => point.date === toDate);
@@ -294,30 +306,25 @@ function readUnitSharePair(
   }
 }
 
-/**
- * 读取目标交易日当天的未撤销外部净现金流（分）。仅用于锚点日与目标日相同、无法单位化的
- * 同日场景：用扣流前 NAV 比较，避免当日入/出金触发假熔断。
- */
-function readSameDayNetExternalFlowCents(
-  portfolioDb: DatabaseSync | null | undefined,
-  accountId: string,
-  day: string,
-): number {
-  if (!portfolioDb || !portfolioTableExists(portfolioDb, 'account_event')) return 0;
-  try {
-    const row = portfolioDb.prepare(`
-      SELECT COALESCE(SUM(cash_delta_cents), 0) AS net
-      FROM account_event
-      WHERE account_id = ?
-        AND event_type IN ('CASH_DEPOSIT', 'CASH_WITHDRAW')
-        AND reversed_by IS NULL
-        AND occurred_on = ?
-    `).get(accountId, day) as { net?: number } | undefined;
-    const net = Number(row?.net ?? 0);
-    return Number.isSafeInteger(net) ? net : 0;
-  } catch {
-    return 0;
+function loadRiskEvents(db: DatabaseSync | null | undefined, accountId: string, to: string): EventRow[] {
+  if (!db || !portfolioTableExists(db, 'account_event')) return [];
+  return loadReplayEvents(db, accountId, readBaseline(db, accountId)?.as_of ?? '', to);
+}
+
+/** Match ledger replay: a reversal offsets its target on the reversal date. */
+function externalFlows(events: EventRow[]): Map<string, number> {
+  const flows = new Map<string, number>();
+  const effects = new Map<string, number>();
+  for (const event of events) {
+    if (event.event_type === 'CASH_DEPOSIT' || event.event_type === 'CASH_WITHDRAW') {
+      effects.set(event.event_id, event.cash_delta_cents);
+    }
+    const delta = event.event_type === 'REVERSE'
+      ? -(effects.get(event.reverses_event_id!) ?? 0)
+      : effects.get(event.event_id) ?? 0;
+    if (delta !== 0) flows.set(event.occurred_on, (flows.get(event.occurred_on) ?? 0) + delta);
   }
+  return flows;
 }
 
 /**
@@ -398,20 +405,21 @@ function evaluateHwm(
   input: EvaluateStrategyRouterInput,
   existing: PersistedRiskAnchor | null,
   includeBaselineWealth: boolean,
+  prospective: boolean,
+  sameDayFlowCents: number,
 ): HwmEvaluation {
   const currentNav = input.currentNavCents;
   const currentTotal = input.displayNavCents ?? input.currentNavCents;
 
   if (!existing) {
-    const sameDayFlow = readSameDayNetExternalFlowCents(input.portfolioDb, input.accountId, input.asOf);
-    const initial = Math.max(input.fallbackBaselineNavCents ?? currentNav, currentNav);
+    const initial = prospective ? currentNav : Math.max(input.fallbackBaselineNavCents ?? currentNav, currentNav);
     return {
       effectiveHwmCents: initial,
       originalHwmCents: initial,
       effectiveHwmDate: input.asOf,
       comparisonNavCents: currentNav,
       flowsAppliedThrough: input.asOf,
-      appliedSameDayFlowCents: sameDayFlow,
+      appliedSameDayFlowCents: sameDayFlowCents,
       hwmScope: 'INVESTABLE',
       unitNavRatio: null,
       basis: 'RAW_NAV',
@@ -432,7 +440,6 @@ function evaluateHwm(
   // ---- 无峰日可投资证据：保留 TOTAL 口径，按总资产原始峰比较；只允许同日流水的真实重基。
   if (legacyFallback) {
     if (existing.hwm_date === input.asOf) {
-      const sameDayFlowCents = readSameDayNetExternalFlowCents(input.portfolioDb, input.accountId, input.asOf);
       const appliedAtAnchorCents = existing.hwm_flows_applied_through === input.asOf
         ? existing.hwm_applied_same_day_flow_cents
         : 0;
@@ -491,14 +498,13 @@ function evaluateHwm(
   if (shares && baseHwmCents > 0) {
     const ratio = (currentNav / baseHwmCents) * (shares.from_units / shares.to_units);
     if (input.asOf >= existing.hwm_date && ratio > 1 + 1e-6) {
-      const sameDayFlow = readSameDayNetExternalFlowCents(input.portfolioDb, input.accountId, input.asOf);
-      return {
+        return {
         effectiveHwmCents: currentNav,
         originalHwmCents: currentNav,
         effectiveHwmDate: input.asOf,
         comparisonNavCents: currentNav,
         flowsAppliedThrough: input.asOf,
-        appliedSameDayFlowCents: sameDayFlow,
+        appliedSameDayFlowCents: sameDayFlowCents,
         hwmScope: 'INVESTABLE',
         unitNavRatio: ratio,
         basis: 'UNIT_NAV',
@@ -508,7 +514,7 @@ function evaluateHwm(
       };
     }
     return {
-      effectiveHwmCents: Math.round(currentNav / ratio),
+      effectiveHwmCents: Math.round(baseHwmCents * shares.to_units / shares.from_units),
       originalHwmCents: baseHwmCents,
       effectiveHwmDate: existing.hwm_date,
       comparisonNavCents: currentNav,
@@ -524,7 +530,6 @@ function evaluateHwm(
   }
 
   if (existing.hwm_date === input.asOf) {
-    const sameDayFlowCents = readSameDayNetExternalFlowCents(input.portfolioDb, input.accountId, input.asOf);
     const appliedAtAnchorCents = existing.hwm_flows_applied_through === input.asOf
       ? existing.hwm_applied_same_day_flow_cents
       : 0;
@@ -583,14 +588,13 @@ function evaluateHwm(
   }
 
   if (input.asOf >= existing.hwm_date && currentNav > baseHwmCents) {
-    const sameDayFlow = readSameDayNetExternalFlowCents(input.portfolioDb, input.accountId, input.asOf);
     return {
       effectiveHwmCents: currentNav,
       originalHwmCents: currentNav,
       effectiveHwmDate: input.asOf,
       comparisonNavCents: currentNav,
       flowsAppliedThrough: input.asOf,
-      appliedSameDayFlowCents: sameDayFlow,
+      appliedSameDayFlowCents: sameDayFlowCents,
       hwmScope: 'INVESTABLE',
       unitNavRatio: null,
       basis: 'RAW_NAV',
@@ -723,55 +727,74 @@ function targetBucketsFor(
   };
 }
 
-function hasExternalFlowBetween(db: DatabaseSync | null | undefined, id: string, from: string, to: string): boolean {
-  if (!db || from >= to || !portfolioTableExists(db, 'account_event')) return false;
-  return Boolean(db.prepare(`SELECT 1 FROM account_event WHERE account_id = ?
-    AND occurred_on > ? AND occurred_on <= ? AND event_type IN ('CASH_DEPOSIT', 'CASH_WITHDRAW')
-    AND reversed_by IS NULL LIMIT 1`).get(id, from, to));
+// Same-date external flows have separate cursors and can be rebased at close.
+function peakEventFingerprint(events: EventRow[], trueDate: string, workDate: string): string {
+  const byId = new Map(events.map(event => [event.event_id, event]));
+  const prefixes = [trueDate, workDate].map(date => events.filter(event => {
+    if (event.occurred_on !== date) return event.occurred_on < date;
+    const original = event.event_type === 'REVERSE' ? byId.get(event.reverses_event_id!) : event;
+    return original?.event_type !== 'CASH_DEPOSIT' && original?.event_type !== 'CASH_WITHDRAW';
+  }).map(({ reversed_by: _reversedBy, ...event }) => event));
+  return createHash('sha256').update(JSON.stringify(prefixes)).digest('hex');
 }
 
-/** Absent version metadata, verify any anchor exposed to the old double-conversion or wealth-scope ambiguity. */
+function hasExternalFlowBetween(flows: Map<string, number>, from: string, to: string): boolean {
+  return [...flows].some(([day, cents]) => day > from && day <= to && cents !== 0);
+}
+
+function riskBasisVersion(policy: ApprovedV3Policy): string {
+  return policy.treat_wealth_as_cash_equivalent ? 'v1-investable-with-wealth' : 'v1-investable';
+}
+
 function establishedRiskBasis(
   input: Pick<EvaluateStrategyRouterInput, 'portfolioDb' | 'marketDb' | 'accountId' | 'asOf'>,
   anchor: PersistedRiskAnchor,
   policy: ApprovedV3Policy,
+  flows: Map<string, number>,
+  events: EventRow[],
+  allowSameDayRebase: boolean,
 ): boolean {
-  if (policy.version !== 'v3.4.1' || !input.portfolioDb) return true;
+  if (policy.version !== 'v3.4.1') return true;
   const { portfolioDb: db, marketDb, accountId, asOf } = input;
-  if (anchor.updated_at > asOf || anchor.hwm_date > asOf || (anchor.work_hwm_date && anchor.work_hwm_date > asOf)) return false;
+  if (!db || anchor.hwm_basis_version !== riskBasisVersion(policy) || anchor.hwm_nav_scope !== 'INVESTABLE'
+    || anchor.updated_at > asOf) return false;
   const baseline = readBaseline(db, accountId);
-  const accountWealth = baseline?.snapshot_id ? readSnapshot(db, baseline.snapshot_id)?.totals.wealth_cents ?? 0 : 0;
-  if (anchor.hwm_nav_scope !== 'INVESTABLE' && accountWealth !== 0) return false;
-  const includeWealth = policy.treat_wealth_as_cash_equivalent;
-  const wealth = includeWealth ? accountWealth : 0;
-  const check = (date: string, amount: number) => {
-    if (date > asOf || amount <= 0) return false;
-    if (wealth !== 0 || hasExternalFlowBetween(db, accountId, date, anchor.updated_at)) {
-      const peak = readInvestableValueAt(db, marketDb, accountId, date);
-      if (peak === null || peak + wealth !== amount) return false;
-    }
-    return !hasExternalFlowBetween(db, accountId, date, asOf)
-      || readUnitSharePair(db, marketDb, accountId, date, asOf, includeWealth) !== null;
+  if (!baseline || (baseline.snapshot_id && !readSnapshot(db, baseline.snapshot_id))) return false;
+  if (!anchor.work_hwm_date || anchor.hwm_prior_event_fingerprint !== peakEventFingerprint(events, anchor.hwm_date, anchor.work_hwm_date)) return false;
+  const check = (date: string | null | undefined, amount: number | null | undefined, applied: number | null | undefined) => {
+    if (!date || date < baseline.as_of || date > asOf || typeof amount !== 'number' || !Number.isSafeInteger(amount)
+      || amount <= 0 || !Number.isSafeInteger(applied)) return false;
+    const flow = flows.get(date) ?? 0;
+    if (flow !== applied && (!allowSameDayRebase || date !== asOf)) return false;
+    return !hasExternalFlowBetween(flows, date, asOf)
+      || readUnitSharePair(db, marketDb, accountId, date, asOf, policy.treat_wealth_as_cash_equivalent) !== null;
   };
-  return check(anchor.hwm_date, anchor.hwm_nav_cents)
-    && (!anchor.work_hwm_date || !anchor.work_hwm_nav_cents || check(anchor.work_hwm_date, anchor.work_hwm_nav_cents));
+  return check(anchor.hwm_date, anchor.hwm_nav_cents,
+    anchor.hwm_flows_applied_through === anchor.hwm_date ? anchor.hwm_applied_same_day_flow_cents : null)
+    && check(anchor.work_hwm_date, anchor.work_hwm_nav_cents, anchor.work_hwm_applied_same_day_flow_cents);
 }
 
 export function resolveIntradayHwm(
   portfolioDb: DatabaseSync, marketDb: DatabaseSync | null | undefined,
   accountId: string, tradeDate: string, policy: ApprovedV3Policy,
+  anchor = readRiskAnchor(portfolioDb, accountId),
 ): { true_hwm_nav_cents: number | null; work_hwm_nav_cents: number | null } {
   const unknown = { true_hwm_nav_cents: null, work_hwm_nav_cents: null };
-  const anchor = readRiskAnchor(portfolioDb, accountId);
-  if (!anchor || !establishedRiskBasis({ portfolioDb, marketDb, accountId, asOf: tradeDate }, anchor, policy)
-    || readSameDayNetExternalFlowCents(portfolioDb, accountId, tradeDate) !== 0) return unknown;
+  if (!anchor) return unknown;
+  const events = loadRiskEvents(portfolioDb, accountId, tradeDate);
+  const flows = externalFlows(events);
+  if (flows.get(tradeDate)) return unknown;
+  const lastClose = marketDb && portfolioTableExists(marketDb, 'trade_cal')
+    ? marketDb.prepare('SELECT MAX(cal_date) AS date FROM trade_cal WHERE is_open = 1 AND cal_date < ?')
+      .get(tradeDate) as { date: string | null } | undefined
+    : undefined;
+  const evidenceDate = lastClose?.date ?? tradeDate;
+  if (!establishedRiskBasis({ portfolioDb, marketDb, accountId, asOf: evidenceDate }, anchor, policy, flows, events, false)) return unknown;
   const convert = (date: string, amount: number) => {
-    if (!hasExternalFlowBetween(portfolioDb, accountId, date, tradeDate)) return amount;
-    if (!marketDb || !portfolioTableExists(marketDb, 'trade_cal')) return null;
-    const lastClose = marketDb.prepare('SELECT MAX(cal_date) AS date FROM trade_cal WHERE is_open = 1 AND cal_date < ?')
-      .get(tradeDate) as { date: string | null } | undefined;
-    if (!lastClose?.date || lastClose.date < date || hasExternalFlowBetween(portfolioDb, accountId, lastClose.date, tradeDate)) return null;
-    const shares = readUnitSharePair(portfolioDb, marketDb, accountId, date, lastClose.date, policy.treat_wealth_as_cash_equivalent);
+    if (!hasExternalFlowBetween(flows, date, tradeDate)) return amount;
+    if (!lastClose?.date || lastClose.date < date || hasExternalFlowBetween(flows, lastClose.date, tradeDate)) return null;
+    const includeWealth = anchor.hwm_nav_scope === 'TOTAL' || policy.treat_wealth_as_cash_equivalent;
+    const shares = readUnitSharePair(portfolioDb, marketDb, accountId, date, lastClose.date, includeWealth);
     return shares ? Math.round(amount * shares.to_units / shares.from_units) : null;
   };
   return {
@@ -784,15 +807,24 @@ export function evaluateStrategyRouter(input: EvaluateStrategyRouterInput): Stra
   const existing = readRiskAnchor(input.portfolioDb, input.accountId);
   const v3Policy = input.policy ?? loadApprovedV3Policy({ accountId: input.accountId, asOf: input.asOf });
   const includeWealth = v3Policy.treat_wealth_as_cash_equivalent;
-  const riskAnchorUnverified = existing !== null && !establishedRiskBasis(input, existing, v3Policy);
+  const prospective = v3Policy.version === 'v3.4.1';
+  const events = loadRiskEvents(input.portfolioDb, input.accountId, input.asOf);
+  const flows = externalFlows(events);
+  const sameDayFlow = flows.get(input.asOf) ?? 0;
+  const hasInvalidSameDayRebase = (date: string | null | undefined, applied: number | null | undefined) =>
+    date === input.asOf && sameDayFlow !== applied && input.currentNavCents - (sameDayFlow - (applied ?? 0)) <= 0;
+  const riskAnchorUnverified = prospective && (!(input.currentNavCents > 0) || (existing !== null && (
+    !establishedRiskBasis(input, existing, v3Policy, flows, events, true)
+    || hasInvalidSameDayRebase(existing.hwm_date, existing.hwm_applied_same_day_flow_cents)
+    || hasInvalidSameDayRebase(existing.work_hwm_date, existing.work_hwm_applied_same_day_flow_cents)
+  )));
   const metaPrincipal = readInitialPrincipalCents(input.portfolioDb, input.accountId);
   const initialPrincipalCents = metaPrincipal
     ?? existing?.initial_principal_cents
     ?? input.fallbackBaselineNavCents
     ?? input.currentNavCents;
 
-  const sameBasisTotal = v3Policy.version === 'v3.4.1' && !riskAnchorUnverified && existing?.hwm_nav_scope === 'TOTAL';
-  const hwm = evaluateHwm(input, sameBasisTotal ? { ...existing, hwm_nav_scope: 'INVESTABLE' } : existing, includeWealth);
+  const hwm = evaluateHwm(input, riskAnchorUnverified ? null : existing, includeWealth, prospective, sameDayFlow);
   const effectiveHwmCents = hwm.effectiveHwmCents;
   const effectiveHwmDate = hwm.effectiveHwmDate;
   const comparisonNavCents = hwm.comparisonNavCents;
@@ -840,8 +872,9 @@ export function evaluateStrategyRouter(input: EvaluateStrategyRouterInput): Stra
   let workHwmNavCents = effectiveHwmCents;
   let workHwmOriginalNavCents = hwm.originalHwmCents;
   let workHwmDate = effectiveHwmDate;
+  let workAppliedFlow = hwm.appliedSameDayFlowCents;
   let rampUntilTradeDate: string | null = null;
-  if (v3Policy.drawdown_control_mode !== 'HARD_STEP_LOCK') {
+  if (v3Policy.drawdown_control_mode !== 'HARD_STEP_LOCK' && !riskAnchorUnverified) {
     if (existing && (existing.work_hwm_nav_cents == null || !existing.work_hwm_date)) {
       shouldPersistAnchor = true;
     }
@@ -849,6 +882,7 @@ export function evaluateStrategyRouter(input: EvaluateStrategyRouterInput): Stra
       workHwmNavCents = comparisonNavCents;
       workHwmOriginalNavCents = comparisonNavCents;
       workHwmDate = input.asOf;
+      workAppliedFlow = sameDayFlow;
       rampUntilTradeDate = v3Policy.drawdown_unlock_ramp_trade_days > 0
         ? nextOpenTradeDayAfterN(input.marketDb, input.asOf, v3Policy.drawdown_unlock_ramp_trade_days)
         : null;
@@ -862,16 +896,25 @@ export function evaluateStrategyRouter(input: EvaluateStrategyRouterInput): Stra
         : hwm.originalHwmCents;
       const baseWorkDate = existing?.work_hwm_date ?? effectiveHwmDate;
       workHwmOriginalNavCents = baseWork;
+      workAppliedFlow = existing?.work_hwm_applied_same_day_flow_cents ?? workAppliedFlow;
       const workShares = readUnitSharePair(input.portfolioDb, input.marketDb, input.accountId, baseWorkDate, input.asOf, includeWealth);
-      if (workShares && baseWork > 0) {
+      if (prospective && existing?.work_hwm_date === input.asOf && sameDayFlow !== workAppliedFlow) {
+        const preFlowNav = comparisonNavCents - (sameDayFlow - workAppliedFlow);
+        workHwmNavCents = Math.max(comparisonNavCents, Math.round(baseWork * comparisonNavCents / preFlowNav));
+        workHwmOriginalNavCents = workHwmNavCents;
+        workHwmDate = input.asOf;
+        workAppliedFlow = sameDayFlow;
+        shouldPersistAnchor = true;
+      } else if (workShares && baseWork > 0) {
         const wRatio = (comparisonNavCents / baseWork) * (workShares.from_units / workShares.to_units);
         if (input.asOf >= baseWorkDate && wRatio > 1 + 1e-6) {
           workHwmNavCents = comparisonNavCents;
           workHwmOriginalNavCents = comparisonNavCents;
           workHwmDate = input.asOf;
+          workAppliedFlow = sameDayFlow;
           shouldPersistAnchor = true;
         } else {
-          workHwmNavCents = Math.round(comparisonNavCents / wRatio);
+          workHwmNavCents = Math.round(baseWork * workShares.to_units / workShares.from_units);
           workHwmDate = baseWorkDate;
         }
       } else if (baseWorkDate === input.asOf && hwm.basis === 'RAW_NAV' && existing?.hwm_date === input.asOf
@@ -882,11 +925,13 @@ export function evaluateStrategyRouter(input: EvaluateStrategyRouterInput): Stra
         workHwmNavCents = preFlowNav > 0 ? Math.max(comparisonNavCents, Math.round(baseWork * comparisonNavCents / preFlowNav)) : baseWork;
         workHwmOriginalNavCents = workHwmNavCents;
         workHwmDate = input.asOf;
+        workAppliedFlow = sameDayFlow;
         shouldPersistAnchor = true;
       } else if (input.asOf >= baseWorkDate && comparisonNavCents > baseWork) {
         workHwmNavCents = comparisonNavCents;
         workHwmOriginalNavCents = comparisonNavCents;
         workHwmDate = input.asOf;
+        workAppliedFlow = sameDayFlow;
         shouldPersistAnchor = true;
       } else {
         workHwmNavCents = baseWork;
@@ -1139,6 +1184,10 @@ export function evaluateStrategyRouter(input: EvaluateStrategyRouterInput): Stra
     should_persist_anchor: !riskAnchorUnverified && shouldPersistAnchor && (!existing || input.asOf >= existing.updated_at),
     risk_anchor_unverified: riskAnchorUnverified,
     work_hwm_original_nav_cents: workHwmOriginalNavCents,
+    work_hwm_applied_same_day_flow_cents: workAppliedFlow,
+    hwm_basis_version: prospective ? riskBasisVersion(v3Policy) : undefined,
+    hwm_prior_event_fingerprint: prospective && !riskAnchorUnverified
+      ? peakEventFingerprint(events, effectiveHwmDate, workHwmDate) : undefined,
     anchor_snapshot: {
       initial_principal_cents: initialPrincipalCents,
       current_nav_cents: displayNavCents,
@@ -1157,7 +1206,7 @@ export function evaluateStrategyRouter(input: EvaluateStrategyRouterInput): Stra
       hwm_applied_same_day_flow_cents: hwm.appliedSameDayFlowCents,
       hwm_unit_nav_ratio: unitNavRatio,
       hwm_nav_basis: navBasis,
-      hwm_nav_scope: sameBasisTotal ? 'TOTAL' : hwm.hwmScope,
+      hwm_nav_scope: hwm.hwmScope,
       hwm_drawdown_bps: hwmDrawdownBps,
       hwm_drawdown_pct: hwmDrawdownPct,
       lifeline_nav_cents: lifelineNavCents,
@@ -1191,6 +1240,11 @@ export function persistRiskAnchor(
   router: StrategyRouterResult,
 ): boolean {
   if (!portfolioDb || !router.should_persist_anchor || router.risk_anchor_unverified) return false;
+  if (router.hwm_basis_version) {
+    const baseline = readBaseline(portfolioDb, router.account_id);
+    if (!baseline || baseline.as_of > router.anchor_snapshot.hwm_date
+      || (baseline.snapshot_id && !readSnapshot(portfolioDb, baseline.snapshot_id))) return false;
+  }
   if (!portfolioTableExists(portfolioDb, 'account_risk_anchor')) return false;
   try {
     const cols = new Set(
@@ -1201,6 +1255,9 @@ export function persistRiskAnchor(
     const hasWorkCols = cols.has('work_hwm_nav_cents')
       && cols.has('work_hwm_date')
       && cols.has('ramp_until_trade_date');
+    const hasBasisCols = hasWorkCols && cols.has('hwm_basis_version') && cols.has('work_hwm_applied_same_day_flow_cents')
+      && cols.has('hwm_prior_event_fingerprint');
+    if (router.hwm_basis_version && !hasBasisCols) return false;
     // 单位新高、同日新流水重基或旧口径迁移都允许改写高水位锚点；名义大小不是写入条件
     // （出金后单位新高 70 -> 63 名义更低，也要落库）。
     const writeHwm = router.should_write_hwm ? 1 : 0;
@@ -1212,7 +1269,8 @@ export function persistRiskAnchor(
           hwm_flows_applied_through, hwm_applied_same_day_flow_cents, hwm_nav_scope,
           work_hwm_nav_cents, work_hwm_date, ramp_until_trade_date,
           circuit_breaker_status, locked_until_trade_date, updated_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+          ${hasBasisCols ? ', work_hwm_applied_same_day_flow_cents, hwm_basis_version, hwm_prior_event_fingerprint' : ''}
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?${hasBasisCols ? ',?,?,?' : ''})
         ON CONFLICT(account_id) DO UPDATE SET
           initial_principal_cents = excluded.initial_principal_cents,
           hwm_nav_cents = CASE
@@ -1242,6 +1300,9 @@ export function persistRiskAnchor(
           END,
           work_hwm_nav_cents = excluded.work_hwm_nav_cents,
           work_hwm_date = excluded.work_hwm_date,
+          ${hasBasisCols ? `work_hwm_applied_same_day_flow_cents = excluded.work_hwm_applied_same_day_flow_cents,
+          hwm_basis_version = excluded.hwm_basis_version,
+          hwm_prior_event_fingerprint = excluded.hwm_prior_event_fingerprint,` : ''}
           ramp_until_trade_date = excluded.ramp_until_trade_date,
           circuit_breaker_status = excluded.circuit_breaker_status,
           locked_until_trade_date = excluded.locked_until_trade_date,
@@ -1261,6 +1322,8 @@ export function persistRiskAnchor(
         router.circuit_breaker_status,
         router.locked_until_trade_date,
         router.as_of_trade_date,
+        ...(hasBasisCols ? [router.work_hwm_applied_same_day_flow_cents ?? null,
+          router.hwm_basis_version ?? null, router.hwm_prior_event_fingerprint ?? null] : []),
         writeHwm,
         writeHwm,
         writeHwm,

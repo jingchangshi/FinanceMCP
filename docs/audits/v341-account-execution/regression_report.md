@@ -31,3 +31,9 @@ git diff --check
 - 定向回归 `v3-hwm-cashflow + midday-check + private-daily-account-consistency + v341-cash-reservoir + daily-brief + research-snapshot-identity-real-shape`：**64 通过、0 失败**。fast gate **PASS**，提交前工作树日志 SHA `4f77fc10e45bc9654e86a9d943a1997c743f9007dc1401313c4465a6a47bac47`，TactiCore 子模块固定 `3569d7a`。
 - 发布提交 `5d63781`，生产部署 revision `5d63781897ecd2500305a32c699eb0b7800c3490`（20261202T033930Z，健康检查通过，回滚镜像与 VACUUM DB 备份已留存）。20261201 日报缓存已用该版本重算（report_id `7041131775fb6f2f27439486bb1c4253d00400004616e58fce169c2887a69361`）。
 - 上线后只读核验：`ashare-execution-readiness/1.0` 对 20261201 报告返回 `BLOCKED`（`NOT_CONFIRMED_THROUGH_REPLAY_DATE`：事件声明仅至 20261130），`can_present_as_executable=false`；`plan_start_cash_comparison=MATCH`，现金对账误差 0。仍不构成实盘授权或专项最终验收。
+
+## 独立复核后的修订
+
+独立复核撤回对 `5d63781` 风控输出的放行意见。上一版可能接受无版本证据的旧峰、把首次出金算作回撤、漏算独立工作峰的同日追加资金流和冲销，并在已知风险口径不明时继续发布数值。12 月 2 日午间的峰值、回撤和人工执行建议相应撤回。账户声明覆盖和券商证据的阻断仍成立。
+
+修订在隔离库覆盖首次出金 100,000 → 80,000 分、旧锚缺少基线、现金静默峰日、冲销按发生日处理、解锁再锚后同日追加出金、旧简报拒读，以及完整日报、文字和简报对未知口径的披露。定向回归 67 项通过。签发策略参数、候选排序和费用对照沿用原验收条件。存量行保留，新列不回填。此修订尚无生产部署、生产重算或外部送达收据。

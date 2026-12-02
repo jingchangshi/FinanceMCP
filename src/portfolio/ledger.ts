@@ -1790,7 +1790,7 @@ function divRoundHalfUp(a: bigint, b: bigint): bigint {
  */
 export function buildNavSeries(
   db: DatabaseSync, accountId: string,
-  options: { from?: string; to: string; prices?: PriceTable; includeBaselineWealth?: boolean },
+  options: { from?: string; to: string; prices?: PriceTable; includeBaselineWealth?: boolean; valuationDates?: string[]; startUnitsWhenFunded?: boolean },
 ): NavSeries {
   const id = requireText(accountId, 'account_id');
   const gate = realAccountGate(db, id);
@@ -1814,7 +1814,7 @@ export function buildNavSeries(
   const prices = options.prices ?? {};
   const rows = loadReplayEvents(db, id, baseline.as_of, to);
 
-  const dateSet = new Set<string>([baseline.as_of, from, to]);
+  const dateSet = new Set<string>([baseline.as_of, from, to, ...(options.valuationDates ?? [])]);
   for (const row of rows) dateSet.add(row.occurred_on);
   for (const date of Object.keys(prices)) dateSet.add(date);
   // A3 修复：**始终**从基线起模拟并折算份额，`from` 只裁剪输出点。
@@ -1886,9 +1886,12 @@ export function buildNavSeries(
     }
     const value = state.cash.balance_cents + securities + baselineWealth;
     const flow = runner.flowOn(date);
-    const isFirstPoint = first;
+    // Risk shares may start at the first funded exact valuation. Keep the
+    // performance series' original baseline semantics for existing callers.
+    const seedFundedRiskUnits = options.startUnitsWhenFunded && units === 0n && value > 0 && noPrice.length === 0;
+    const isFirstPoint = first || seedFundedRiskUnits;
 
-    if (first) {
+    if (isFirstPoint) {
       // 初始单位净值 1.00 元；总估值 <= 0 时不折算份额（不编造净值）。
       units = value > 0 ? BigInt(value) * UNITS_SCALE / INITIAL_NAV_CENTS : 0n;
       first = false;

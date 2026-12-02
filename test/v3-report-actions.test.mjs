@@ -28,6 +28,9 @@ const {
 } = await import('../build/portfolio/ledger.js');
 const { ensureDeconcentrationPlan } = await import('../build/portfolio/deconcentrationPlan.js');
 const { buildDailyReport } = await import('../build/portfolio/dailyReport.js');
+const { buildDailyBrief, DAILY_BRIEF_SCHEMA } = await import('../build/portfolio/dailyBrief.js');
+const { renderDailyReport } = await import('../build/portfolio/reportRenderer.js');
+const { buildInvestorReportModel } = await import('../build/portfolio/reportModel.js');
 const { buildInvestmentResearchBundle } = await import('../build/portfolio/researchBundle.js');
 const { weekdays } = await import('./ashare-fixture.mjs');
 
@@ -323,6 +326,111 @@ test('日报输出：wealth 不计入单位化 NAV，入金 90% 不会触发假 
     mDb.close();
   }
 }));
+
+test('日报边界：未核验高水位不披露推断状态或数值，保留账本已有的 L2 锁', () => {
+  const mDb = seedMarket('risk-boundary');
+  const pDb = openPortfolioDb(join(dir, 'risk-boundary-portfolio.sqlite'), { marketPath: join(dir, 'risk-boundary-market.sqlite') });
+  const acc = 'real-risk-boundary';
+  try {
+    importSnapshot(pDb, snapshotData({
+      id: 'snap-risk-boundary', asOf: D0,
+      positions: [{ ts_code: '159558.SZ', name: '半导体设备ETF', quantity: 100_000,
+        ref_price_milli: 900, ref_cost_milli: 900, market_value_cents: 9_000_000 }],
+      cashCents: 1_000_000,
+      wealthCents: 1_000_000,
+    }));
+    initBaseline(pDb, acc, { asOf: D0, snapshotId: 'snap-risk-boundary' });
+    markSnapshotCurrent(pDb, 'snap-risk-boundary', { confirmedBy: 'test' });
+    confirmRealAccount(pDb, acc, { confirm: true, note: 'test' });
+    const build = (asOfTradeDate, maxActions) => buildDailyReport({
+      portfolioDb: pDb, marketDb: mDb, accountId: acc,
+      accountIdSource: 'explicit', snapshotId: 'snap-risk-boundary', asOfTradeDate, maxActions,
+      generatedAt: `${asOfTradeDate.slice(0, 4)}-${asOfTradeDate.slice(4, 6)}-${asOfTradeDate.slice(6, 8)}T21:40:00+08:00`,
+    });
+    const known = build(D0);
+    assert.equal(known.v3_cockpit.policy_release.version, 'v3.4.1');
+    assert.equal(known.v3_cockpit.router.risk_anchor_status, 'VERIFIED');
+    assert.equal(known.v3_cockpit.router.risk_evidence_version, 1);
+    assert.equal(buildDailyBrief(known).v3_cockpit.router.risk_anchor_status, 'VERIFIED');
+    assert.equal(typeof known.v3_cockpit.router.lifeline_nav_cents, 'number');
+    assert.ok(known.v3_cockpit.right_side_inflection_watch);
+
+    for (const status of ['NORMAL', 'L2_LOCKED']) {
+      // Remove proof of the peak basis, but keep the recorded lock and its original date.
+      const lockedUntil = status === 'L2_LOCKED' ? D0 : null;
+      assert.equal(pDb.prepare(`UPDATE account_risk_anchor SET hwm_nav_cents = 123456789,
+        hwm_nav_scope = 'TOTAL', circuit_breaker_status = ?,
+        locked_until_trade_date = ? WHERE account_id = ?`).run(status, lockedUntil, acc).changes, 1);
+      const report = build(D1, status === 'NORMAL' ? 0 : undefined);
+      assert.ok(report.data_quality.quotes.ready.includes('159558.SZ'), '失验原因是高水位，不是行情');
+      assert.ok(report.gate.reasons.some(reason => reason.code === 'risk_anchor_unverified'));
+      assert.equal(report.status, 'DATA_INSUFFICIENT');
+      assert.equal(report.actionable, false);
+      assert.match(report.first_section.no_action_reason, /高水位口径未核验/);
+      assert.deepEqual(report.execution_plan, { count: 0, actions: [] });
+      assert.deepEqual(report.decision_comparison.decision_plans, []);
+      assert.ok(report.decision_comparison.options.length > 0, '独立的研究情景保留');
+      assert.match(report.first_section.observation_triggers.join(' '), /核验历史高水位口径后重算/);
+
+      const brief = buildDailyBrief(report);
+      assert.equal(brief.schema, DAILY_BRIEF_SCHEMA);
+      assert.deepEqual(brief.first_section, report.first_section);
+      assert.deepEqual(brief.execution_plan, report.execution_plan);
+      assert.deepEqual(brief.v3_cockpit, report.v3_cockpit);
+      // The older in-memory report shape had the anchor marker but still carried fallback outputs.
+      const legacyBrief = buildDailyBrief({
+        ...report, status: 'NO_ACTION',
+        first_section: { ...report.first_section, observation_triggers: ['高水位熔断生命线：1234567.89 元'] },
+        v3_cockpit: {
+          ...known.v3_cockpit,
+          router: { ...known.v3_cockpit.router, risk_evidence_version: undefined,
+            risk_anchor_status: 'UNVERIFIED', circuit_breaker_status: status, locked_until_trade_date: lockedUntil },
+        },
+      });
+      assert.equal(legacyBrief.status, 'DATA_INSUFFICIENT');
+      assert.deepEqual(legacyBrief.first_section, brief.first_section);
+      assert.equal(legacyBrief.v3_cockpit.router.risk_evidence_version, undefined);
+      assert.equal(legacyBrief.v3_cockpit.router.circuit_breaker_status, status === 'L2_LOCKED' ? status : undefined);
+      assert.equal(legacyBrief.v3_cockpit.router.hwm_nav_cents, undefined);
+      assert.equal(legacyBrief.v3_cockpit.right_side_inflection_watch, undefined);
+      for (const output of [report, brief]) {
+        const serialized = JSON.parse(JSON.stringify(output));
+        const cockpit = serialized.v3_cockpit;
+        assert.equal(serialized.status, 'DATA_INSUFFICIENT');
+        assert.equal(serialized.actionable, false);
+        assert.equal(cockpit.router.risk_evidence_version, 1);
+        assert.equal(cockpit.router.risk_anchor_status, 'UNVERIFIED');
+        assert.equal(cockpit.router.circuit_breaker_status, status === 'L2_LOCKED' ? status : undefined);
+        assert.equal(cockpit.router.drawdown_control_stage, status === 'L2_LOCKED' ? status : undefined);
+        assert.equal(cockpit.router.locked_until_trade_date, lockedUntil ?? undefined);
+        assert.equal(cockpit.policy_release.version, 'v3.4.1');
+        assert.ok(cockpit.market_regime.regime);
+        assert.equal(cockpit.market_regime.target_equity_bps, undefined);
+        for (const key of ['fvo', 'right_side_inflection_watch', 'align_summary']) assert.equal(cockpit[key], undefined, key);
+        assert.doesNotMatch(JSON.stringify(cockpit.router), /"(?:\w*hwm_\w+|lifeline_\w+|ramp_\w+|effective_regime|drawdown_equity_cap_bps|sub_strategies)"/);
+        assert.doesNotMatch(JSON.stringify(serialized), /123456789|正常受控|高水位熔断生命线：|账户较动态高水位回撤已达/);
+      }
+      const rendered = renderDailyReport(report, { now: report.timestamps.generated_at });
+      assert.match(rendered.user, /高水位口径待核验/);
+      assert.doesNotMatch(rendered.user, /未触发调仓阈值|目标权益上限|当日市场数据未就绪|熔断生命线|安全缓冲/);
+      assert.equal(rendered.user.includes('保留原有二级熔断锁定'), status === 'L2_LOCKED');
+      assert.doesNotMatch(rendered.technical, /"(?:work_hwm_\w+|hwm_\w+|lifeline_(?:nav|buffer)_\w+|align_summary_numbers)"|正常受控|高水位熔断生命线：/);
+      assert.equal(rendered.technical.includes('L2_LOCKED'), status === 'L2_LOCKED');
+      const model = buildInvestorReportModel({
+        asOf: D1, generatedAt: report.timestamps.generated_at, verification: null,
+        portfolio: report, benchmarks: null, researchCases: [], gaps: [], marketAsOf: D1,
+      });
+      assert.equal(model.preferred, null);
+      assert.equal(model.backup, null);
+      assert.match(model.conclusion, /高水位口径待核验/);
+      assert.equal(model.conclusion.includes('二级熔断锁定'), status === 'L2_LOCKED');
+      assert.match(model.sections.find(section => section.key === 'next_session_conditions').conclusion, /核验历史高水位口径后重算/);
+    }
+  } finally {
+    pDb.close();
+    mDb.close();
+  }
+});
 
 test('日报门控：已确认账户+当前快照但从未声明完整性只进 warnings，不阻断可执行腿与 V3 持久化', () => withLegacyV320Policy(() => {
   const mDb = seedMarket('undeclared');

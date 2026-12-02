@@ -24,7 +24,9 @@ const {
   evaluateStrategyRouter,
   persistRiskAnchor,
   readRiskAnchor,
+  resolveIntradayHwm,
 } = await import('../build/portfolio/strategyRouter.js');
+const { loadApprovedV3Policy } = await import('../build/portfolio/v3Policy.js');
 
 const DAY = { d0: '20260105', d1: '20260106', d2: '20260107', d3: '20260108' };
 const ACCOUNT = 'real-main';
@@ -733,6 +735,122 @@ for (const amount of [20_000, -20_000]) test(`signed v3.4.1 uses the same wealth
     assert.equal(out.anchor_snapshot.work_hwm_drawdown_bps, 0);
     assert.equal(out.should_advance_hwm, false);
     assert.equal(out.circuit_breaker_status, 'NORMAL');
+  } finally { portfolioDb.close(); marketDb.close(); }
+});
+
+test('signed v3.4.1 establishes a prospective peak after a first withdrawal', () => {
+  const { portfolioDb, marketDb } = setupAccount({ name: 'v341-first-withdrawal', startDay: DAY.d0, positions: [], cashCents: 100_000 });
+  try {
+    recordCash(portfolioDb, { id: 'initial-withdrawal', type: 'CASH_WITHDRAW', day: DAY.d1, cents: -20_000 });
+    const out = evaluateStrategyRouter({ portfolioDb, marketDb, marketRegime: regime, accountId: ACCOUNT,
+      asOf: DAY.d1, currentNavCents: 80_000, fallbackBaselineNavCents: 100_000 });
+    assert.equal(out.anchor_snapshot.hwm_date, DAY.d1);
+    assert.equal(out.anchor_snapshot.hwm_original_nav_cents, 80_000);
+    assert.equal(out.anchor_snapshot.work_hwm_drawdown_bps, 0);
+    assert.equal(out.circuit_breaker_status, 'NORMAL');
+    assert.equal(persistRiskAnchor(portfolioDb, out), true);
+    marketDb.exec(`CREATE TABLE trade_cal (cal_date TEXT, is_open INTEGER);
+      INSERT INTO trade_cal VALUES ('20260106', 1), ('20260107', 1);`);
+    const policy = loadApprovedV3Policy();
+    assert.equal(resolveIntradayHwm(portfolioDb, marketDb, ACCOUNT, DAY.d2, policy).work_hwm_nav_cents, 80_000);
+    recordCash(portfolioDb, { id: 'late-peak-withdrawal', type: 'CASH_WITHDRAW', day: DAY.d1, cents: -10_000 });
+    assert.equal(resolveIntradayHwm(portfolioDb, marketDb, ACCOUNT, DAY.d2, policy).work_hwm_nav_cents, null);
+  } finally { portfolioDb.close(); marketDb.close(); }
+});
+
+test('signed v3.4.1 unitises the first funding of an empty baseline', () => {
+  const { portfolioDb, marketDb } = setupAccount({ name: 'v341-empty-baseline', startDay: DAY.d0, positions: [], cashCents: 0 });
+  try {
+    recordCash(portfolioDb, { id: 'first-funding', type: 'CASH_DEPOSIT', day: DAY.d1, cents: 100_000 });
+    assert.equal(persistRiskAnchor(portfolioDb, evaluate(portfolioDb, marketDb, { asOf: DAY.d1, nav: 100_000 })), true);
+    recordCash(portfolioDb, { id: 'funded-withdrawal', type: 'CASH_WITHDRAW', day: DAY.d2, cents: -20_000 });
+    const out = evaluate(portfolioDb, marketDb, { asOf: DAY.d2, nav: 80_000 });
+    assert.equal(out.risk_anchor_unverified, false);
+    assert.equal(out.anchor_snapshot.work_hwm_nav_cents, 80_000);
+    assert.equal(out.anchor_snapshot.work_hwm_drawdown_bps, 0);
+  } finally { portfolioDb.close(); marketDb.close(); }
+});
+
+test('signed v3.4.1 invalidates both peak bases when a historical withdrawal appears before them', () => {
+  const { portfolioDb, marketDb } = setupAccount({ name: 'v341-backdated-flow', startDay: DAY.d0, positions: [], cashCents: 100_000 });
+  try {
+    assert.equal(persistRiskAnchor(portfolioDb, evaluate(portfolioDb, marketDb, { asOf: DAY.d2, nav: 100_000 })), true);
+    const before = readRiskAnchor(portfolioDb, ACCOUNT);
+    recordCash(portfolioDb, { id: 'backdated-withdrawal', type: 'CASH_WITHDRAW', day: DAY.d1, cents: -20_000 });
+    const out = evaluate(portfolioDb, marketDb, { asOf: DAY.d3, nav: 80_000 });
+    assert.equal(out.risk_anchor_unverified, true);
+    assert.equal(out.locked_until_trade_date, null);
+    assert.equal(persistRiskAnchor(portfolioDb, out), false);
+    assert.deepEqual(readRiskAnchor(portfolioDb, ACCOUNT), before);
+    assert.equal(resolveIntradayHwm(portfolioDb, marketDb, ACCOUNT, DAY.d3, loadApprovedV3Policy()).work_hwm_nav_cents, null);
+  } finally { portfolioDb.close(); marketDb.close(); }
+});
+
+test('signed v3.4.1 leaves an unversioned anchor without a baseline or work peak untouched', () => {
+  const db = bareDb();
+  try {
+    db.prepare(`INSERT INTO account_risk_anchor
+      (account_id, initial_principal_cents, hwm_nav_cents, hwm_date, hwm_nav_scope, updated_at)
+      VALUES (?, 200000, 200000, ?, 'INVESTABLE', ?)`).run(ACCOUNT, DAY.d0, DAY.d0);
+    const before = readRiskAnchor(db, ACCOUNT);
+    const out = evaluate(db, null, { asOf: DAY.d1, nav: 100_000 });
+    assert.equal(out.risk_anchor_unverified, true);
+    assert.equal(out.should_persist_anchor, false);
+    assert.equal(out.locked_until_trade_date, null);
+    assert.equal(persistRiskAnchor(db, out), false);
+    assert.deepEqual(readRiskAnchor(db, ACCOUNT), before);
+  } finally { db.close(); }
+});
+
+test('signed v3.4.1 keeps a cash-only silent peak and accounts for dated reversals at close and midday', () => {
+  const { portfolioDb, marketDb } = setupAccount({ name: 'v341-silent-peak', startDay: DAY.d0, positions: [], cashCents: 100_000 });
+  const policy = loadApprovedV3Policy();
+  try {
+    marketDb.exec('CREATE TABLE trade_cal (cal_date TEXT, is_open INTEGER)');
+    const addDay = marketDb.prepare('INSERT INTO trade_cal VALUES (?, 1)');
+    for (const day of Object.values(DAY)) addDay.run(day);
+    assert.equal(persistRiskAnchor(portfolioDb, evaluate(portfolioDb, marketDb, { asOf: DAY.d1, nav: 100_000 })), true);
+    recordCash(portfolioDb, { id: 'silent-peak-deposit', type: 'CASH_DEPOSIT', day: DAY.d2, cents: 100_000 });
+    const deposit = evaluate(portfolioDb, marketDb, { asOf: DAY.d2, nav: 200_000 });
+    assert.equal(deposit.risk_anchor_unverified, false);
+    assert.equal(deposit.anchor_snapshot.work_hwm_nav_cents, 200_000);
+    assert.equal(deposit.anchor_snapshot.work_hwm_date, DAY.d1);
+    assert.equal(recordEvent(portfolioDb, { event_id: 'silent-peak-reverse', account_id: ACCOUNT, event_type: 'REVERSE',
+      occurred_on: DAY.d3, reverses_event_id: 'silent-peak-deposit', source: 'broker_statement' }).status, 'RECORDED');
+    const intraday = (date) => resolveIntradayHwm(portfolioDb, marketDb, ACCOUNT, date, policy);
+    assert.deepEqual(intraday(DAY.d3), { true_hwm_nav_cents: null, work_hwm_nav_cents: null });
+    const final = evaluate(portfolioDb, marketDb, { asOf: DAY.d3, nav: 100_000 });
+    assert.equal(final.anchor_snapshot.work_hwm_nav_cents, 100_000);
+    assert.equal(final.anchor_snapshot.work_hwm_drawdown_bps, 0);
+    assert.deepEqual(intraday('20260109'), { true_hwm_nav_cents: 100_000, work_hwm_nav_cents: 100_000 });
+  } finally { portfolioDb.close(); marketDb.close(); }
+});
+
+test('signed v3.4.1 applies a same-day withdrawal to an independently reset work peak', () => {
+  const { portfolioDb, marketDb } = setupAccount({ name: 'v341-independent-work', startDay: DAY.d0,
+    positions: [position('600519.SH', 100, 10_000)], cashCents: 20_000,
+    prices: { '600519.SH': { [DAY.d0]: 10, [DAY.d1]: 6, [DAY.d2]: 6, [DAY.d3]: 6 } } });
+  try {
+    assert.equal(persistRiskAnchor(portfolioDb, evaluate(portfolioDb, marketDb, { asOf: DAY.d0, nav: 120_000 })), true);
+    // Model the signed cooldown expiring before D2 using a local recorded lock.
+    portfolioDb.prepare(`UPDATE account_risk_anchor SET circuit_breaker_status = 'L2_LOCKED',
+      locked_until_trade_date = ?, updated_at = ? WHERE account_id = ?`).run(DAY.d1, DAY.d1, ACCOUNT);
+    const unlocked = evaluate(portfolioDb, marketDb, { asOf: DAY.d2, nav: 80_000 });
+    assert.equal(unlocked.just_unlocked, true);
+    assert.equal(unlocked.anchor_snapshot.hwm_date, DAY.d0);
+    assert.equal(unlocked.anchor_snapshot.work_hwm_date, DAY.d2);
+    assert.equal(persistRiskAnchor(portfolioDb, unlocked), true);
+    recordCash(portfolioDb, { id: 'work-withdrawal', type: 'CASH_WITHDRAW', day: DAY.d2, cents: -20_000 });
+    for (const asOf of [DAY.d2, DAY.d2, DAY.d3]) {
+      const after = evaluate(portfolioDb, marketDb, { asOf, nav: 60_000 });
+      assert.equal(after.risk_anchor_unverified, false);
+      assert.equal(after.anchor_snapshot.hwm_nav_cents, 90_000);
+      assert.equal(after.anchor_snapshot.work_hwm_nav_cents, 60_000);
+      assert.equal(after.anchor_snapshot.work_hwm_drawdown_bps, 0);
+      assert.equal(after.circuit_breaker_status, 'NORMAL');
+      persistRiskAnchor(portfolioDb, after);
+    }
+    assert.equal(readRiskAnchor(portfolioDb, ACCOUNT).work_hwm_applied_same_day_flow_cents, -20_000);
   } finally { portfolioDb.close(); marketDb.close(); }
 });
 

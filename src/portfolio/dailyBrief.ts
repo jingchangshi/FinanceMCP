@@ -27,15 +27,50 @@ export function dailyBriefPath(date: string, dbPath?: string): string {
 /** 把完整日报投影成聊天可消费的 compact brief；不复制大数组字段（候选/研究证据）。 */
 export function buildDailyBrief(report: any): Record<string, any> {
   const cockpit = report?.v3_cockpit ?? null;
+  const legacyUnverified = cockpit?.router?.risk_anchor_status === 'UNVERIFIED'
+    && cockpit.router.risk_evidence_version !== 1;
   let briefCockpit = cockpit;
-  if (cockpit?.router?.risk_anchor_status === 'UNVERIFIED') {
-    const router = { ...cockpit.router };
-    // Unknown numbers must not enter the signed ledger projection as facts.
-    for (const key of ['hwm_nav_cents', 'hwm_date', 'hwm_drawdown_pct', 'work_hwm_nav_cents',
-      'work_hwm_date', 'work_hwm_drawdown_pct', 'lifeline_nav_cents', 'lifeline_buffer_cents', 'lifeline_buffer_pct']) delete router[key];
-    // NORMAL is the model's fallback enum in this case, not verification of normal risk.
-    if (router.circuit_breaker_status !== 'L2_LOCKED') delete router.circuit_breaker_status;
-    briefCockpit = { ...cockpit, router };
+  if (legacyUnverified) {
+    // Older in-memory reports may still contain the engine's fallback risk calculations.
+    const { drawdown_control_mode, l2_trigger_drawdown_bps, post_breaker_equity_bps,
+      deconcentration_preemptive_active, policy_version, circuit_breaker_status, locked_until_trade_date } = cockpit.router;
+    const recordedL2 = circuit_breaker_status === 'L2_LOCKED';
+    const riskLabel = recordedL2
+      ? '高水位口径待核验；保留原有二级熔断锁定，不自动解除'
+      : '高水位口径待核验；不据此判定回撤或熔断';
+    const market = { ...cockpit.market_regime };
+    for (const key of ['target_equity_bps', 'defensive_cash_bps', 'target_equity_pct', 'defensive_cash_pct']) delete market[key];
+    briefCockpit = {
+      schema: cockpit.schema,
+      as_of_trade_date: cockpit.as_of_trade_date,
+      policy_release: cockpit.policy_release,
+      principal: cockpit.principal,
+      market_regime: market,
+      fundamental_regime: cockpit.fundamental_regime,
+      ...(cockpit.three_pillar_cockpit ? { three_pillar_cockpit: {
+        technical_zh: `${market.regime_label_zh}（${market.style_label_zh}；${riskLabel}）`,
+        fundamental_zh: cockpit.three_pillar_cockpit.fundamental_zh,
+        forward_view_zh: '高水位口径待核验，暂不确认有效偏移。',
+      } } : {}),
+      router: {
+        risk_anchor_status: 'UNVERIFIED',
+        circuit_breaker_label_zh: riskLabel,
+        drawdown_control_mode,
+        l2_trigger_drawdown_bps,
+        post_breaker_equity_bps,
+        deconcentration_preemptive_active,
+        policy_version,
+        ...(recordedL2 ? {
+          circuit_breaker_status,
+          drawdown_control_stage: 'L2_LOCKED',
+          locked_until_trade_date,
+        } : {}),
+      },
+      reconciliation_reminder: cockpit.reconciliation_reminder,
+      super_etf_candidates: cockpit.super_etf_candidates,
+      cross_border_monitor: cockpit.cross_border_monitor,
+      actions_summary: [],
+    };
   }
   return {
     schema: DAILY_BRIEF_SCHEMA,
@@ -44,14 +79,20 @@ export function buildDailyBrief(report: any): Record<string, any> {
     report_id: report?.report_id ?? null,
     as_of_trade_date: report?.as_of_trade_date ?? null,
     expected_next_trade_date: report?.expected_next_trade_date ?? null,
-    status: report?.status ?? null,
-    actionable: report?.actionable ?? false,
+    status: legacyUnverified ? 'DATA_INSUFFICIENT' : report?.status ?? null,
+    actionable: legacyUnverified ? false : report?.actionable ?? false,
     generated_at: report?.timestamps?.generated_at ?? report?.generated_at ?? null,
     account_id: report?.account_id ?? null,
     account_id_source: report?.account_id_source ?? null,
     account_status: report?.account_status ?? null,
-    first_section: report?.first_section ?? null,
-    execution_plan: report?.execution_plan ?? null,
+    first_section: legacyUnverified ? {
+      heading: report.first_section?.heading,
+      count: 0,
+      actions: [],
+      no_action_reason: '历史高水位口径未核验；保留现有保护，不确认本日回撤或执行就绪。',
+      observation_triggers: ['核验历史高水位口径后重算；当前不能确认新熔断、解除旧锁或可执行委托。'],
+    } : report?.first_section ?? null,
+    execution_plan: legacyUnverified ? { count: 0, actions: [] } : report?.execution_plan ?? null,
     v3_cockpit: briefCockpit,
     market_judgement: report?.market_judgement ?? null,
     holdings: report?.holdings ?? [],

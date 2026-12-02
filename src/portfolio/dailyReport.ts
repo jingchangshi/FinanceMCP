@@ -490,10 +490,10 @@ export interface V3CockpitSummary {
     style: V3ActionEngineOutput['market_regime']['style'];
     style_label_zh: string;
     style_spread_20d_pp: number | null;
-    target_equity_bps: number;
-    defensive_cash_bps: number;
-    target_equity_pct: number;
-    defensive_cash_pct: number;
+    target_equity_bps?: number;
+    defensive_cash_bps?: number;
+    target_equity_pct?: number;
+    defensive_cash_pct?: number;
     pct_above_ma60: number | null;
     pct_above_ma20?: number | null;
     amount_vs_ma20: number | null;
@@ -539,18 +539,26 @@ export interface V3CockpitSummary {
     forward_view_zh: string;
   };
   router: {
-    effective_regime: V3ActionEngineOutput['router']['effective_regime'];
-    circuit_breaker_status: V3ActionEngineOutput['router']['circuit_breaker_status'];
     circuit_breaker_label_zh: string;
-    risk_anchor_status?: 'UNVERIFIED';
+    risk_evidence_version?: 1;
     drawdown_control_mode?: V3ActionEngineOutput['router']['drawdown_control_mode'];
-    drawdown_control_stage?: V3ActionEngineOutput['router']['drawdown_control_stage'];
-    drawdown_equity_cap_bps?: number | null;
-    locked_until_trade_date: string | null;
     l2_trigger_drawdown_bps: number;
     post_breaker_equity_bps: number;
     deconcentration_preemptive_active: boolean;
     policy_version: string;
+  } & ({
+    risk_anchor_status: 'UNVERIFIED';
+    // Only a previously recorded L2 lock can be stated without a verified anchor.
+    circuit_breaker_status?: 'L2_LOCKED';
+    drawdown_control_stage?: 'L2_LOCKED';
+    locked_until_trade_date?: string | null;
+  } | {
+    risk_anchor_status?: 'VERIFIED';
+    effective_regime: V3ActionEngineOutput['router']['effective_regime'];
+    circuit_breaker_status: V3ActionEngineOutput['router']['circuit_breaker_status'];
+    drawdown_control_stage?: V3ActionEngineOutput['router']['drawdown_control_stage'];
+    drawdown_equity_cap_bps?: number | null;
+    locked_until_trade_date: string | null;
     hwm_nav_cents: number;
     hwm_date: string;
     hwm_drawdown_pct: number;
@@ -564,8 +572,8 @@ export interface V3CockpitSummary {
     lifeline_buffer_pct: number;
     sub_strategies: V3ActionEngineOutput['router']['sub_strategies'];
     sub_strategies_zh: V3ActionEngineOutput['router']['sub_strategies_zh'];
-  };
-  deconcentration: {
+  });
+  deconcentration?: {
     plan_present: boolean;
     ts_code: string;
     plan_status: V3ActionEngineOutput['deconcentration']['plan_status'];
@@ -609,7 +617,7 @@ export interface V3CockpitSummary {
   reconciliation_reminder: V3ActionEngineOutput['reconciliation_reminder'];
   super_etf_candidates: V3ActionEngineOutput['super_etf_candidates'];
   cross_border_monitor: V3ActionEngineOutput['cross_border_monitor'];
-  stock_swing_candidates: V3ActionEngineOutput['stock_swing_candidates'];
+  stock_swing_candidates?: V3ActionEngineOutput['stock_swing_candidates'];
   sector_pioneer_candidates?: V3ActionEngineOutput['sector_pioneer_candidates'];
   align_summary?: V3ActionEngineOutput['align_summary'];
   actions_summary: Array<{
@@ -1590,7 +1598,7 @@ function buildDecisionComparison(input: {
       top_weight: focus?.weight ?? null, equity_weight: baseline.exposure_after.equity_weight },
     sellable, options: [hold, reduce, add, rotate, defensive, noAction],
     cash_plan: cashPlan,
-    decision_plans: decisionPlans,
+    decision_plans: input.gateReasons.some(reason => reason.code === 'risk_anchor_unverified') ? [] : decisionPlans,
     scenario_matrix: scenarioMatrix,
     note: '五个情景方案加现金建仓/加仓比较均为非执行研究比较（executable 恒为 false：研究比较不是下单授权），但风险轨与 Alpha 轨分列披露：'
       + 'risk_track 只列账户/权限/费用/行情门控，alpha_track 只在轮动轨出现。'
@@ -2020,12 +2028,17 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
     }
   }
 
-  if (engineOut?.router.risk_anchor_unverified) {
+  const riskAnchorUnverified = engineOut?.router.risk_anchor_unverified === true;
+  const riskAnchorDetail = '历史高水位口径未核验；保留现有保护，不确认本日回撤或执行就绪。';
+  if (riskAnchorUnverified) {
     gateSatisfied = false;
-    gateReasons.push({ code: 'risk_anchor_unverified', detail: '历史高水位口径未核验；保留现有保护，不确认本日回撤或执行就绪。' });
+    gateReasons.push({ code: 'risk_anchor_unverified', detail: riskAnchorDetail });
   }
+  // Even illustrative plans can claim a newly triggered L2 from a fallback peak.
   const ctx: ActionContext = { summary, asOf, gateSatisfied, fees, lots, candidates: screening, engineOut };
-  const built = maxActions === 0 ? { actions: [] as ActionPlan[], blockers: [] as string[] } : buildActions(ctx);
+  const built = maxActions === 0 || riskAnchorUnverified
+    ? { actions: [] as ActionPlan[], blockers: [] as string[] }
+    : buildActions(ctx);
   // 执行清单保留全部动作；只有一页摘要（first_section）按 maxActions 截断。
   const allActions = built.actions;
 
@@ -2036,7 +2049,7 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
   const quotesNotReady = [...new Set([...(summary.data_quality?.quotes?.stale ?? []), ...(summary.data_quality?.quotes?.not_ready ?? []), ...(summary.data_quality?.quotes?.missing ?? [])])];
   const quotesComplete = quotesNotReady.length === 0 && quotesReady.length > 0;
   let status: DailyReportStatus;
-  if (insufficient) status = 'DATA_INSUFFICIENT';
+  if (insufficient || riskAnchorUnverified) status = 'DATA_INSUFFICIENT';
   else if (allActions.length === 0) status = quotesComplete ? 'NO_ACTION' : 'DATA_INSUFFICIENT';
   else status = gateSatisfied && anyExecutableLeg ? 'ACTIONABLE' : 'ILLUSTRATIVE';
 
@@ -2058,7 +2071,7 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
 
   // ---- 观察触发条件：NO_ACTION 时由“阻塞原因”与持仓质量共同给出，并补充 V3 核心触发线。
   const v3Triggers: string[] = [];
-  if (engineOut) {
+  if (engineOut && !riskAnchorUnverified) {
     if (engineOut.deconcentration.plan_present) {
       const dec = engineOut.deconcentration;
       const hasOpenExcess = dec.tranches.some(t => t.status === 'PENDING' || t.status === 'TRIGGERED');
@@ -2138,27 +2151,29 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
     );
     v3Triggers.push('跨境 ETF 买入红线：最新净值折溢价高于 +2.5% 或净值滞后超 3 个交易日一律拦截禁买');
   }
-  const observationTriggers = status === 'NO_ACTION'
-    ? [
-        ...built.blockers,
-        ...v3Triggers,
-        '任一只持仓的缓存收盘跌破最近 20 日最低收盘（需在下一交易日收盘后核对）',
-        '市场反证项数量超过支持项数量',
-        '持仓行情质量从 READY 降为 STALE/NOT_READY',
-        '账户快照被用户确认为当前账户且与目标交易日同日',
-      ]
-    : status === 'DATA_INSUFFICIENT'
+  const observationTriggers = riskAnchorUnverified
+    ? ['核验历史高水位口径后重算；当前不能确认新熔断、解除旧锁或可执行委托。']
+    : status === 'NO_ACTION'
       ? [
           ...built.blockers,
-          ...(() => {
-            const notReady = [...(summary.data_quality?.quotes?.stale ?? []), ...(summary.data_quality?.quotes?.not_ready ?? []), ...(summary.data_quality?.quotes?.missing ?? [])];
-            return notReady.length
-              ? [`触发条件：${[...new Set(notReady)].join('、')} 的目标交易日 fund_daily 收盘 bar 落库且通过 OHLC 校验；此前不把“继续持有”当作已证明的最优选择。`]
-              : [];
-          })(),
-          '失效条件：出现新的、可复核的重大持仓风险事实时，本“数据不足”结论立即失效并重新评估。',
+          ...v3Triggers,
+          '任一只持仓的缓存收盘跌破最近 20 日最低收盘（需在下一交易日收盘后核对）',
+          '市场反证项数量超过支持项数量',
+          '持仓行情质量从 READY 降为 STALE/NOT_READY',
+          '账户快照被用户确认为当前账户且与目标交易日同日',
         ]
-      : [...built.blockers, ...v3Triggers];
+      : status === 'DATA_INSUFFICIENT'
+        ? [
+            ...built.blockers,
+            ...(() => {
+              const notReady = [...(summary.data_quality?.quotes?.stale ?? []), ...(summary.data_quality?.quotes?.not_ready ?? []), ...(summary.data_quality?.quotes?.missing ?? [])];
+              return notReady.length
+                ? [`触发条件：${[...new Set(notReady)].join('、')} 的目标交易日 fund_daily 收盘 bar 落库且通过 OHLC 校验；此前不把“继续持有”当作已证明的最优选择。`]
+                : [];
+            })(),
+            '失效条件：出现新的、可复核的重大持仓风险事实时，本“数据不足”结论立即失效并重新评估。',
+          ]
+        : [...built.blockers, ...v3Triggers];
 
   const market = summary.market_context ?? {};
   const evidence = summary.market_evidence ?? { support: [], contradiction: [] };
@@ -2307,6 +2322,13 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
   const v3Cockpit: V3CockpitSummary | undefined = engineOut
     ? (() => {
         const approvedPolicy = v3Policy;
+        const { router } = engineOut;
+        const recordedL2 = riskAnchorUnverified && router.circuit_breaker_status === 'L2_LOCKED';
+        const riskLabel = riskAnchorUnverified
+          ? recordedL2
+            ? '高水位口径待核验；保留原有二级熔断锁定，不自动解除'
+            : '高水位口径待核验；不据此判定回撤或熔断'
+          : router.circuit_breaker_label_zh;
         return {
           schema: 'v3-offensive-cockpit/1.0',
           as_of_trade_date: asOf,
@@ -2351,10 +2373,12 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
           style: engineOut.market_regime.style,
           style_label_zh: engineOut.market_regime.style_label_zh,
           style_spread_20d_pp: engineOut.market_regime.style_spread_20d_pct,
-          target_equity_bps: engineOut.router.targets.target_equity_bps,
-          defensive_cash_bps: engineOut.router.targets.defensive_cash_bps,
-          target_equity_pct: r2(engineOut.router.targets.target_equity_bps / 100),
-          defensive_cash_pct: r2(engineOut.router.targets.defensive_cash_bps / 100),
+          ...(riskAnchorUnverified ? {} : {
+            target_equity_bps: router.targets.target_equity_bps,
+            defensive_cash_bps: router.targets.defensive_cash_bps,
+            target_equity_pct: r2(router.targets.target_equity_bps / 100),
+            defensive_cash_pct: r2(router.targets.defensive_cash_bps / 100),
+          }),
           pct_above_ma60: engineOut.market_regime.breadth.pct_above_ma60,
           pct_above_ma20: engineOut.market_regime.breadth.pct_above_ma20 ?? null,
           amount_vs_ma20: engineOut.market_regime.breadth.amount_vs_ma20,
@@ -2391,19 +2415,19 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
           warning: engineOut.fundamental_regime.warning,
           summary_zh: engineOut.fundamental_regime.summary_zh,
         },
-        fvo: {
-          overlay_id: engineOut.router.fvo.active_row?.overlay_id ?? null,
-          raw_delta_bps: engineOut.router.fvo.raw_delta_bps,
-          effective_delta_bps: engineOut.router.fvo.effective_delta_bps,
-          expires_trade_date: engineOut.router.fvo.active_row?.expires_trade_date ?? null,
-          attribution_60d_bps: engineOut.router.fvo.attribution_60d_bps,
-          band_halved: engineOut.router.fvo.band_halved,
-          zeroed_reason: engineOut.router.fvo.zeroed_reason,
-          summary_zh: engineOut.router.fvo.summary_zh,
-        },
+        ...(!riskAnchorUnverified ? { fvo: {
+          overlay_id: router.fvo.active_row?.overlay_id ?? null,
+          raw_delta_bps: router.fvo.raw_delta_bps,
+          effective_delta_bps: router.fvo.effective_delta_bps,
+          expires_trade_date: router.fvo.active_row?.expires_trade_date ?? null,
+          attribution_60d_bps: router.fvo.attribution_60d_bps,
+          band_halved: router.fvo.band_halved,
+          zeroed_reason: router.fvo.zeroed_reason,
+          summary_zh: router.fvo.summary_zh,
+        } } : {}),
         // 右侧修复档前瞻监控：只读诊断字段，不改变任何已签发阈值；
         // 随 v3_cockpit 自动进入 dailyBrief，午间检查可直接消费。
-        ...(approvedPolicy.recovery_overlay_enabled
+        ...(approvedPolicy.recovery_overlay_enabled && !riskAnchorUnverified
           ? {
               right_side_inflection_watch: buildRightSideInflectionWatch({
                 history: engineOut.market_regime.history,
@@ -2434,7 +2458,7 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
           const iceTxt = (mr.ice10_remaining_days ?? 0) > 0
             ? `，冰点阻尼窗口余 ${mr.ice10_remaining_days} 日`
             : '';
-          const technical_zh = `${mr.regime_label_zh}（${mr.style_label_zh}，站上60日线 ${pct60Txt}${iceTxt}；${engineOut.router.circuit_breaker_label_zh}）`;
+          const technical_zh = `${mr.regime_label_zh}（${mr.style_label_zh}，站上60日线 ${pct60Txt}${iceTxt}；${riskLabel}）`;
           const erpPctTxt = fr.erp_pct_756 !== null ? `${(fr.erp_pct_756 * 100).toFixed(1)}%` : '待补充';
           const bpPctTxt = fr.bp_pct_756 !== null ? `${(fr.bp_pct_756 * 100).toFixed(1)}%` : '待补充';
           const dvTxt = fr.dv_lowvol_bps !== null ? `${(fr.dv_lowvol_bps / 100).toFixed(2)}%` : '待补充';
@@ -2446,40 +2470,50 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
           const ediTxt = fr.edi_bps !== null
             ? `${fr.edi_bps >= 0 ? '+' : ''}${(fr.edi_bps / 100).toFixed(1)}%`
             : '待补充';
-          const fvoTxt = fvo.effective_delta_bps === 0
-            ? '0 主观偏移，纯系统运行'
-            : fvo.summary_zh;
+          const fvoTxt = riskAnchorUnverified
+            ? '高水位口径待核验，暂不确认有效偏移'
+            : fvo.effective_delta_bps === 0 ? '0 主观偏移，纯系统运行' : fvo.summary_zh;
           const forward_view_zh = `只读参考：国债10Y-1Y期限利差 ${spreadTxt}，季报盈利扩散度 ${ediTxt}；主观视角：${fvoTxt}`;
           return { technical_zh, fundamental_zh, forward_view_zh };
         })(),
         router: {
-          effective_regime: engineOut.router.effective_regime,
-          circuit_breaker_status: engineOut.router.circuit_breaker_status,
-          circuit_breaker_label_zh: engineOut.router.circuit_breaker_label_zh,
-          ...(engineOut.router.risk_anchor_unverified ? { risk_anchor_status: 'UNVERIFIED' as const } : {}),
-          drawdown_control_mode: engineOut.router.drawdown_control_mode,
-          drawdown_control_stage: engineOut.router.drawdown_control_stage,
-          drawdown_equity_cap_bps: engineOut.router.drawdown_equity_cap_bps,
-          locked_until_trade_date: engineOut.router.locked_until_trade_date,
-          l2_trigger_drawdown_bps: engineOut.router.l2_trigger_drawdown_bps,
-          post_breaker_equity_bps: engineOut.router.post_breaker_equity_bps,
-          deconcentration_preemptive_active: engineOut.router.deconcentration_preemptive_active,
-          policy_version: engineOut.router.policy_version,
-          hwm_nav_cents: engineOut.router.anchor_snapshot.hwm_nav_cents,
-          hwm_date: engineOut.router.anchor_snapshot.hwm_date,
-          hwm_drawdown_pct: engineOut.router.anchor_snapshot.hwm_drawdown_pct,
-          work_hwm_nav_cents: engineOut.router.anchor_snapshot.work_hwm_nav_cents,
-          work_hwm_date: engineOut.router.anchor_snapshot.work_hwm_date,
-          work_hwm_drawdown_pct: engineOut.router.anchor_snapshot.work_hwm_drawdown_pct,
-          ramp_until_trade_date: engineOut.router.ramp_until_trade_date,
-          ramp_factor_bps: engineOut.router.ramp_factor_bps,
-          lifeline_nav_cents: engineOut.router.anchor_snapshot.lifeline_nav_cents,
-          lifeline_buffer_cents: engineOut.router.anchor_snapshot.lifeline_buffer_cents,
-          lifeline_buffer_pct: engineOut.router.anchor_snapshot.lifeline_buffer_pct,
-          sub_strategies: engineOut.router.sub_strategies,
-          sub_strategies_zh: engineOut.router.sub_strategies_zh,
+          circuit_breaker_label_zh: riskLabel,
+          ...(approvedPolicy.version === 'v3.4.1' ? { risk_evidence_version: 1 as const } : {}),
+          drawdown_control_mode: router.drawdown_control_mode,
+          l2_trigger_drawdown_bps: router.l2_trigger_drawdown_bps,
+          post_breaker_equity_bps: router.post_breaker_equity_bps,
+          deconcentration_preemptive_active: router.deconcentration_preemptive_active,
+          policy_version: router.policy_version,
+          ...(riskAnchorUnverified ? {
+            risk_anchor_status: 'UNVERIFIED' as const,
+            ...(recordedL2 ? {
+              circuit_breaker_status: 'L2_LOCKED' as const,
+              drawdown_control_stage: 'L2_LOCKED' as const,
+              locked_until_trade_date: router.locked_until_trade_date,
+            } : {}),
+          } : {
+            ...(approvedPolicy.version === 'v3.4.1' ? { risk_anchor_status: 'VERIFIED' as const } : {}),
+            effective_regime: router.effective_regime,
+            circuit_breaker_status: router.circuit_breaker_status,
+            drawdown_control_stage: router.drawdown_control_stage,
+            drawdown_equity_cap_bps: router.drawdown_equity_cap_bps,
+            locked_until_trade_date: router.locked_until_trade_date,
+            hwm_nav_cents: router.anchor_snapshot.hwm_nav_cents,
+            hwm_date: router.anchor_snapshot.hwm_date,
+            hwm_drawdown_pct: router.anchor_snapshot.hwm_drawdown_pct,
+            work_hwm_nav_cents: router.anchor_snapshot.work_hwm_nav_cents,
+            work_hwm_date: router.anchor_snapshot.work_hwm_date,
+            work_hwm_drawdown_pct: router.anchor_snapshot.work_hwm_drawdown_pct,
+            ramp_until_trade_date: router.ramp_until_trade_date,
+            ramp_factor_bps: router.ramp_factor_bps,
+            lifeline_nav_cents: router.anchor_snapshot.lifeline_nav_cents,
+            lifeline_buffer_cents: router.anchor_snapshot.lifeline_buffer_cents,
+            lifeline_buffer_pct: router.anchor_snapshot.lifeline_buffer_pct,
+            sub_strategies: router.sub_strategies,
+            sub_strategies_zh: router.sub_strategies_zh,
+          }),
         },
-        deconcentration: {
+        ...(!riskAnchorUnverified ? { deconcentration: {
           plan_present: engineOut.deconcentration.plan_present,
           ts_code: engineOut.deconcentration.ts_code,
           plan_status: engineOut.deconcentration.plan_status,
@@ -2520,12 +2554,13 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
           grind_guards: engineOut.deconcentration.grind_guards,
           status_summary_zh: engineOut.deconcentration.status_summary_zh,
         },
-        reconciliation_reminder: engineOut.reconciliation_reminder,
-        super_etf_candidates: engineOut.super_etf_candidates,
-        cross_border_monitor: engineOut.cross_border_monitor,
         stock_swing_candidates: engineOut.stock_swing_candidates,
         sector_pioneer_candidates: engineOut.sector_pioneer_candidates,
         ...(engineOut.align_summary ? { align_summary: engineOut.align_summary } : {}),
+        } : {}),
+        reconciliation_reminder: engineOut.reconciliation_reminder,
+        super_etf_candidates: engineOut.super_etf_candidates,
+        cross_border_monitor: engineOut.cross_border_monitor,
         actions_summary: executionActions.map((act, idx) => ({
           priority: act.priority ?? engineOut.actions[idx]?.priority ?? 'P3',
           code: act.code,
@@ -2563,7 +2598,8 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
       heading: '下一交易日最值得做的 0-3 个动作及理由',
       count: normalizedActions.length,
       actions: normalizedActions,
-      no_action_reason: status === 'NO_ACTION'
+      no_action_reason: riskAnchorUnverified ? riskAnchorDetail
+        : status === 'NO_ACTION'
         ? built.blockers.length > 0
           ? `没有可复核的证据支持下一交易日的交易动作：${built.blockers[0]}`
           : '没有可复核的证据支持下一交易日的交易动作：行情质量、市场证据与候选比较都没有形成可执行的优势。'
@@ -2598,7 +2634,7 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
     data_quality: {
       status: summary.data_quality?.status ?? 'INSUFFICIENT',
       summary_status: summary.status,
-      missing_fields: summary.data_quality?.missing_fields ?? [],
+      missing_fields: [...(summary.data_quality?.missing_fields ?? []), ...(riskAnchorUnverified ? ['risk_anchor'] : [])],
       quotes: {
         ready: summary.data_quality?.quotes?.ready ?? [],
         stale: summary.data_quality?.quotes?.stale ?? [],
