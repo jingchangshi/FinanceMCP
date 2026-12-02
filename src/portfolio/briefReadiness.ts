@@ -3,6 +3,7 @@ import { resolveAccountState } from './accounts.js';
 import { describeEventCoverage } from './accountEvidence.js';
 import { normalizeInstrumentCode, normalizeSecurityCode } from './instrument.js';
 import { readAccountCompleteness, settlementCalendarFromDb } from './ledger.js';
+import { readRiskRestartDate } from './riskRestart.js';
 
 function record(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -117,14 +118,16 @@ export function describeBriefReadiness(options: {
   }
   const declaration = brief ? readAccountCompleteness(db, accountId) : null;
   const coverage = describeEventCoverage(declaration, replayDate);
-  if (brief && coverage.coverage !== 'CONFIRMED_THROUGH_REPLAY_DATE') reasons.add(coverage.coverage);
   const recordedMs = timestampMs(declaration?.updated_at);
   const generatedMs = timestampMs(brief?.generated_at);
   const recordedDay = recordedMs === null ? null : shanghaiDateFormat.format(recordedMs).replaceAll('-', '');
   const declarationTiming = recordedMs === null || generatedMs === null || recordedDay === null || !tradeDate
     ? 'UNKNOWN'
     : recordedMs > generatedMs || recordedDay > tradeDate ? 'RECORDED_AFTER_REPORT_OR_TARGET_DATE' : 'NOT_RECORDED_AFTER_CUTOFF';
-  if (declaration && declarationTiming !== 'NOT_RECORDED_AFTER_CUTOFF') {
+  const availableAtGeneration = recordedMs !== null && generatedMs !== null && recordedMs <= generatedMs;
+  const coveredAtGeneration = coverage.retrospectively_declared_through_replay && availableAtGeneration;
+  if (brief && !coveredAtGeneration && coverage.coverage !== 'CONFIRMED_THROUGH_REPLAY_DATE') reasons.add(coverage.coverage);
+  if (declaration && !availableAtGeneration) {
     reasons.add(declarationTiming === 'UNKNOWN' ? 'DECLARATION_RECORD_TIMING_UNVERIFIED' : 'DECLARATION_RECORDED_LATE');
   }
   if (brief && brief.account_status !== 'REAL_ACCOUNT_VERIFIED') reasons.add('BRIEF_ACCOUNT_NOT_CONFIRMED');
@@ -183,11 +186,13 @@ export function describeBriefReadiness(options: {
     },
     account_evidence: {
       account_id: accountId,
+      risk_measurement_start_trade_date: readRiskRestartDate(db, accountId),
       target_trade_date: tradeDate,
       replay_as_of_trade_date: replayDate,
       last_replayed_event_date: lastEventDate,
       cached_holdings_match_replay: holdingsMatch,
       event_completeness: coverage,
+      declaration_available_at_report_generation: declaration ? availableAtGeneration : null,
       declaration_record_timing: declarationTiming,
       declaration_recorded_at: declaration?.updated_at ?? null,
     },

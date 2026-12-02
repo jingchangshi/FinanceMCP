@@ -176,8 +176,8 @@ function readLatestFundNav(marketDb: DatabaseSync | null, tsCode: string, asOfDa
   if (!marketTableExists(marketDb, 'fund_nav')) return null;
   try {
     const row = marketDb!.prepare(
-      'SELECT nav_date, unit_nav FROM fund_nav WHERE ts_code = ? AND unit_nav > 0 ORDER BY nav_date DESC LIMIT 1',
-    ).get(tsCode) as { nav_date?: string; unit_nav?: number } | undefined;
+      'SELECT nav_date, unit_nav FROM fund_nav WHERE ts_code = ? AND nav_date <= ? AND unit_nav > 0 ORDER BY nav_date DESC LIMIT 1',
+    ).get(tsCode, asOfDate) as { nav_date?: string; unit_nav?: number } | undefined;
     if (!row?.nav_date || !Number.isFinite(row.unit_nav)) return null;
     let lagDays: number | null = null;
     if (marketTableExists(marketDb, 'trade_cal')) {
@@ -487,14 +487,20 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
   const useWorkHwmComparison = policy.drawdown_control_mode !== 'HARD_STEP_LOCK';
   const referenceHwmCents = useWorkHwmComparison ? workHwmNavCents : hwmNavCents;
   const blockedByCurrentRiskBasis = policy.version === 'v3.4.1' && referenceHwmCents === null;
-  const executionReadiness = blockedByCurrentRiskBasis ? {
+  const changedSinceBrief = brief?.v3_cockpit?.router?.risk_evidence_version === 1 && previousOpenDate !== null
+    && state.reconstruction?.last_event_date != null && state.reconstruction.last_event_date > previousOpenDate;
+  const executionReadiness = blockedByCurrentRiskBasis || changedSinceBrief ? {
     ...readiness,
     state: 'BLOCKED' as const,
-    reasons: [...new Set([...readiness.reasons, 'RISK_ANCHOR_UNVERIFIED'])],
+    reasons: [...new Set([...readiness.reasons,
+      ...(blockedByCurrentRiskBasis ? ['RISK_ANCHOR_UNVERIFIED'] : []),
+      ...(changedSinceBrief ? ['ACCOUNT_EVENTS_AFTER_BRIEF'] : []),
+    ])],
   } : readiness;
-  const blockedByAccountEvidence = brief?.v3_cockpit?.router?.risk_evidence_version === 1 && readiness.state === 'BLOCKED';
+  const blockedByAccountEvidence = brief?.v3_cockpit?.router?.risk_evidence_version === 1 && executionReadiness.state === 'BLOCKED';
+  const brokerUnverified = brief?.v3_cockpit?.router?.risk_evidence_version === 1 && readiness.state === 'BROKER_UNVERIFIED';
   const rightSideHintZh = rightSideWatch && briefAllowsExecution && heldQuotesComplete && anchorQuotesComplete
-    && !blockedByCurrentRiskBasis && !blockedByAccountEvidence
+    && !blockedByCurrentRiskBasis && !blockedByAccountEvidence && !brokerUnverified
     ? rightSideInflectionWatchHintZh(rightSideWatch as any, { middayCoherentThrust: anchorThrust.triggered })
     : null;
   const liveReferenceDrawdownPct = useWorkHwmComparison ? liveWorkHwmDrawdownPct : liveHwmDrawdownPct;
@@ -562,6 +568,7 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
       const blockedCheck = !briefAllowsExecution ? 'BRIEF_NOT_ACTIONABLE'
         : blockedByCurrentRiskBasis ? 'RISK_ANCHOR_UNVERIFIED'
         : blockedByAccountEvidence ? 'ACCOUNT_EVIDENCE_BLOCKED'
+        : brokerUnverified ? 'BROKER_UNVERIFIED'
         : !briefExecutable ? 'LEG_NOT_EXECUTABLE'
         : !actionExecutable ? 'ACTION_NOT_EXECUTABLE'
         : !q ? 'QUOTE_MISSING'
@@ -809,6 +816,8 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
     checklist.push('上一交易日日报不可执行，计划腿仅供参考。');
   } else if (blockedByCurrentRiskBasis || blockedByAccountEvidence) {
     checklist.push('账户或高水位证据待核验，盘中报价仅供观察。');
+  } else if (brokerUnverified) {
+    checklist.push('策略候选已生成，但券商可用资金和可卖数量未核验；当前仅供观察。');
   } else {
     if (plannedQuoteCoverage.missing_codes.length) {
       checklist.push(`部分计划腿缺少今日报价（${plannedQuoteCoverage.missing_codes.join('、')}），相应动作仅供参考。`);
@@ -848,7 +857,7 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
     }
   }
   // 单标的有效报价仍保留在 holdings_check；账户估值不完整时不生成持仓操作提示。
-  for (const h of heldQuotesComplete && !blockedByCurrentRiskBasis && !blockedByAccountEvidence ? holdingsCheck : []) {
+  for (const h of heldQuotesComplete && !blockedByCurrentRiskBasis && !blockedByAccountEvidence && !brokerUnverified ? holdingsCheck : []) {
     if (h.intraday_flags.includes('STOP_BREACHED_INTRADAY_WATCH_CLOSE')) {
       checklist.push(`🔎 持仓 ${h.ts_code} 盘中跌破 -8% 硬止损参考位（¥${h.hard_stop_cny}），若 14:45–15:00 未收回按规则执行止损/次日离场。`);
     }
@@ -908,6 +917,7 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
       treat_wealth_as_cash_equivalent: policy.treat_wealth_as_cash_equivalent,
       live_total_assets_cents: liveTotalAssetsCents,
       live_investable_nav_cents: liveInvestableNavCents,
+      risk_measurement_start_trade_date: executionReadiness.account_evidence.risk_measurement_start_trade_date,
       risk_anchor_status: referenceHwmCents === null ? 'UNVERIFIED' : 'VERIFIED',
       hwm_nav_scope: referenceHwmCents === null ? null : hwmNavScope,
       nav_for_hwm_cents: referenceHwmCents === null ? null : navForHwmCents,

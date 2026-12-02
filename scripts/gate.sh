@@ -47,6 +47,7 @@ node scripts/check-secrets.mjs --tracked
       test/v341-policy-release.test.mjs \
       test/v341-default-policy.test.mjs \
       test/v341-cash-reservoir.test.mjs \
+      test/v341-risk-restart.test.mjs \
       test/v340-parity.test.mjs \
       test/v331-parity-conformance.test.mjs \
       test/fvo-attribution.test.mjs \

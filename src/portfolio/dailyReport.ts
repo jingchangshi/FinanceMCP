@@ -1,3 +1,4 @@
+import { readRiskRestartDate } from './riskRestart.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { buildPortfolioRiskState, loadActiveRiskPolicy } from './riskPolicy.js';
 import { createHash } from 'node:crypto';
@@ -541,6 +542,7 @@ export interface V3CockpitSummary {
   router: {
     circuit_breaker_label_zh: string;
     risk_evidence_version?: 1;
+    risk_measurement_start_trade_date?: string;
     drawdown_control_mode?: V3ActionEngineOutput['router']['drawdown_control_mode'];
     l2_trigger_drawdown_bps: number;
     post_breaker_equity_bps: number;
@@ -2029,6 +2031,7 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
   }
 
   const riskAnchorUnverified = engineOut?.router.risk_anchor_unverified === true;
+  const riskMeasurementStart = readRiskRestartDate(portfolioDb, accountId);
   const riskAnchorDetail = '历史高水位口径未核验；保留现有保护，不确认本日回撤或执行就绪。';
   if (riskAnchorUnverified) {
     gateSatisfied = false;
@@ -2478,6 +2481,7 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
         })(),
         router: {
           circuit_breaker_label_zh: riskLabel,
+          ...(riskMeasurementStart && riskMeasurementStart <= asOf ? { risk_measurement_start_trade_date: riskMeasurementStart } : {}),
           ...(approvedPolicy.version === 'v3.4.1' ? { risk_evidence_version: 1 as const } : {}),
           drawdown_control_mode: router.drawdown_control_mode,
           l2_trigger_drawdown_bps: router.l2_trigger_drawdown_bps,

@@ -28,6 +28,7 @@ import { buildLayeredScreen } from '../ashare/layeredScreen.js';
 import { buildBenchmarkComparison } from './benchmarks.js';
 import { runFeeCommand, FEE_USAGE } from './feeCli.js';
 import { runRiskPolicyCommand, RISK_POLICY_USAGE } from './riskPolicyCli.js';
+import { restartProspectiveRisk } from './riskRestart.js';
 import { parseTradeCsv } from './tradeImport.js';
 import { cancelDeconcentrationPlan, calibrateDeconcentrationPlan } from './deconcentrationPlan.js';
 import {
@@ -88,6 +89,8 @@ export const PORTFOLIO_USAGE = `用法: finance-ashare portfolio-<command> [opti
                                                        批量导入 JSON 或券商 CSV（UTF-8）；默认冲突即整批回滚
 ${FEE_USAGE}
 ${RISK_POLICY_USAGE}
+  portfolio-risk-restart --account ID --date YYYYMMDD --initial-principal-cents N [--confirm] [--db PATH] [--market-db PATH]
+                                                       前瞻起点：默认只读预览；明确确认后原子归档未版本化旧锚并建立当日收盘基线
   portfolio-ledger-replay --account ID [--as-of YYYYMMDD] [--db PATH]
                                                        重放持仓/现金/成本/已实现盈亏
   portfolio-diluted-cost --account ID [--as-of YYYYMMDD] [--db PATH]
@@ -490,6 +493,31 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
     case 'portfolio-research-summary':
       // 研究模式晚间摘要：只读账户库与市场缓存，输出永远不是 ACTIONABLE。
       return runResearchSummaryCommand(h);
+    case 'portfolio-risk-restart': {
+      const accountId = requireArg(h, 'account');
+      const tradeDate = h.ymd(requireArg(h, 'date'), '--date');
+      const expectedPrincipalCents = Number(requireArg(h, 'initial-principal-cents'));
+      const apply = h.flag('confirm');
+      const dbPath = h.arg('db') ?? portfolioDbPath();
+      const marketPath = h.arg('market-db') ?? ashareDbPath();
+      if (!existsSync(dbPath)) throw new Error('账户库不存在');
+      const db = openPortfolioDb(dbPath, { writable: false, marketPath });
+      const market = openMarketCache(marketPath);
+      try {
+        if (!market) throw new Error('无法只读打开市场库');
+        const preview = restartProspectiveRisk({ db, market, accountId, tradeDate, expectedPrincipalCents, apply: false });
+        if (!apply || preview.status === 'ALREADY_APPLIED') h.print(preview);
+        else {
+          const writer = openPortfolioDb(dbPath, { marketPath });
+          try { h.print(restartProspectiveRisk({ db: writer, market, accountId, tradeDate, expectedPrincipalCents, apply: true })); }
+          finally { writer.close(); }
+        }
+      } finally {
+        db.close();
+        market?.close();
+      }
+      return true;
+    }
     case 'portfolio-completeness-set': {
       const accountId = requireArg(h, 'account');
       if (!h.flag('confirm')) throw new Error('声明账本完整性需要显式 --confirm（该动作只能由用户本人执行）');

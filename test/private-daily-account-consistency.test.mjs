@@ -266,6 +266,14 @@ test('MCP adds dated execution evidence without editing cached candidates or tre
     assert.ok(late.reasons.includes('DECLARATION_RECORDED_LATE'));
     declare('20261020', DATE);
     assert.ok(brief({ as_of_trade_date: DATE }).execution_readiness.reasons.includes('DECLARATION_AFTER_REPLAY_DATE'));
+    writeDailyBrief(path, { ...complete, generated_at: '2026-10-20T12:20:01Z' });
+    const regenerated = brief({ as_of_trade_date: DATE }).execution_readiness;
+    assert.equal(regenerated.state, 'BROKER_UNVERIFIED');
+    assert.equal(regenerated.account_evidence.declaration_record_timing, 'RECORDED_AFTER_REPORT_OR_TARGET_DATE');
+    assert.equal(regenerated.account_evidence.declaration_available_at_report_generation, true);
+    assert.equal(regenerated.account_evidence.event_completeness.retrospectively_declared_through_replay, true);
+    assert.equal(regenerated.can_present_as_executable, false);
+    writeDailyBrief(path, complete);
     t.mock.timers.setTime(new Date('2026-10-19T12:20:00Z').getTime());
     declare(DATE, DATE);
 
