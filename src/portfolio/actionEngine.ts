@@ -149,6 +149,7 @@ export interface AlignSummaryView {
   p3_sold_cents: number;
   unmanaged_legacy_before_cents: number;
   unmanaged_legacy_after_cents: number;
+  /** All remaining risk assets (including new buys) at reference prices, over starting investable NAV. */
   post_action_risk_equity_bps: number;
   target_equity_cap_bps: number;
   chassis_target_count: number;
@@ -2675,6 +2676,20 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
 
     actions.forEach((action, index) => { action.rank = index + 1; });
 
+    // A new holding may come from the full candidate pool, not the Super ETF or
+    // original holdings lookup. Use the final plan's buy quote for its projection.
+    const plannedBuyPrices = new Map<string, number>();
+    for (const { legs } of actions) {
+      for (const leg of legs) {
+        if (leg.side === 'BUY' && leg.price_milli > 0) plannedBuyPrices.set(leg.ts_code, leg.price_milli);
+      }
+    }
+    const projectionPriceMilliOf = (code: string) => plannedBuyPrices.get(code) ?? (
+      priceMilliOf(code)
+      || (screenedStockCandidates.find(c => c.ts_code === code)?.entry_ref_price_milli ?? 0)
+      || (sectorPioneerCandidates.find(c => c.ts_code === code)?.close_milli ?? 0)
+    );
+
     // 计算 V2 alignSummary
     let unmanagedLegacyAfterCents = 0;
     let postRiskEquityTotalCents = 0;
@@ -2682,9 +2697,7 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
     let maxSlotDriftBpsAfter = 0;
     for (const [code, qty] of workingQty.entries()) {
       if (!(qty > 0) || !isRiskEquityHolding(code)) continue;
-      const pm = priceMilliOf(code)
-        || (screenedStockCandidates.find(c => c.ts_code === code)?.entry_ref_price_milli ?? 0)
-        || (sectorPioneerCandidates.find(c => c.ts_code === code)?.close_milli ?? 0);
+      const pm = projectionPriceMilliOf(code);
       if (!(pm > 0)) continue;
       const mv = roundCent(qty * (pm / 10));
       postRiskEquityTotalCents += mv;
@@ -2698,9 +2711,7 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
       }
       if (!isRiskEquitySleeve(slot.sleeve) && slot.sleeve !== 'UNMANAGED_LEGACY') continue;
       const qty = workingQty.get(slot.ts_code) ?? 0;
-      const pm = priceMilliOf(slot.ts_code)
-        || (screenedStockCandidates.find(c => c.ts_code === slot.ts_code)?.entry_ref_price_milli ?? 0)
-        || (sectorPioneerCandidates.find(c => c.ts_code === slot.ts_code)?.close_milli ?? 0);
+      const pm = projectionPriceMilliOf(slot.ts_code);
       const postMv = qty > 0 && pm > 0 ? roundCent(qty * (pm / 10)) : 0;
       const driftBps = investableAssetsCents > 0
         ? Math.round((Math.abs(postMv - slot.target_cents) / investableAssetsCents) * 10000)

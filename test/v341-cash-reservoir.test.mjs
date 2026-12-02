@@ -382,10 +382,11 @@ test('CASH_EQUIVALENT cash_reservoir: starting + sell net - buy net == ending to
   const db = freshPortfolioDb();
   // ¥30,000 non-target legacy (30%) + ¥70,000 cash: glide sells the legacy, then rebuilds
   // the low-vol/gold chassis, so both sell proceeds and buy outflow are non-zero.
+  const holdings = [holding({ code: '159558.SZ', name: '半导体设备ETF', qty: 30_000, priceMilli: 1000 })];
   const out = runEngine({
     db,
     policy: cashPolicy(),
-    holdings: [holding({ code: '159558.SZ', name: '半导体设备ETF', qty: 30_000, priceMilli: 1000 })],
+    holdings,
     cashCents: 7_000_000,
     totalAssetsCents: 10_000_000,
   });
@@ -402,6 +403,10 @@ test('CASH_EQUIVALENT cash_reservoir: starting + sell net - buy net == ending to
   assert.ok(reservoir.sell_proceeds_net_cents > 0, 'sell_proceeds_net_cents must be positive');
   assert.ok(reservoir.buy_outflow_net_cents > 0, 'buy_outflow_net_cents must be positive');
   assert.notEqual(reservoir.ending_cash_cents, reservoir.starting_cash_cents);
+  const filled = applyAllLegs(out, holdings, 7_000_000, '20261126');
+  assert.ok(filled.holdings.some(h => h.ts_code === '518880.SH'), 'scenario must create a new gold position');
+  const riskCents = filled.holdings.reduce((sum, h) => sum + h.market_value_cents, 0);
+  assert.equal(out.align_summary?.post_action_risk_equity_bps, Math.round(riskCents * 10_000 / 10_000_000));
   db.close();
 });
 
@@ -572,6 +577,9 @@ test('signed v3.4.1 neutral ICE_10: exact ordered five-leg allocation and post-f
   assert.deepEqual(allLegs(out).map(leg => [
     leg.side, leg.ts_code, leg.quantity, leg.price_milli, leg.gross_cents, leg.fees_cents, leg.net_cents,
   ]), expected);
+  // All five new positions count; the gold quote is on its buy leg but not in
+  // the Super ETF price map or original holdings.
+  assert.equal(out.align_summary?.post_action_risk_equity_bps, 3455);
   assertNoBondTargetSlot(out, 'signed ICE_10');
   assertNoBondReservoirBlocker(out, 'signed ICE_10');
   assert.deepEqual(assertCashReconciliation(out, 'signed ICE_10'), {
