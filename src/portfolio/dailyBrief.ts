@@ -3,6 +3,7 @@ import {
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { portfolioDbPath } from './db.js';
+import { isDecisionSummary, type DecisionSummary } from './decisionSummary.js';
 
 /**
  * 每日行动简报缓存（chat 定时任务专用）。
@@ -98,7 +99,20 @@ export function buildDailyBrief(report: any): Record<string, any> {
     holdings: report?.holdings ?? [],
     concentration: report?.concentration ?? null,
     data_quality: report?.data_quality ?? null,
+    ...(!legacyUnverified && isDecisionSummary(report?.decision_summary) ? { decision_summary: report.decision_summary } : {}),
   };
+}
+
+/** A comparison requires exact cache identity; no directory scan or market recomputation. */
+export function readPriorDecisionSummary(paths: readonly { path: string; tradeDate: string }[], accountId: string): DecisionSummary | null {
+  for (const { path, tradeDate } of paths) {
+    const cached = readDailyBrief(path);
+    const summary: unknown = cached?.decision_summary;
+    if (cached?.account_id !== accountId || cached.as_of_trade_date !== tradeDate || !isDecisionSummary(summary)) continue;
+    if (summary.identity.account_id === accountId && summary.identity.as_of_trade_date === tradeDate
+      && summary.identity.report_id === cached.report_id && summary.identity.generated_at === cached.generated_at) return summary;
+  }
+  return null;
 }
 
 /** 原子写入：同目录临时文件 + rename，权限 0600；绝不写半截 JSON。 */

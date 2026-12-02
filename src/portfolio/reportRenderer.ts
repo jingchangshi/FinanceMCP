@@ -1,4 +1,6 @@
+import { REGIME_LABELS_ZH } from '../ashare/marketRegime.js';
 import type { DailyReportResult } from './dailyReport.js';
+import { renderDecisionSummaryMarkdown } from './decisionSummary.js';
 
 /**
  * 中文日报双层渲染器（goal-1026 第六部分 8.1–8.5）。
@@ -11,8 +13,8 @@ import type { DailyReportResult } from './dailyReport.js';
  *   只做 result 字段间的四则运算，并在附件 §12 披露算式，保证两层可对账。
  * - 用户版正文经过禁词断言（assertUserReportClean）后才返回；内部状态码在
  *   附件中原样保留（8.1：隐藏技术术语 ≠ 隐藏风险，风险全部翻译成自然语言）。
- * - 本模块只 import 类型（type-only），不在运行时依赖 dailyReport.ts，
- *   便于对同一份 JSON 快照（如 20261023 回放）离线渲染与测试。
+ * - 不在运行时依赖 dailyReport.ts，便于对同一份 JSON 快照离线渲染与测试；
+ *   旧快照仍走 A–H 兼容路径，新报告的首屏直接使用上游决策摘要。
  */
 
 export interface RenderOptions {
@@ -23,7 +25,7 @@ export interface RenderOptions {
 }
 
 export interface DailyReportRendered {
-  /** 用户版：A–H 固定结构的中文 markdown（8.1/8.2/8.4/8.5）。 */
+  /** 用户版：优先显示决策摘要，旧报告按 A–H 结构渲染。 */
   user: string;
   /** 技术审计附件：机器可读 markdown（标题 + 内嵌 JSON 块，8.3 选型）。 */
   technical: string;
@@ -909,21 +911,27 @@ function renderSectionB(r: DailyReportResult): string {
 }
 
 /** C. 我的账户：总资产/区间变化/现金/五只权重/集中风险/观察窗口回撤/对账状态。 */
-function renderSectionC(r: DailyReportResult, view: RenderView): string {
+function renderSectionC(r: DailyReportResult, view: RenderView, compact = false): string {
   const lines: string[] = [];
+  if (compact && !r.account_view.snapshot_id) return '- 缺少可核验的账户基线，不以默认值作为现金、持仓或估值。';
   const priceSource = r.account_view.revalued_basis.price_source;
   const basisNote = priceSource === 'server_cache_close'
     ? '当日收盘重估'
     : priceSource === 'snapshot_reference_price' ? '快照参考价重估' : '混合价格重估';
   lines.push(`- **总资产**：${yuan(view.total)} 元（${ymd(r.as_of_trade_date)}，${basisNote}；参考快照日期 ${isoDate(r.account_view.snapshot_as_of)}，证券数量与快照${r.account_view.quantity_consistent ? '一致' : '不一致，差异见核对说明'}）。`);
-  lines.push(`- **现金**：${yuan(view.cash)} 元，占总资产 ${weightPct(view.cashRatio)}；证券市值 ${yuan(view.securities)} 元；理财/其他资产 ${yuan(view.wealth)} 元（总资产 = 证券市值 + 现金 + 理财/其他资产）。`);
+  lines.push(`- **${compact ? '账本现金' : '现金'}**：${yuan(view.cash)} 元，占总资产 ${weightPct(view.cashRatio)}；证券市值 ${yuan(view.securities)} 元；理财/其他资产 ${yuan(view.wealth)} 元（总资产 = 证券市值 + 现金 + 理财/其他资产）。${compact ? '账本现金和快照理财均不代表券商可用余额。' : ''}`);
+  if (compact && r.account_view.revalued_basis.codes_from_snapshot_price.length) {
+    lines.push(`- **估值回退**：${r.account_view.revalued_basis.codes_from_snapshot_price.join('、')} 未用当日收盘价。`);
+  }
   const snapshotTotal = r.account_view.snapshot_basis.total_assets_cents;
   const delta = view.total - snapshotTotal;
   lines.push(`- **区间变化**：与参考快照（${isoDate(r.account_view.snapshot_as_of)}）相比总资产${delta >= 0 ? '增加' : '减少'} ${yuan(Math.abs(delta))} 元——差异来自快照之后已记录的账户事件与价格重估，不是当日盈亏的精确计量。`);
-  const holdingRows = [...r.holdings].sort((a, b) => b.weight - a.weight)
-    .map(holding => `${holding.name}（${holding.ts_code}）${weightPct(holding.weight)}`);
-  lines.push(`- **五只持仓权重**：${holdingRows.join('；')}。`);
-  lines.push(`- **集中风险**：第一大持仓 ${weightPct(view.focus?.weight ?? null)}，持仓非常集中（等效持仓数约 ${pct(view.effective)} 只）——是账户的第一风险来源；集中度是风险披露，不是卖出指令。`);
+  if (!compact) {
+    const holdingRows = [...r.holdings].sort((a, b) => b.weight - a.weight)
+      .map(holding => `${holding.name}（${holding.ts_code}）${weightPct(holding.weight)}`);
+    lines.push(`- **五只持仓权重**：${holdingRows.join('；')}。`);
+    lines.push(`- **集中风险**：第一大持仓 ${weightPct(view.focus?.weight ?? null)}，持仓非常集中（等效持仓数约 ${pct(view.effective)} 只）——是账户的第一风险来源；集中度是风险披露，不是卖出指令。`);
+  }
   if (view.drawdown) {
     // Frozen labels (P1-1, goal-1109): 当前回撤（自基线高水位）/ 观察窗口内最大回撤
     // （基线至今，非全历史）/ 预警状态（按当前回撤评判，政策 <approved>）。窗口最大值
@@ -934,6 +942,10 @@ function renderSectionC(r: DailyReportResult, view: RenderView): string {
   }
   const reconciled = !r.gate.unreported_trade_risk
     && r.data_quality.tiers.account_trade_completeness.status === 'CONFIRMED_THROUGH_TARGET_DATE';
+  if (compact) {
+    lines.push(`- **账户核对**：${reconciled ? '事件完整性声明覆盖目标交易日' : '事件完整性未确认覆盖目标交易日'}（声明截至 ${ymd(r.gate.reported_events_through)}）。这不是券商对账。`);
+    return lines.join('\n');
+  }
   lines.push(reconciled
     ? `- **账户核对**：已完成——完整性声明覆盖目标交易日（最后人工核对 ${isoDate(r.gate.last_user_reconciled_at)}）。`
     : r.gate.satisfied
@@ -999,18 +1011,20 @@ function renderSectionD(r: DailyReportResult, view: RenderView): string {
   return lines.join('\n');
 }
 
-/** E. 我的五只持仓：紧凑表 + 最多 1–2 只展开。annotations 缺省时行为与旧版一致。 */
-function renderSectionE(r: DailyReportResult, annotations: AnnotationIndex = new Map()): string {
+/** 新版用户持仓只展开表格与来源；旧版保留逐项研究块。 */
+function renderSectionE(r: DailyReportResult, annotations: AnnotationIndex = new Map(), compact = false): string {
   if (!r.holdings.length) return '- 本期没有可展示的持仓。';
   const rows = [...r.holdings].sort((a, b) => b.weight - a.weight);
-  const header = '| 持仓 | 份额(份) | 摊薄成本(元) | 收盘价(元) | 当日涨跌 | 权重 | 20日相对宽基 | 研究结论 |\n|---|---|---|---|---|---|---|---|';
+  const header = `| 持仓 | 份额(份) | 摊薄成本(元) | ${compact ? '研究报价(元)' : '收盘价(元)'} | 当日涨跌 | 权重 | 20日相对宽基 | 研究结论 |\n|---|---|---|---|---|---|---|---|`;
   const table = rows.map((holding) => {
     const quote = holding.research.quote;
     const trend = holding.research.trend;
-    const stance = holding.stance === 'HOLD' ? '持有' : holding.stance === 'REDUCE' ? '减仓(研究)'
+    const stance = holding.stance === 'HOLD' ? (compact ? '观察' : '持有') : holding.stance === 'REDUCE' ? '减仓(研究)'
       : holding.stance === 'ROTATE' ? '轮动(研究)' : '等待';
     const fresh = holding.research.data.fresh && holding.bar_quality === 'READY';
-    const conclusion = fresh ? `${stance}，判断未变` : `${stance}，行情待补`;
+    const conclusion = compact
+      ? (fresh ? `${stance}（单只研究）` : '行情待补')
+      : fresh ? `${stance}，判断未变` : `${stance}，行情待补`;
     const cost = holding.diluted_cost_per_share == null ? '—' : holding.diluted_cost_per_share.toFixed(4);
     const close = quote.close_cny === null ? '—' : quote.close_cny.toFixed(3);
     const chg = quote.pct_chg === null ? '—' : `${quote.pct_chg >= 0 ? '+' : ''}${quote.pct_chg.toFixed(2)}%`;
@@ -1019,7 +1033,7 @@ function renderSectionE(r: DailyReportResult, annotations: AnnotationIndex = new
     return `| ${holding.name}(${holding.ts_code}) | ${holding.quantity.toLocaleString('en-US')} | ${cost} | ${close} | ${chg} | ${weightPct(holding.weight)} | ${excess} | ${conclusion} |`;
   }).join('\n');
   // 展开优先级：权重高且（相对表现分叉大或贴近观察触发位）的持仓，最多两只。
-  const expandable = rows.filter((holding) => {
+  const expandable = (compact ? [] : rows).filter((holding) => {
     const trend = holding.research.trend;
     const excess = trend.excess_ret20_vs_broad_pct;
     const distance = trend.distance_to_20d_low_pct;
@@ -1077,7 +1091,7 @@ function renderSectionE(r: DailyReportResult, annotations: AnnotationIndex = new
     }
     return parts.join('\n');
   });
-  const restNote = rows.length > expandable.length
+  const restNote = !compact && rows.length > expandable.length
     ? `- 其余 ${rows.length - expandable.length} 只持仓本期无重要变化，判断未变（见上表）。`
     : '';
   // 成本口径必须显式说明：券商 App 显示摊薄成本，账本按平均成本法记账，有卖出后两者会分叉。
@@ -1254,15 +1268,17 @@ function renderSectionF(r: DailyReportResult, view: RenderView, annotations: Ann
 }
 
 /** G. 风险与情景：下行担心/持有损失/降风险改善/失去反弹/风险政策预警。 */
-function renderSectionG(r: DailyReportResult, view: RenderView): string {
+function renderSectionG(r: DailyReportResult, view: RenderView, compact = false): string {
   const lines: string[] = [];
   const focus = view.focus;
-  lines.push(`- **最担心的下行情景**：${focus ? `${focus.name ?? focus.ts_code}（权重 ${weightPct(focus.weight)}）在行业景气回落下继续走低，叠加账户现金只有 ${yuan(view.cash)} 元、无缓冲` : '市场整体继续走低'}。`);
+  if (compact) {
+    if (focus) lines.push(`- **集中度**：重点持仓 ${focus.name ?? focus.ts_code}，权重 ${weightPct(focus.weight)}；单只研究判断不替代组合风控。`);
+  } else lines.push(`- **最担心的下行情景**：${focus ? `${focus.name ?? focus.ts_code}（权重 ${weightPct(focus.weight)}）在行业景气回落下继续走低，叠加账户现金只有 ${yuan(view.cash)} 元、无缓冲` : '市场整体继续走低'}。`);
   if (view.holdStressCents !== null) {
     const stressPct = r.decision_comparison.options.find(option => option.action === 'HOLD')?.risk_budget?.stress_loss_pct_of_total_assets;
     lines.push(`- **继续持有可能损失多少**：按声明式压力假设（权益类整体 -10%），证券市值约 ${yuan(Math.abs(view.holdStressCents))} 元的冲击${stressPct !== null && stressPct !== undefined ? `，约占总资产 ${pct(Math.abs(stressPct))}%` : ''}——这是压力情景口径，不是预测，也不是历史回撤。`);
   }
-  if (view.reduceStressCents !== null) {
+  if (!compact && view.reduceStressCents !== null) {
     lines.push(`- **降低风险改善什么**：若把聚焦持仓的权重降下来（同一压力假设），压力损失可降到约 ${yuan(Math.abs(view.reduceStressCents))} 元，权益占比降到约 ${view.reduceEquityWeight?.toFixed(2) ?? '—'}%；代价是失去对应的反弹参与度——按 ${weightPct(focus?.weight ?? null)} 权重，放弃该 ETF 反弹的约 ${focus ? (focus.weight * 100).toFixed(0) : '—'}%。`);
   }
   if (view.warning?.level === 'UNKNOWN') {
@@ -1281,7 +1297,7 @@ function renderSectionG(r: DailyReportResult, view: RenderView): string {
   } else {
     lines.push('- **风险政策预警**：本期没有可展示的组合风险政策状态。');
   }
-  if (r.v3_cockpit) {
+  if (r.v3_cockpit && !compact) {
     const c = r.v3_cockpit;
     lines.push(c.router.risk_anchor_status === 'UNVERIFIED'
       ? `- **动态高水位熔断防线**：${c.router.circuit_breaker_label_zh}。`
@@ -1326,9 +1342,100 @@ function renderSectionH(r: DailyReportResult): string {
   return items.slice(0, 3).map(item => `- ${item}`).join('\n');
 }
 
+/** 待核验的策略计划按服务端顺序保留，不把策略可行性标作券商执行资格。 */
+function renderCandidateDetails(r: DailyReportResult): string | null {
+  if (r.decision_summary?.status !== 'CANDIDATES' || !r.execution_plan?.actions.length) return null;
+  const lines = r.execution_plan.actions.flatMap(action => [
+    `- **${zh(action.title)}**（动作 \`${action.code}\`）`,
+    ...action.legs.map(leg => {
+      const quote = leg.price_milli == null ? '参考价未知' : `参考价 ${(leg.price_milli / 1000).toFixed(3)} 元`;
+      const fee = leg.fees_cents == null ? '预估费未知' : `预估费 ${yuan(leg.fees_cents)} 元`;
+      const quantity = leg.quantity == null ? '数量未知' : `${leg.quantity} 份`;
+      const buy = leg.execution_guard?.buy;
+      const sell = leg.execution_guard?.sell?.suspend_sell_on_reclaim;
+      const guard = buy
+        ? `；追价上限 ${pctPoint(buy.max_ref_gap_pct)}，若适用则核对 ETF 溢价上限 ${pctPoint(buy.max_etf_premium_pct)} 与净值滞后上限 ${buy.max_nav_lag_trade_days} 个交易日`
+        : sell?.enabled && sell.reclaim_ma20
+          ? `；同一指数锚点涨幅达 ${pctPoint(sell.anchor_min_gain_pct)} 且预估量能达 ${sell.anchor_min_vol_pace} 倍，并且标的${sell.mode === 'INSTRUMENT_RECLAIM_MA20' ? '收复 20 日均线' : `收复 20 日均线或满足盘中反攻条件（最低涨幅 ${pctPoint(sell.min_intraday_rebound_pct)}，现价不低于开盘且高于昨收）`}时暂缓，等尾盘复核`
+          : '';
+      return `  - ${leg.side === 'SELL' ? '卖出候选' : '买入候选'} ${leg.ts_code}，${quantity}（${quote}；${fee}${guard}）`;
+    }),
+    // 引擎 triggers 常以委托句式重复方向与数量；正文不把它们作为独立指令重放。
+    ...(action.invalidation_conditions.length ? [`  - 失效条件：${action.invalidation_conditions.map(zh).join('；')}`] : []),
+  ]);
+  return ['## 待核验的策略候选明细', '仅供比对策略计划；不是委托清单。', lines.join('\n')].join('\n\n');
+}
+
+/** 决策摘要之后只补充口径、数据与持仓，不运行旧版 A/B/H 的推断。 */
+function renderCompactDetails(r: DailyReportResult, view: RenderView, annotations: AnnotationIndex): string[] {
+  const c = r.v3_cockpit;
+  const router = c?.router;
+  const marketLines: string[] = [];
+  const plan = renderCandidateDetails(r);
+  const pillars = c?.three_pillar_cockpit;
+  const currentMarket = hasCurrentMarket(r) && !r.decision_summary?.evidence.blockers.some(b => b.code === 'MARKET_REGIME_UNAVAILABLE');
+  if (c && currentMarket) {
+    marketLines.push(`- **市场原始档位**：${REGIME_LABELS_ZH[c.market_regime.raw_regime]}；确认档位 ${c.market_regime.regime_label_zh}。`);
+  }
+  if (router && router.risk_anchor_status !== 'UNVERIFIED') {
+    const baseline = router.drawdown_control_mode === 'HARD_STEP_LOCK' ? router.hwm_drawdown_pct : router.work_hwm_drawdown_pct;
+    if (currentMarket) {
+      marketLines.push(`- **实际策略路由**：${REGIME_LABELS_ZH[router.effective_regime]}；风险预算上限 ${c?.align_summary?.target_equity_cap_bps != null ? pctPoint(c.align_summary.target_equity_cap_bps / 100) : '未披露'}。`);
+    }
+    marketLines.push(`- **${router.drawdown_control_mode === 'HARD_STEP_LOCK' ? '高水位' : '工作高水位'}回撤**：${pctPoint(baseline)}；安全缓冲 ${pctPoint(router.lifeline_buffer_pct)}${router.risk_measurement_start_trade_date ? `（本风控周期自 ${ymd(router.risk_measurement_start_trade_date)} 收盘起，非账户历史峰值口径）` : ''}。`);
+  } else if (router) {
+    marketLines.push(`- **风控口径**：${zh(router.circuit_breaker_label_zh)}。`);
+  }
+  if (pillars) {
+    marketLines.push(currentMarket
+      ? `- 【技术面】${zh(pillars.technical_zh)}`
+      : '- 【技术面】同日市场报告或策略档位输入不可用，不以旧数据替代当日结论，也不以默认档位冒充已核验信号。');
+    marketLines.push(`- 【基本面】${zh(pillars.fundamental_zh)}`, `- 【未来预期】${zh(pillars.forward_view_zh)}`);
+  }
+  if (currentMarket) {
+    const breadth = r.market_judgement.judgement.find(line => line.includes('上涨占比'));
+    if (breadth) {
+      const majority = breadthMajority(breadth);
+      marketLines.push(`- ${majority ? `${majority}：` : ''}${zh(breadth)}`);
+    }
+  } else if (!pillars && router?.risk_anchor_status !== 'UNVERIFIED') {
+    marketLines.push('- 同日市场报告不可用，不以旧数据替代当日结论。');
+  }
+  const watch = currentMarket && router?.risk_anchor_status !== 'UNVERIFIED' ? c?.right_side_inflection_watch : undefined;
+  if (watch?.icepoint_armed && watch.next_day_required_pct_above_ma20 != null && watch.required_amount_yi != null) {
+    marketLines.push(`- **右侧修复观察**：次日站上 20 日均线的股票比例门槛 ${pctPoint(watch.next_day_required_pct_above_ma20 * 100)}，全市场成交额门槛 ${watch.required_amount_yi.toFixed(2)} 亿元；若满足规则，条件性权益目标 ${pctPoint(watch.recovery_target_equity_pct)}。不是买卖指令。`);
+  }
+  const align = c?.align_summary;
+  const alignNote = align?.enabled
+    ? `- **组合仓位与双向对齐进度**：${r.decision_summary?.projection && r.decision_summary.status === 'CANDIDATES' ? '按全部计划腿估算，不代表实际成交。详见策略投影。' : '本期无可披露的计划后进度。'}\n`
+    : '';
+  return [
+    ...(plan ? [plan] : []),
+    `## 账户核对\n\n${renderSectionC(r, view, true)}`,
+    ...(marketLines.length ? [`## 市场与策略状态\n\n${marketLines.join('\n')}`] : []),
+    `## 持仓与报价\n\n${renderSectionE(r, annotations, true)}`,
+    `## 风险与情景\n\n${alignNote}${renderSectionG(r, view, true)}`,
+  ];
+}
+
 function renderUser(r: DailyReportResult, weekend: boolean, annotations: AnnotationIndex = new Map()): string {
   const view = buildView(r);
   const title = renderTitle(r, weekend);
+  if (r.decision_summary) {
+    const identity = r.decision_summary.identity;
+    const header = `交易日 ${ymd(r.as_of_trade_date)}｜生成 ${identity.generated_at ?? '时间未知'}｜策略 ${identity.policy_version ?? '未披露'}｜报告 \`${r.report_id.slice(0, 12)}\``;
+    const decisionText = zh(renderDecisionSummaryMarkdown(r.decision_summary)).replaceAll('reported_events_through 缺失', '声明日期缺失');
+    const text = [
+      `# ${title}`,
+      header,
+      decisionText,
+      ...renderCompactDetails(r, view, annotations),
+      '---',
+      `*数据日期 ${ymd(r.as_of_trade_date)}，下一交易日 ${ymd(r.expected_next_trade_date)}。策略与研究资料不提供下单授权。*`,
+    ].join('\n\n');
+    assertUserReportClean(text);
+    return text;
+  }
   const pillars = r.v3_cockpit?.three_pillar_cockpit;
   const cockpitTable = pillars
     ? [
@@ -1573,7 +1680,11 @@ function buildTechnicalSections(
       ...(riskKnown ? { align_summary_numbers: r.v3_cockpit.align_summary
         ? {
             target_equity_cap_pct: r.v3_cockpit.align_summary.target_equity_cap_bps / 100,
-            post_action_risk_equity_pct: r.v3_cockpit.align_summary.post_action_risk_equity_bps / 100,
+            post_action_risk_equity_pct: r.v3_cockpit.align_summary.post_action_risk_equity_bps != null
+              ? r.v3_cockpit.align_summary.post_action_risk_equity_bps / 100 : null,
+            ...(r.decision_summary ? {
+              post_action_risk_missing_codes: r.v3_cockpit.align_summary.post_action_risk_missing_codes ?? [],
+            } : {}),
             chassis_target_count: r.v3_cockpit.align_summary.chassis_target_count,
           }
         : null } : {}),
@@ -1597,6 +1708,7 @@ function buildTechnicalSections(
     '1. 全部原始状态码': statusFields,
     // 执行清单不按一页摘要上限截断：完整动作与腿只在附件层展开（用户版仍只列摘要）。
     '1b. 完整执行清单': r.execution_plan ?? { count: r.first_section.actions.length, actions: r.first_section.actions },
+    ...(r.decision_summary ? { '1c. 首屏决策摘要': r.decision_summary } : {}),
     '2. 数据源与版本': {
       market_report: r.data_quality.market_report,
       quote_updated_at: r.timestamps.quote_updated_at,
@@ -1700,7 +1812,16 @@ function buildTechnicalSections(
       decision_comparison_note: r.decision_comparison.note,
       assumptions: r.assumptions.note,
     },
-    '13. 用户版取数映射': SECTION_FIELD_MAP,
+    '13. 用户版取数映射': r.decision_summary
+      ? {
+          首屏: ['decision_summary'],
+          候选明细: ['execution_plan.actions'],
+          账户: SECTION_FIELD_MAP.C,
+          市场: ['market_judgement', 'v3_cockpit.market_regime', 'v3_cockpit.three_pillar_cockpit', 'v3_cockpit.router', 'v3_cockpit.align_summary', 'v3_cockpit.right_side_inflection_watch'],
+          持仓: SECTION_FIELD_MAP.E,
+          风险: SECTION_FIELD_MAP.G,
+        }
+      : SECTION_FIELD_MAP,
     '14. 双层一致性': {
       input_report_id: r.report_id,
       input_status: r.status,

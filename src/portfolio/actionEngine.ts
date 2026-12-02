@@ -149,8 +149,9 @@ export interface AlignSummaryView {
   p3_sold_cents: number;
   unmanaged_legacy_before_cents: number;
   unmanaged_legacy_after_cents: number;
-  /** All remaining risk assets (including new buys) at reference prices, over starting investable NAV. */
-  post_action_risk_equity_bps: number;
+  /** Remaining risk assets (including new buys) over starting investable NAV; null if not sufficiently priced. */
+  post_action_risk_equity_bps: number | null;
+  post_action_risk_missing_codes: string[];
   target_equity_cap_bps: number;
   chassis_target_count: number;
   /** v3.4.1+ 防守蓄水池路由。 */
@@ -178,7 +179,8 @@ export interface AlignSummaryView {
     sleeve: PortfolioSleeve;
     target_bps: number;
     target_cents: number;
-    held_cents: number;
+    /** Projected value at the same reference mark as the alignment exposure; null if unpriced. */
+    held_cents: number | null;
     buy_blocked: boolean;
   }>;
 }
@@ -2676,47 +2678,43 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
 
     actions.forEach((action, index) => { action.rank = index + 1; });
 
-    // A new holding may come from the full candidate pool, not the Super ETF or
-    // original holdings lookup. Use the final plan's buy quote for its projection.
-    const plannedBuyPrices = new Map<string, number>();
+    // For the alignment display, use same-day holding marks or a final buy leg's reference.
+    // A stale snapshot price is never evidence that a remaining position is valued.
+    const plannedBuyPrices = new Map<string, number | null>();
     for (const { legs } of actions) {
       for (const leg of legs) {
-        if (leg.side === 'BUY' && leg.price_milli > 0) plannedBuyPrices.set(leg.ts_code, leg.price_milli);
+        if (leg.side !== 'BUY') continue;
+        const mark = leg.quote_trade_date === input.asOf && leg.price_milli > 0 ? leg.price_milli : null;
+        const previous = plannedBuyPrices.get(leg.ts_code);
+        plannedBuyPrices.set(leg.ts_code, previous === undefined || previous === mark ? mark : null);
       }
     }
-    const projectionPriceMilliOf = (code: string) => plannedBuyPrices.get(code) ?? (
-      priceMilliOf(code)
-      || (screenedStockCandidates.find(c => c.ts_code === code)?.entry_ref_price_milli ?? 0)
-      || (sectorPioneerCandidates.find(c => c.ts_code === code)?.close_milli ?? 0)
-    );
+    const projectionHoldings = new Map(input.holdings.map(h => [h.ts_code, h]));
+    const projectionPriceMilliOf = (code: string): number | null => {
+      const held = projectionHoldings.get(code);
+      if (held && held.quantity > 0) {
+        return held.latest_bar_date === input.asOf && held.bar_quality === 'READY' && held.price_milli > 0
+          ? held.price_milli : null;
+      }
+      return plannedBuyPrices.get(code) ?? null;
+    };
 
     // 计算 V2 alignSummary
     let unmanagedLegacyAfterCents = 0;
     let postRiskEquityTotalCents = 0;
-    let targetRiskEquityTotalCents = 0;
-    let maxSlotDriftBpsAfter = 0;
+    const postRiskMissingCodes: string[] = [];
     for (const [code, qty] of workingQty.entries()) {
       if (!(qty > 0) || !isRiskEquityHolding(code)) continue;
       const pm = projectionPriceMilliOf(code);
-      if (!(pm > 0)) continue;
+      if (pm === null) {
+        postRiskMissingCodes.push(code);
+        continue;
+      }
       const mv = roundCent(qty * (pm / 10));
       postRiskEquityTotalCents += mv;
       if (targetPortfolio.slots.get(code)?.sleeve === 'UNMANAGED_LEGACY') {
         unmanagedLegacyAfterCents += mv;
       }
-    }
-    for (const slot of targetPortfolio.slots.values()) {
-      if (isRiskEquitySleeve(slot.sleeve)) {
-        targetRiskEquityTotalCents += slot.target_cents;
-      }
-      if (!isRiskEquitySleeve(slot.sleeve) && slot.sleeve !== 'UNMANAGED_LEGACY') continue;
-      const qty = workingQty.get(slot.ts_code) ?? 0;
-      const pm = projectionPriceMilliOf(slot.ts_code);
-      const postMv = qty > 0 && pm > 0 ? roundCent(qty * (pm / 10)) : 0;
-      const driftBps = investableAssetsCents > 0
-        ? Math.round((Math.abs(postMv - slot.target_cents) / investableAssetsCents) * 10000)
-        : 0;
-      if (driftBps > maxSlotDriftBpsAfter) maxSlotDriftBpsAfter = driftBps;
     }
 
     // v3.4.1 现金蓄水池勾稽：所有已生成腿的净现金流必须与工作现金完全一致。
@@ -2743,7 +2741,9 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
       p3_sold_cents: p3SoldCents,
       unmanaged_legacy_before_cents: unmanagedLegacyBeforeCents,
       unmanaged_legacy_after_cents: unmanagedLegacyAfterCents,
-      post_action_risk_equity_bps: investableAssetsCents > 0 ? Math.round((postRiskEquityTotalCents / investableAssetsCents) * 10000) : 0,
+      post_action_risk_equity_bps: investableAssetsCents > 0 && postRiskMissingCodes.length === 0
+        ? Math.round((postRiskEquityTotalCents / investableAssetsCents) * 10000) : null,
+      post_action_risk_missing_codes: postRiskMissingCodes.sort(),
       target_equity_cap_bps: routerEffectiveCapBps,
       chassis_target_count: targetPortfolio.chassisTargetCodes.size,
       defensive_reservoir_mode: targetPortfolio.reservoirMode,
@@ -2761,13 +2761,13 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
       target_slots: [...targetPortfolio.slots.values()]
         .map(s => {
           const qty = workingQty.get(s.ts_code) ?? 0;
-          const pm = priceMilliOf(s.ts_code);
+          const pm = projectionPriceMilliOf(s.ts_code);
           return {
             ts_code: s.ts_code,
             sleeve: s.sleeve,
             target_bps: s.target_bps,
             target_cents: s.target_cents,
-            held_cents: qty > 0 && pm > 0 ? roundCent(qty * (pm / 10)) : 0,
+            held_cents: qty <= 0 ? 0 : pm === null ? null : roundCent(qty * (pm / 10)),
             buy_blocked: s.buy_blocked,
           };
         })

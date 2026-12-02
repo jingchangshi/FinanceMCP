@@ -1,0 +1,2277 @@
+{
+  "schema": "ashare-daily-brief/1.0",
+  "brief_source": "cached",
+  "report_schema": "ashare-daily-action-report/1.0",
+  "report_id": "d0bef56ed198977619b76fa114380250b89a18a773c2a2445fc66812696c89d0",
+  "as_of_trade_date": "20261023",
+  "expected_next_trade_date": "20261026",
+  "status": "ACTIONABLE",
+  "actionable": true,
+  "generated_at": "2026-10-23T13:00:00.000Z",
+  "account_id": "synthetic-decision-account",
+  "account_id_source": "default",
+  "account_status": "REAL_ACCOUNT_VERIFIED",
+  "first_section": {
+    "heading": "下一交易日最值得做的 0-3 个动作及理由",
+    "count": 3,
+    "actions": [
+      {
+        "priority": "P3",
+        "code": "P3-REGIME-ALIGN-SELL-512010.SH",
+        "kind": "REDUCE",
+        "rank": 1,
+        "title": "组合目标对齐清出非目标持仓：卖出 合成医药ETF（512010.SH）",
+        "reasons": [
+          "当前档位（全面进攻档）下 合成医药ETF 不在目标组合内，按无状态单日换手平滑上限有序清出并回笼资金。"
+        ],
+        "counter_evidence": [
+          "若该标的次日短期反弹，卖出部分不再享有后续涨幅，但整体风险敞口已严格收敛至目标档位。"
+        ],
+        "legs": [
+          {
+            "side": "SELL",
+            "ts_code": "512010.SH",
+            "name": "合成医药ETF",
+            "quantity": 18000,
+            "lot_size": 100,
+            "lots": 180,
+            "price_milli": 1000,
+            "gross_cents": 1800000,
+            "fees_cents": 1400,
+            "net_cents": 1798600,
+            "quote_trade_date": "20261023",
+            "executable": true,
+            "reason": "P3_REGIME_ALIGN_CLEAR_NON_TARGET",
+            "execution_guard": {
+              "sell": {
+                "suspend_sell_on_reclaim": {
+                  "enabled": true,
+                  "mode": "PORTFOLIO_THRUST_HOLD_UNTIL_CLOSE",
+                  "reclaim_ma20": true,
+                  "min_intraday_rebound_pct": 2.5,
+                  "anchor_min_gain_pct": 2,
+                  "anchor_min_vol_pace": 1.3
+                }
+              }
+            }
+          }
+        ],
+        "illustrative": null,
+        "fees_cents": 1400,
+        "fees_assumed": true,
+        "triggers": [
+          "次日开盘或盘中限价卖出 18000 股/份 512010.SH（参考价 1.000 元）"
+        ],
+        "invalidation_conditions": [
+          "市场档位切换或持仓变动导致目标差额消失"
+        ],
+        "risk_impact": [
+          "消除非目标或超配暴露，维持目标组合权重一致"
+        ],
+        "fact_meta": {
+          "as_of": "20261023",
+          "source": "portfolio.actionEngine",
+          "quality": "OK",
+          "claim_status": "FACT"
+        }
+      },
+      {
+        "priority": "P3",
+        "code": "P3-REGIME-ALIGN-SELL-512660.SH",
+        "kind": "REDUCE",
+        "rank": 2,
+        "title": "组合目标对齐清出非目标持仓：卖出 合成军工ETF（512660.SH）",
+        "reasons": [
+          "当前档位（全面进攻档）下 合成军工ETF 不在目标组合内，按无状态单日换手平滑上限有序清出并回笼资金。"
+        ],
+        "counter_evidence": [
+          "若该标的次日短期反弹，卖出部分不再享有后续涨幅，但整体风险敞口已严格收敛至目标档位。"
+        ],
+        "legs": [
+          {
+            "side": "SELL",
+            "ts_code": "512660.SH",
+            "name": "合成军工ETF",
+            "quantity": 18000,
+            "lot_size": 100,
+            "lots": 180,
+            "price_milli": 1000,
+            "gross_cents": 1800000,
+            "fees_cents": 1400,
+            "net_cents": 1798600,
+            "quote_trade_date": "20261023",
+            "executable": true,
+            "reason": "P3_REGIME_ALIGN_CLEAR_NON_TARGET",
+            "execution_guard": {
+              "sell": {
+                "suspend_sell_on_reclaim": {
+                  "enabled": true,
+                  "mode": "PORTFOLIO_THRUST_HOLD_UNTIL_CLOSE",
+                  "reclaim_ma20": true,
+                  "min_intraday_rebound_pct": 2.5,
+                  "anchor_min_gain_pct": 2,
+                  "anchor_min_vol_pace": 1.3
+                }
+              }
+            }
+          }
+        ],
+        "illustrative": null,
+        "fees_cents": 1400,
+        "fees_assumed": true,
+        "triggers": [
+          "次日开盘或盘中限价卖出 18000 股/份 512660.SH（参考价 1.000 元）"
+        ],
+        "invalidation_conditions": [
+          "市场档位切换或持仓变动导致目标差额消失"
+        ],
+        "risk_impact": [
+          "消除非目标或超配暴露，维持目标组合权重一致"
+        ],
+        "fact_meta": {
+          "as_of": "20261023",
+          "source": "portfolio.actionEngine",
+          "quality": "OK",
+          "claim_status": "FACT"
+        }
+      },
+      {
+        "priority": "P3",
+        "code": "P3-REGIME-ALIGN-SELL-515700.SH",
+        "kind": "REDUCE",
+        "rank": 3,
+        "title": "组合目标对齐清出非目标持仓：卖出 合成新能源ETF（515700.SH）",
+        "reasons": [
+          "当前档位（全面进攻档）下 合成新能源ETF 不在目标组合内，按无状态单日换手平滑上限有序清出并回笼资金。"
+        ],
+        "counter_evidence": [
+          "若该标的次日短期反弹，卖出部分不再享有后续涨幅，但整体风险敞口已严格收敛至目标档位。"
+        ],
+        "legs": [
+          {
+            "side": "SELL",
+            "ts_code": "515700.SH",
+            "name": "合成新能源ETF",
+            "quantity": 18000,
+            "lot_size": 100,
+            "lots": 180,
+            "price_milli": 1000,
+            "gross_cents": 1800000,
+            "fees_cents": 1400,
+            "net_cents": 1798600,
+            "quote_trade_date": "20261023",
+            "executable": true,
+            "reason": "P3_REGIME_ALIGN_CLEAR_NON_TARGET",
+            "execution_guard": {
+              "sell": {
+                "suspend_sell_on_reclaim": {
+                  "enabled": true,
+                  "mode": "PORTFOLIO_THRUST_HOLD_UNTIL_CLOSE",
+                  "reclaim_ma20": true,
+                  "min_intraday_rebound_pct": 2.5,
+                  "anchor_min_gain_pct": 2,
+                  "anchor_min_vol_pace": 1.3
+                }
+              }
+            }
+          }
+        ],
+        "illustrative": null,
+        "fees_cents": 1400,
+        "fees_assumed": true,
+        "triggers": [
+          "次日开盘或盘中限价卖出 18000 股/份 515700.SH（参考价 1.000 元）"
+        ],
+        "invalidation_conditions": [
+          "市场档位切换或持仓变动导致目标差额消失"
+        ],
+        "risk_impact": [
+          "消除非目标或超配暴露，维持目标组合权重一致"
+        ],
+        "fact_meta": {
+          "as_of": "20261023",
+          "source": "portfolio.actionEngine",
+          "quality": "OK",
+          "claim_status": "FACT"
+        }
+      }
+    ],
+    "no_action_reason": null,
+    "observation_triggers": [
+      "组合双向对齐推进中：按单日换手平滑上限有序出清非目标持仓，待风控额度释放后分批配置目标底盘，防御剩余资金统一按“东财天天宝自动货基停泊（0 佣金，周四可按需叠加 1 天期国债逆回购）”处理",
+      "东财天天宝现金蓄水池勾稽：目标 18000.00 元，期初现金 6000.00 元 + 卖出回笼（净额） 53958.00 元 - 权益/ETF 买单（含费净额） 12011.00 元 = 结余 47947.00 元（勾稽误差 0 分；停泊佣金/滑点 0）。",
+      "账户 13.5% 高水位熔断生命线：动态高水位 120000.00 元，生命线 103800.00 元（当前缓冲 13.50%）",
+      "跨境 ETF 买入红线：最新净值折溢价高于 +2.5% 或净值滞后超 3 个交易日一律拦截禁买"
+    ]
+  },
+  "execution_plan": {
+    "count": 4,
+    "actions": [
+      {
+        "priority": "P3",
+        "code": "P3-REGIME-ALIGN-SELL-512010.SH",
+        "kind": "REDUCE",
+        "rank": 1,
+        "title": "组合目标对齐清出非目标持仓：卖出 合成医药ETF（512010.SH）",
+        "reasons": [
+          "当前档位（全面进攻档）下 合成医药ETF 不在目标组合内，按无状态单日换手平滑上限有序清出并回笼资金。"
+        ],
+        "counter_evidence": [
+          "若该标的次日短期反弹，卖出部分不再享有后续涨幅，但整体风险敞口已严格收敛至目标档位。"
+        ],
+        "legs": [
+          {
+            "side": "SELL",
+            "ts_code": "512010.SH",
+            "name": "合成医药ETF",
+            "quantity": 18000,
+            "lot_size": 100,
+            "lots": 180,
+            "price_milli": 1000,
+            "gross_cents": 1800000,
+            "fees_cents": 1400,
+            "net_cents": 1798600,
+            "quote_trade_date": "20261023",
+            "executable": true,
+            "reason": "P3_REGIME_ALIGN_CLEAR_NON_TARGET",
+            "execution_guard": {
+              "sell": {
+                "suspend_sell_on_reclaim": {
+                  "enabled": true,
+                  "mode": "PORTFOLIO_THRUST_HOLD_UNTIL_CLOSE",
+                  "reclaim_ma20": true,
+                  "min_intraday_rebound_pct": 2.5,
+                  "anchor_min_gain_pct": 2,
+                  "anchor_min_vol_pace": 1.3
+                }
+              }
+            }
+          }
+        ],
+        "illustrative": null,
+        "fees_cents": 1400,
+        "fees_assumed": true,
+        "triggers": [
+          "次日开盘或盘中限价卖出 18000 股/份 512010.SH（参考价 1.000 元）"
+        ],
+        "invalidation_conditions": [
+          "市场档位切换或持仓变动导致目标差额消失"
+        ],
+        "risk_impact": [
+          "消除非目标或超配暴露，维持目标组合权重一致"
+        ],
+        "fact_meta": {
+          "as_of": "20261023",
+          "source": "portfolio.actionEngine",
+          "quality": "OK",
+          "claim_status": "FACT"
+        }
+      },
+      {
+        "priority": "P3",
+        "code": "P3-REGIME-ALIGN-SELL-512660.SH",
+        "kind": "REDUCE",
+        "rank": 2,
+        "title": "组合目标对齐清出非目标持仓：卖出 合成军工ETF（512660.SH）",
+        "reasons": [
+          "当前档位（全面进攻档）下 合成军工ETF 不在目标组合内，按无状态单日换手平滑上限有序清出并回笼资金。"
+        ],
+        "counter_evidence": [
+          "若该标的次日短期反弹，卖出部分不再享有后续涨幅，但整体风险敞口已严格收敛至目标档位。"
+        ],
+        "legs": [
+          {
+            "side": "SELL",
+            "ts_code": "512660.SH",
+            "name": "合成军工ETF",
+            "quantity": 18000,
+            "lot_size": 100,
+            "lots": 180,
+            "price_milli": 1000,
+            "gross_cents": 1800000,
+            "fees_cents": 1400,
+            "net_cents": 1798600,
+            "quote_trade_date": "20261023",
+            "executable": true,
+            "reason": "P3_REGIME_ALIGN_CLEAR_NON_TARGET",
+            "execution_guard": {
+              "sell": {
+                "suspend_sell_on_reclaim": {
+                  "enabled": true,
+                  "mode": "PORTFOLIO_THRUST_HOLD_UNTIL_CLOSE",
+                  "reclaim_ma20": true,
+                  "min_intraday_rebound_pct": 2.5,
+                  "anchor_min_gain_pct": 2,
+                  "anchor_min_vol_pace": 1.3
+                }
+              }
+            }
+          }
+        ],
+        "illustrative": null,
+        "fees_cents": 1400,
+        "fees_assumed": true,
+        "triggers": [
+          "次日开盘或盘中限价卖出 18000 股/份 512660.SH（参考价 1.000 元）"
+        ],
+        "invalidation_conditions": [
+          "市场档位切换或持仓变动导致目标差额消失"
+        ],
+        "risk_impact": [
+          "消除非目标或超配暴露，维持目标组合权重一致"
+        ],
+        "fact_meta": {
+          "as_of": "20261023",
+          "source": "portfolio.actionEngine",
+          "quality": "OK",
+          "claim_status": "FACT"
+        }
+      },
+      {
+        "priority": "P3",
+        "code": "P3-REGIME-ALIGN-SELL-515700.SH",
+        "kind": "REDUCE",
+        "rank": 3,
+        "title": "组合目标对齐清出非目标持仓：卖出 合成新能源ETF（515700.SH）",
+        "reasons": [
+          "当前档位（全面进攻档）下 合成新能源ETF 不在目标组合内，按无状态单日换手平滑上限有序清出并回笼资金。"
+        ],
+        "counter_evidence": [
+          "若该标的次日短期反弹，卖出部分不再享有后续涨幅，但整体风险敞口已严格收敛至目标档位。"
+        ],
+        "legs": [
+          {
+            "side": "SELL",
+            "ts_code": "515700.SH",
+            "name": "合成新能源ETF",
+            "quantity": 18000,
+            "lot_size": 100,
+            "lots": 180,
+            "price_milli": 1000,
+            "gross_cents": 1800000,
+            "fees_cents": 1400,
+            "net_cents": 1798600,
+            "quote_trade_date": "20261023",
+            "executable": true,
+            "reason": "P3_REGIME_ALIGN_CLEAR_NON_TARGET",
+            "execution_guard": {
+              "sell": {
+                "suspend_sell_on_reclaim": {
+                  "enabled": true,
+                  "mode": "PORTFOLIO_THRUST_HOLD_UNTIL_CLOSE",
+                  "reclaim_ma20": true,
+                  "min_intraday_rebound_pct": 2.5,
+                  "anchor_min_gain_pct": 2,
+                  "anchor_min_vol_pace": 1.3
+                }
+              }
+            }
+          }
+        ],
+        "illustrative": null,
+        "fees_cents": 1400,
+        "fees_assumed": true,
+        "triggers": [
+          "次日开盘或盘中限价卖出 18000 股/份 515700.SH（参考价 1.000 元）"
+        ],
+        "invalidation_conditions": [
+          "市场档位切换或持仓变动导致目标差额消失"
+        ],
+        "risk_impact": [
+          "消除非目标或超配暴露，维持目标组合权重一致"
+        ],
+        "fact_meta": {
+          "as_of": "20261023",
+          "source": "portfolio.actionEngine",
+          "quality": "OK",
+          "claim_status": "FACT"
+        }
+      },
+      {
+        "priority": "P3",
+        "code": "P3-SUPER-ETF-REBALANCE",
+        "kind": "ROTATE",
+        "rank": 4,
+        "title": "底盘超级基金配置与东财天天宝自动货基停泊（0 佣金，周四可按需叠加 1 天期国债逆回购）：1 笔买入",
+        "reasons": [
+          "当前处于全面进攻档且大小盘均衡，保留 15% 永久红利低波核心并按声明桶顺序配置成长与价值底盘，防御资金转入东财天天宝自动货基停泊（0 佣金，周四可按需叠加 1 天期国债逆回购）。"
+        ],
+        "counter_evidence": [
+          "若市场次日跌破风格锚，需随环境切档缩减仓位；严守单日风险权益总量上限。"
+        ],
+        "legs": [
+          {
+            "side": "BUY",
+            "ts_code": "518880.SH",
+            "name": "合成黄金ETF",
+            "quantity": 1600,
+            "lot_size": 100,
+            "lots": 16,
+            "price_milli": 7500,
+            "gross_cents": 1200000,
+            "fees_cents": 1100,
+            "net_cents": 1201100,
+            "quote_trade_date": "20261023",
+            "executable": true,
+            "reason": "P3_SUPER_ETF_CHASSIS_GOLD",
+            "execution_guard": {
+              "buy": {
+                "max_ref_gap_pct": 2,
+                "max_etf_premium_pct": 2.5,
+                "max_nav_lag_trade_days": 3
+              }
+            }
+          }
+        ],
+        "illustrative": null,
+        "fees_cents": 1100,
+        "fees_assumed": true,
+        "triggers": [
+          "买入 1600 份 518880.SH，参考价 7.500 元"
+        ],
+        "invalidation_conditions": [
+          "次日高开超过 +2% 或跨境品种盘中溢价超 +2.5%"
+        ],
+        "risk_impact": [
+          "买入前已扣除尚未出清的非目标仓位占用的风险额度，防御闲置资金按东财天天宝自动货基停泊（0 佣金，周四可按需叠加 1 天期国债逆回购）处理（0 佣金、0 滑点）"
+        ],
+        "fact_meta": {
+          "as_of": "20261023",
+          "source": "portfolio.actionEngine",
+          "quality": "OK",
+          "claim_status": "FACT"
+        }
+      }
+    ]
+  },
+  "v3_cockpit": {
+    "schema": "v3-offensive-cockpit/1.0",
+    "as_of_trade_date": "20261023",
+    "policy_release": {
+      "strategy_id": "V3_OFFENSIVE_LOW_FREQ_SYSTEM",
+      "version": "v3.4.1",
+      "content_hash": "58f5b5acca881d95da364caf6c802efa936e005ce239415483283860b4db4bbe",
+      "production_admission": "APPROVED_FOR_ACCOUNT",
+      "bp1_pullback_enabled": true,
+      "bp2_breakout_enabled": false,
+      "bp2_status": "DROPPED_NEGATIVE_OOS",
+      "diagnostics": [],
+      "runtime_can_open": true,
+      "runtime_admission": {
+        "configured": false,
+        "store_available": false,
+        "latest_action": null,
+        "latest_in_validity": false,
+        "evaluated_as_of": null
+      },
+      "defensive_bond_reservoir_etf": "159649.SZ",
+      "defensive_reservoir_mode": "CASH_EQUIVALENT",
+      "treat_wealth_as_cash_equivalent": true,
+      "drawdown_control_mode": "TWO_STAGE_GRADUAL",
+      "recovery_overlay_enabled": true,
+      "sector_pioneer_enabled": false,
+      "lowvol_core_permanent_share_bps": 1500,
+      "deconcentration_plan_enabled": false,
+      "regime_target_enforced_on_existing_holdings": true,
+      "align_glide_carryover_bps": 3500,
+      "equity_align_drift_band_bps": 1000,
+      "chassis_single_etf_per_style_bucket": true
+    },
+    "principal": {
+      "initial_principal_cents": 12000000,
+      "current_nav_cents": 12000000,
+      "to_principal_gap_cents": 0,
+      "to_principal_return_needed_pct": 0,
+      "loss_from_principal_pct": 0
+    },
+    "market_regime": {
+      "regime": "OFFENSIVE",
+      "regime_label_zh": "全面进攻档",
+      "raw_regime": "OFFENSIVE",
+      "hysteresis_held": false,
+      "crash_override": false,
+      "style": "BALANCED",
+      "style_label_zh": "大小盘均衡",
+      "style_spread_20d_pp": -0.42,
+      "target_equity_bps": 8500,
+      "defensive_cash_bps": 1500,
+      "target_equity_pct": 85,
+      "defensive_cash_pct": 15,
+      "pct_above_ma60": 0.65,
+      "pct_above_ma20": 0.7,
+      "amount_vs_ma20": 1.25,
+      "limit_down": 0,
+      "hs300_above_ma60": true,
+      "zz500_above_ma60": true,
+      "cyb_above_ma60": true,
+      "recovery_state": {
+        "active": false,
+        "triggered_today": false,
+        "stopped_today": false,
+        "in_cooldown": false,
+        "trigger_date": null,
+        "trigger_low_hs300": null,
+        "trigger_low_csi500": null
+      },
+      "ice10_active": false,
+      "ice10_remaining_days": 0
+    },
+    "fundamental_regime": {
+      "available": false,
+      "b1_state": "NEUTRAL",
+      "b1_state_label_zh": "历史估值中性区间（B1 透传技术档位）",
+      "erp_pct_756": null,
+      "bp_pct_756": null,
+      "erp_bps": null,
+      "dv_lowvol_bps": null,
+      "cgb_1y_bps": null,
+      "cgb_10y_bps": null,
+      "term_spread_bps": null,
+      "edi_bps": null,
+      "stale_fallback_days": 0,
+      "warning": null,
+      "summary_zh": "基本面慢变量缓存暂不可用，按中性状态（100% 透传技术面档位）运行。"
+    },
+    "fvo": {
+      "overlay_id": null,
+      "raw_delta_bps": 0,
+      "effective_delta_bps": 0,
+      "expires_trade_date": null,
+      "attribution_60d_bps": 0,
+      "band_halved": false,
+      "zeroed_reason": null,
+      "summary_zh": "0 主观偏移，纯系统运行"
+    },
+    "right_side_inflection_watch": {
+      "icepoint_lookback_days": 10,
+      "min_pct_above_ma60_10d": 0.4667,
+      "min_pct_above_ma20_10d": 0.4167,
+      "icepoint_armed": false,
+      "next_day_required_pct_above_ma20": null,
+      "required_amount_yi": 13800,
+      "recovery_target_equity_pct": 40,
+      "fvo_governance": {
+        "effective_delta_bps": 0,
+        "allowed_band_bps": 1000,
+        "positive_fvo_unlocked": true,
+        "blocking_reason_zh": null
+      }
+    },
+    "three_pillar_cockpit": {
+      "technical_zh": "全面进攻档（大小盘均衡，站上60日线 65.0%；正常受控（位于 13.5% 熔断生命线之上））",
+      "fundamental_zh": "历史估值中性区间（B1 透传技术档位）（756日风险溢价分位 待补充、市净率分位 待补充、低波股息率 待补充）",
+      "forward_view_zh": "只读参考：国债10Y-1Y期限利差 待补充，季报盈利扩散度 待补充；主观视角：0 主观偏移，纯系统运行"
+    },
+    "router": {
+      "circuit_breaker_label_zh": "正常受控（位于 13.5% 熔断生命线之上）",
+      "risk_evidence_version": 1,
+      "drawdown_control_mode": "TWO_STAGE_GRADUAL",
+      "l2_trigger_drawdown_bps": 1350,
+      "post_breaker_equity_bps": 1000,
+      "deconcentration_preemptive_active": false,
+      "policy_version": "v3.4.1",
+      "risk_anchor_status": "VERIFIED",
+      "effective_regime": "OFFENSIVE",
+      "circuit_breaker_status": "NORMAL",
+      "drawdown_control_stage": "NORMAL",
+      "drawdown_equity_cap_bps": null,
+      "locked_until_trade_date": null,
+      "hwm_nav_cents": 12000000,
+      "hwm_date": "20261023",
+      "hwm_drawdown_pct": 0,
+      "work_hwm_nav_cents": 12000000,
+      "work_hwm_date": "20261023",
+      "work_hwm_drawdown_pct": 0,
+      "ramp_until_trade_date": null,
+      "ramp_factor_bps": 10000,
+      "lifeline_nav_cents": 10380000,
+      "lifeline_buffer_cents": 1620000,
+      "lifeline_buffer_pct": 13.5,
+      "sub_strategies": {
+        "s_deconcentrate": "STOP_ONLY",
+        "s_base_super_etf": "ACTIVE",
+        "s_stock_swing": "ACTIVE"
+      },
+      "sub_strategies_zh": {
+        "deconcentrate_label": "存量降浓状态机：已停用（由组合双向目标对齐统一管理）",
+        "base_etf_label": "底盘超级 ETF 桶：正常运行",
+        "stock_swing_label": "先锋主板强势股波段：强势股缩量低于 20 日均值回踩 20 日均线买点已解锁运行（平台突破买点已按实证剔除，严守-8%硬止损）"
+      }
+    },
+    "deconcentration": {
+      "plan_present": false,
+      "ts_code": "159558.SZ",
+      "plan_status": "CANCELLED",
+      "plan_mode": "STANDARD",
+      "initial_shares": 0,
+      "current_shares": 0,
+      "target_keep_bps": 1800,
+      "target_keep_pct": 18,
+      "target_keep_shares": 0,
+      "tactical_slot_bps": 1000,
+      "tactical_slot_pct": 10,
+      "max_grind_weight_pct": 28,
+      "drift_harvest_trigger_pct": 34,
+      "preemptive_weight_threshold_pct": 30,
+      "normal_lifeline_pct": 15,
+      "reload_discount_pct": 7,
+      "take_profit_pct": 7.5,
+      "rebound_pct": 8,
+      "tactical_shares": 0,
+      "tactical_entry_price_cny": null,
+      "tactical_entry_date": null,
+      "tactical_take_profit_cny": null,
+      "completed_swing_count": 0,
+      "live_weight_pct": null,
+      "reference_price_cny": null,
+      "rebound_trigger_cny": null,
+      "support_floor_cny": null,
+      "ma60_cny": null,
+      "ma60_protect_cny": null,
+      "downside_protect_cny": null,
+      "downside_protect_mode": null,
+      "breakdown_ma60_2d": false,
+      "next_monthly_trigger_date": null,
+      "recommended_sell_shares": 0,
+      "recommended_buy_shares": 0,
+      "active_trigger_reason": null,
+      "tranches": [],
+      "grind_guards": null,
+      "status_summary_zh": "159558.SZ 存量降浓计划已取消，改由组合双向目标对齐统一调仓。"
+    },
+    "stock_swing_candidates": [],
+    "sector_pioneer_candidates": [],
+    "align_summary": {
+      "enabled": true,
+      "align_due": true,
+      "carryover_cap_bps": 3500,
+      "pre_sell_excess_cents": 9600000,
+      "target_glide_sell_cents": 5400000,
+      "p0_sold_cents": 0,
+      "p3_sold_cents": 5400000,
+      "unmanaged_legacy_before_cents": 9600000,
+      "unmanaged_legacy_after_cents": 4200000,
+      "post_action_risk_equity_bps": 6000,
+      "post_action_risk_missing_codes": [],
+      "target_equity_cap_bps": 8500,
+      "chassis_target_count": 3,
+      "defensive_reservoir_mode": "CASH_EQUIVALENT",
+      "cash_reservoir": {
+        "target_cents": 1800000,
+        "starting_cash_cents": 600000,
+        "sell_proceeds_net_cents": 5395800,
+        "buy_outflow_net_cents": 1201100,
+        "ending_cash_cents": 4794700,
+        "reconciliation_error_cents": 0,
+        "total_leg_fees_cents": 5300,
+        "reservoir_fee_cents": 0,
+        "slippage_cents": 0
+      },
+      "target_slots": [
+        {
+          "ts_code": "159207.SZ",
+          "sleeve": "CHASSIS_LOWVOL",
+          "target_bps": 750,
+          "target_cents": 900000,
+          "held_cents": 900000,
+          "buy_blocked": false
+        },
+        {
+          "ts_code": "159549.SZ",
+          "sleeve": "CHASSIS_LOWVOL",
+          "target_bps": 750,
+          "target_cents": 900000,
+          "held_cents": 900000,
+          "buy_blocked": false
+        },
+        {
+          "ts_code": "512010.SH",
+          "sleeve": "UNMANAGED_LEGACY",
+          "target_bps": 0,
+          "target_cents": 0,
+          "held_cents": 1400000,
+          "buy_blocked": false
+        },
+        {
+          "ts_code": "512660.SH",
+          "sleeve": "UNMANAGED_LEGACY",
+          "target_bps": 0,
+          "target_cents": 0,
+          "held_cents": 1400000,
+          "buy_blocked": false
+        },
+        {
+          "ts_code": "515700.SH",
+          "sleeve": "UNMANAGED_LEGACY",
+          "target_bps": 0,
+          "target_cents": 0,
+          "held_cents": 1400000,
+          "buy_blocked": false
+        },
+        {
+          "ts_code": "518880.SH",
+          "sleeve": "CHASSIS_GOLD",
+          "target_bps": 1000,
+          "target_cents": 1200000,
+          "held_cents": 1200000,
+          "buy_blocked": false
+        }
+      ]
+    },
+    "reconciliation_reminder": {
+      "lag_trade_days": 0,
+      "needs_reminder": false,
+      "message_zh": null
+    },
+    "super_etf_candidates": [
+      {
+        "ts_code": "159207.SZ",
+        "name": "合成高股息ETF",
+        "category": "行业/主题",
+        "close_cny": 1,
+        "unit_nav": 1,
+        "premium_bps": 0,
+        "premium_pct": 0,
+        "buy_blocked": false,
+        "score": 1,
+        "fee_label_zh": "东财超级ETF（万分之0.5佣金，免5元低消）",
+        "style_match_zh": "东财免五白名单候选"
+      },
+      {
+        "ts_code": "159549.SZ",
+        "name": "合成红利低波ETF",
+        "category": "行业/主题",
+        "close_cny": 1,
+        "unit_nav": 1,
+        "premium_bps": 0,
+        "premium_pct": 0,
+        "buy_blocked": false,
+        "score": 1,
+        "fee_label_zh": "东财超级ETF（万分之0.5佣金，免5元低消）",
+        "style_match_zh": "东财免五白名单候选"
+      }
+    ],
+    "cross_border_monitor": [
+      {
+        "ts_code": "159920.SZ",
+        "name": "恒生ETF",
+        "close_cny": null,
+        "unit_nav": null,
+        "nav_date": null,
+        "lag_trade_days": null,
+        "premium_bps": null,
+        "premium_pct": null,
+        "buy_blocked": false,
+        "status_zh": "当日行情或净值未齐"
+      },
+      {
+        "ts_code": "513050.SH",
+        "name": "中概互联网ETF",
+        "close_cny": null,
+        "unit_nav": null,
+        "nav_date": null,
+        "lag_trade_days": null,
+        "premium_bps": null,
+        "premium_pct": null,
+        "buy_blocked": false,
+        "status_zh": "当日行情或净值未齐"
+      },
+      {
+        "ts_code": "513100.SH",
+        "name": "纳指ETF",
+        "close_cny": null,
+        "unit_nav": null,
+        "nav_date": null,
+        "lag_trade_days": null,
+        "premium_bps": null,
+        "premium_pct": null,
+        "buy_blocked": false,
+        "status_zh": "当日行情或净值未齐"
+      },
+      {
+        "ts_code": "513180.SH",
+        "name": "恒生科技ETF(QDII)",
+        "close_cny": null,
+        "unit_nav": null,
+        "nav_date": null,
+        "lag_trade_days": null,
+        "premium_bps": null,
+        "premium_pct": null,
+        "buy_blocked": false,
+        "status_zh": "当日行情或净值未齐"
+      },
+      {
+        "ts_code": "513500.SH",
+        "name": "标普500ETF",
+        "close_cny": null,
+        "unit_nav": null,
+        "nav_date": null,
+        "lag_trade_days": null,
+        "premium_bps": null,
+        "premium_pct": null,
+        "buy_blocked": false,
+        "status_zh": "当日行情或净值未齐"
+      }
+    ],
+    "actions_summary": [
+      {
+        "priority": "P3",
+        "code": "P3-REGIME-ALIGN-SELL-512010.SH",
+        "kind": "REDUCE",
+        "title": "组合目标对齐清出非目标持仓：卖出 合成医药ETF（512010.SH）",
+        "legs": [
+          {
+            "side": "SELL",
+            "ts_code": "512010.SH",
+            "name": "合成医药ETF",
+            "quantity": 18000,
+            "lot_size": 100,
+            "lots": 180,
+            "price_milli": 1000,
+            "gross_cents": 1800000,
+            "fees_cents": 1400,
+            "net_cents": 1798600,
+            "quote_trade_date": "20261023",
+            "executable": true,
+            "reason": "P3_REGIME_ALIGN_CLEAR_NON_TARGET",
+            "execution_guard": {
+              "sell": {
+                "suspend_sell_on_reclaim": {
+                  "enabled": true,
+                  "mode": "PORTFOLIO_THRUST_HOLD_UNTIL_CLOSE",
+                  "reclaim_ma20": true,
+                  "min_intraday_rebound_pct": 2.5,
+                  "anchor_min_gain_pct": 2,
+                  "anchor_min_vol_pace": 1.3
+                }
+              }
+            }
+          }
+        ],
+        "fees_cents": 1400
+      },
+      {
+        "priority": "P3",
+        "code": "P3-REGIME-ALIGN-SELL-512660.SH",
+        "kind": "REDUCE",
+        "title": "组合目标对齐清出非目标持仓：卖出 合成军工ETF（512660.SH）",
+        "legs": [
+          {
+            "side": "SELL",
+            "ts_code": "512660.SH",
+            "name": "合成军工ETF",
+            "quantity": 18000,
+            "lot_size": 100,
+            "lots": 180,
+            "price_milli": 1000,
+            "gross_cents": 1800000,
+            "fees_cents": 1400,
+            "net_cents": 1798600,
+            "quote_trade_date": "20261023",
+            "executable": true,
+            "reason": "P3_REGIME_ALIGN_CLEAR_NON_TARGET",
+            "execution_guard": {
+              "sell": {
+                "suspend_sell_on_reclaim": {
+                  "enabled": true,
+                  "mode": "PORTFOLIO_THRUST_HOLD_UNTIL_CLOSE",
+                  "reclaim_ma20": true,
+                  "min_intraday_rebound_pct": 2.5,
+                  "anchor_min_gain_pct": 2,
+                  "anchor_min_vol_pace": 1.3
+                }
+              }
+            }
+          }
+        ],
+        "fees_cents": 1400
+      },
+      {
+        "priority": "P3",
+        "code": "P3-REGIME-ALIGN-SELL-515700.SH",
+        "kind": "REDUCE",
+        "title": "组合目标对齐清出非目标持仓：卖出 合成新能源ETF（515700.SH）",
+        "legs": [
+          {
+            "side": "SELL",
+            "ts_code": "515700.SH",
+            "name": "合成新能源ETF",
+            "quantity": 18000,
+            "lot_size": 100,
+            "lots": 180,
+            "price_milli": 1000,
+            "gross_cents": 1800000,
+            "fees_cents": 1400,
+            "net_cents": 1798600,
+            "quote_trade_date": "20261023",
+            "executable": true,
+            "reason": "P3_REGIME_ALIGN_CLEAR_NON_TARGET",
+            "execution_guard": {
+              "sell": {
+                "suspend_sell_on_reclaim": {
+                  "enabled": true,
+                  "mode": "PORTFOLIO_THRUST_HOLD_UNTIL_CLOSE",
+                  "reclaim_ma20": true,
+                  "min_intraday_rebound_pct": 2.5,
+                  "anchor_min_gain_pct": 2,
+                  "anchor_min_vol_pace": 1.3
+                }
+              }
+            }
+          }
+        ],
+        "fees_cents": 1400
+      },
+      {
+        "priority": "P3",
+        "code": "P3-SUPER-ETF-REBALANCE",
+        "kind": "ROTATE",
+        "title": "底盘超级基金配置与东财天天宝自动货基停泊（0 佣金，周四可按需叠加 1 天期国债逆回购）：1 笔买入",
+        "legs": [
+          {
+            "side": "BUY",
+            "ts_code": "518880.SH",
+            "name": "合成黄金ETF",
+            "quantity": 1600,
+            "lot_size": 100,
+            "lots": 16,
+            "price_milli": 7500,
+            "gross_cents": 1200000,
+            "fees_cents": 1100,
+            "net_cents": 1201100,
+            "quote_trade_date": "20261023",
+            "executable": true,
+            "reason": "P3_SUPER_ETF_CHASSIS_GOLD",
+            "execution_guard": {
+              "buy": {
+                "max_ref_gap_pct": 2,
+                "max_etf_premium_pct": 2.5,
+                "max_nav_lag_trade_days": 3
+              }
+            }
+          }
+        ],
+        "fees_cents": 1100
+      }
+    ]
+  },
+  "market_judgement": {
+    "available": true,
+    "regime": "bull",
+    "regime_label": "偏强",
+    "tone": "positive",
+    "judgement": [
+      "合成测试行情"
+    ],
+    "sentiment": null,
+    "counter_evidence": [],
+    "support_evidence": [
+      {
+        "id": "breadth_up_ratio",
+        "statement": "上涨家数占比 65.0%（上涨 39 / 下跌 18）",
+        "as_of": "20261023",
+        "source": "ashare_daily_report:ASR-20261023-SYNTHETIC-DECISION-ACCEPTANCE:market.breadth.up_ratio"
+      },
+      {
+        "id": "breadth_median_return",
+        "statement": "个股涨跌幅中位数 0.50%",
+        "as_of": "20261023",
+        "source": "ashare_daily_report:ASR-20261023-SYNTHETIC-DECISION-ACCEPTANCE:market.breadth.median_pct_chg"
+      },
+      {
+        "id": "breadth_amount_vs_ma20",
+        "statement": "两市成交额为 20 日均值的 125%（15000 亿 / 12000 亿）",
+        "as_of": "20261023",
+        "source": "ashare_daily_report:ASR-20261023-SYNTHETIC-DECISION-ACCEPTANCE:market.breadth.amount_ma20_yi"
+      },
+      {
+        "id": "breadth_pct_above_ma20",
+        "statement": "站上 MA20 的个股占比 70.0%",
+        "as_of": "20261023",
+        "source": "ashare_daily_report:ASR-20261023-SYNTHETIC-DECISION-ACCEPTANCE:market.breadth.pct_above_ma20"
+      },
+      {
+        "id": "breadth_pct_above_ma60",
+        "statement": "站上 MA60 的个股占比 65.0%",
+        "as_of": "20261023",
+        "source": "ashare_daily_report:ASR-20261023-SYNTHETIC-DECISION-ACCEPTANCE:market.breadth.pct_above_ma60"
+      },
+      {
+        "id": "index_ret5:000300.SH",
+        "statement": "沪深300 近 5 日收益 1.50%",
+        "as_of": "20261023",
+        "source": "ashare_daily_report:ASR-20261023-SYNTHETIC-DECISION-ACCEPTANCE:market.indices"
+      },
+      {
+        "id": "index_ret20:000300.SH",
+        "statement": "沪深300 近 20 日收益 4.50%",
+        "as_of": "20261023",
+        "source": "ashare_daily_report:ASR-20261023-SYNTHETIC-DECISION-ACCEPTANCE:market.indices"
+      },
+      {
+        "id": "index_above_ma20:000300.SH",
+        "statement": "沪深300 收盘MA20 之上",
+        "as_of": "20261023",
+        "source": "ashare_daily_report:ASR-20261023-SYNTHETIC-DECISION-ACCEPTANCE:market.indices"
+      },
+      {
+        "id": "index_above_ma60:000300.SH",
+        "statement": "沪深300 收盘MA60 之上",
+        "as_of": "20261023",
+        "source": "ashare_daily_report:ASR-20261023-SYNTHETIC-DECISION-ACCEPTANCE:market.indices"
+      }
+    ],
+    "research_status": "UNVERIFIED",
+    "fact_meta": {
+      "as_of": "20261023",
+      "source": "ashare_daily_report",
+      "quality": "OK",
+      "claim_status": "UNVERIFIED",
+      "detail": "上述方向只是可复核的事实现象（广度、量能、指数收益、行业相对强弱、数据新鲜度），不把任何固定阈值当作“反弹已确认”；研究有效性必须由后续前瞻检验确认。"
+    }
+  },
+  "holdings": [
+    {
+      "ts_code": "159207.SZ",
+      "name": "合成高股息ETF",
+      "quantity": 9000,
+      "weight": 0.075,
+      "market_value_cents": 900000,
+      "price_milli": 1000,
+      "price_source": "server_cache_close",
+      "latest_bar_date": "20261023",
+      "bar_quality": "READY",
+      "stance": "HOLD",
+      "diluted_cost_per_share": 1,
+      "diluted_total_cost_cents": 900000,
+      "cost_basis": "broker_diluted",
+      "reasons": [
+        "权重 7.50%，市值 9000.00 元",
+        "价格来源 server_cache_close，bar 日期 20261023"
+      ],
+      "counter_evidence": [
+        "行业相对强弱只反映近 20 日，不预测未来。"
+      ],
+      "research": {
+        "data": {
+          "bar_date": "20261023",
+          "as_of_trade_date": "20261023",
+          "fresh": true,
+          "bars_used": 61,
+          "price_basis": "qfq_adjusted"
+        },
+        "quote": {
+          "close_cny": 1,
+          "pct_chg": 0,
+          "amount_cny": 1000000000,
+          "vol_shares": 100000000,
+          "one_lot_cents": 10000
+        },
+        "trend": {
+          "ret5_pct": 0,
+          "ret20_pct": 0,
+          "ret60_pct": 0,
+          "ma20_cny": 1,
+          "ma60_cny": 1,
+          "above_ma20": true,
+          "above_ma60": true,
+          "excess_ret20_vs_broad_pct": -1.39,
+          "excess_ret20_vs_theme_pct": null,
+          "realized_vol_60d_pct": 0,
+          "max_drawdown_60d_pct": 0,
+          "distance_to_20d_low_pct": 0
+        },
+        "comparison": [
+          {
+            "kind": "index",
+            "reference": "000300.SH",
+            "window_bars": 20,
+            "as_of": "20261023"
+          }
+        ],
+        "investment_thesis": [
+          "持仓 合成高股息ETF（未归类）当前权重 7.50%",
+          "ETF 自身 20 日收益 0.00%，相对 000300.SH 低 1.39 个百分点",
+          "收盘 站上 20 日均价"
+        ],
+        "counter_thesis": [
+          "20 日相对强弱只描述过去，不预测未来；ETF 收益不能由行业中位收益代替。",
+          "ETF 自身 20 日收益弱于宽基：持有它的机会成本仍在。",
+          "没有 RESEARCH_VERIFIED 级别的轮动证据，任何减仓/轮动都只是研究比较。"
+        ],
+        "conditions": [
+          {
+            "stance": "HOLD",
+            "when": [
+              "在行情 READY 之前不改变研究结论：当前数据不足以证明继续持有或卖出更优。"
+            ]
+          },
+          {
+            "stance": "WATCH",
+            "when": [
+              "收盘跌破最近 20 日最低收盘（1.000 元，前复权口径）后，重新评估。",
+              "收盘持续低于 20 日均价（1.000 元）且相对宽基继续走弱。"
+            ]
+          },
+          {
+            "stance": "REDUCE",
+            "when": [
+              "集中度风险 + 自身趋势转弱 + 存在同类别中数据更优的候选，三者同时成立时研究减仓。",
+              "不设置机械的固定仓位阈值；减仓数量必须经过账户门控与可卖数量核对。"
+            ]
+          },
+          {
+            "stance": "ROTATE",
+            "when": [
+              "只有当候选具备同日可校验行情、可比的自身收益/风险指标，且存在可追溯的 RESEARCH_VERIFIED 证据时，才研究轮动。",
+              "轮动需要同时核对卖出资金来源、费用、一手金额和换仓后的集中度。"
+            ]
+          }
+        ],
+        "availability": {
+          "available": true,
+          "unavailable": [],
+          "invalid_if": [
+            "数据失效：20261023 之后出现新的交易日而本切片未更新。",
+            "复权因子发生变化（拆分/份额折算）：复权前后收益不可直接比较，必须重算。",
+            "持仓数量或账户现金发生变化：集中度与可执行数量需要重新计算。",
+            "行情被更正（上游修订）：本切片的收益与均线全部失效。"
+          ]
+        }
+      },
+      "fact_meta": {
+        "as_of": "20261023",
+        "source": "research_summary:server_cache",
+        "quality": "OK",
+        "claim_status": "FACT"
+      }
+    },
+    {
+      "ts_code": "159549.SZ",
+      "name": "合成红利低波ETF",
+      "quantity": 9000,
+      "weight": 0.075,
+      "market_value_cents": 900000,
+      "price_milli": 1000,
+      "price_source": "server_cache_close",
+      "latest_bar_date": "20261023",
+      "bar_quality": "READY",
+      "stance": "HOLD",
+      "diluted_cost_per_share": 1,
+      "diluted_total_cost_cents": 900000,
+      "cost_basis": "broker_diluted",
+      "reasons": [
+        "权重 7.50%，市值 9000.00 元",
+        "价格来源 server_cache_close，bar 日期 20261023"
+      ],
+      "counter_evidence": [
+        "行业相对强弱只反映近 20 日，不预测未来。"
+      ],
+      "research": {
+        "data": {
+          "bar_date": "20261023",
+          "as_of_trade_date": "20261023",
+          "fresh": true,
+          "bars_used": 61,
+          "price_basis": "qfq_adjusted"
+        },
+        "quote": {
+          "close_cny": 1,
+          "pct_chg": 0,
+          "amount_cny": 1000000000,
+          "vol_shares": 100000000,
+          "one_lot_cents": 10000
+        },
+        "trend": {
+          "ret5_pct": 0,
+          "ret20_pct": 0,
+          "ret60_pct": 0,
+          "ma20_cny": 1,
+          "ma60_cny": 1,
+          "above_ma20": true,
+          "above_ma60": true,
+          "excess_ret20_vs_broad_pct": -1.39,
+          "excess_ret20_vs_theme_pct": null,
+          "realized_vol_60d_pct": 0,
+          "max_drawdown_60d_pct": 0,
+          "distance_to_20d_low_pct": 0
+        },
+        "comparison": [
+          {
+            "kind": "index",
+            "reference": "000300.SH",
+            "window_bars": 20,
+            "as_of": "20261023"
+          }
+        ],
+        "investment_thesis": [
+          "持仓 合成红利低波ETF（未归类）当前权重 7.50%",
+          "ETF 自身 20 日收益 0.00%，相对 000300.SH 低 1.39 个百分点",
+          "收盘 站上 20 日均价"
+        ],
+        "counter_thesis": [
+          "20 日相对强弱只描述过去，不预测未来；ETF 收益不能由行业中位收益代替。",
+          "ETF 自身 20 日收益弱于宽基：持有它的机会成本仍在。",
+          "没有 RESEARCH_VERIFIED 级别的轮动证据，任何减仓/轮动都只是研究比较。"
+        ],
+        "conditions": [
+          {
+            "stance": "HOLD",
+            "when": [
+              "在行情 READY 之前不改变研究结论：当前数据不足以证明继续持有或卖出更优。"
+            ]
+          },
+          {
+            "stance": "WATCH",
+            "when": [
+              "收盘跌破最近 20 日最低收盘（1.000 元，前复权口径）后，重新评估。",
+              "收盘持续低于 20 日均价（1.000 元）且相对宽基继续走弱。"
+            ]
+          },
+          {
+            "stance": "REDUCE",
+            "when": [
+              "集中度风险 + 自身趋势转弱 + 存在同类别中数据更优的候选，三者同时成立时研究减仓。",
+              "不设置机械的固定仓位阈值；减仓数量必须经过账户门控与可卖数量核对。"
+            ]
+          },
+          {
+            "stance": "ROTATE",
+            "when": [
+              "只有当候选具备同日可校验行情、可比的自身收益/风险指标，且存在可追溯的 RESEARCH_VERIFIED 证据时，才研究轮动。",
+              "轮动需要同时核对卖出资金来源、费用、一手金额和换仓后的集中度。"
+            ]
+          }
+        ],
+        "availability": {
+          "available": true,
+          "unavailable": [],
+          "invalid_if": [
+            "数据失效：20261023 之后出现新的交易日而本切片未更新。",
+            "复权因子发生变化（拆分/份额折算）：复权前后收益不可直接比较，必须重算。",
+            "持仓数量或账户现金发生变化：集中度与可执行数量需要重新计算。",
+            "行情被更正（上游修订）：本切片的收益与均线全部失效。"
+          ]
+        }
+      },
+      "fact_meta": {
+        "as_of": "20261023",
+        "source": "research_summary:server_cache",
+        "quality": "OK",
+        "claim_status": "FACT"
+      }
+    },
+    {
+      "ts_code": "512010.SH",
+      "name": "合成医药ETF",
+      "quantity": 32000,
+      "weight": 0.266667,
+      "market_value_cents": 3200000,
+      "price_milli": 1000,
+      "price_source": "server_cache_close",
+      "latest_bar_date": "20261023",
+      "bar_quality": "READY",
+      "stance": "HOLD",
+      "diluted_cost_per_share": 1,
+      "diluted_total_cost_cents": 3200000,
+      "cost_basis": "broker_diluted",
+      "reasons": [
+        "权重 26.67%，市值 32000.00 元",
+        "价格来源 server_cache_close，bar 日期 20261023"
+      ],
+      "counter_evidence": [
+        "行业相对强弱只反映近 20 日，不预测未来。"
+      ],
+      "research": {
+        "data": {
+          "bar_date": "20261023",
+          "as_of_trade_date": "20261023",
+          "fresh": true,
+          "bars_used": 61,
+          "price_basis": "qfq_adjusted"
+        },
+        "quote": {
+          "close_cny": 1,
+          "pct_chg": 0,
+          "amount_cny": 1000000000,
+          "vol_shares": 100000000,
+          "one_lot_cents": 10000
+        },
+        "trend": {
+          "ret5_pct": 0,
+          "ret20_pct": 0,
+          "ret60_pct": 0,
+          "ma20_cny": 1,
+          "ma60_cny": 1,
+          "above_ma20": true,
+          "above_ma60": true,
+          "excess_ret20_vs_broad_pct": -1.39,
+          "excess_ret20_vs_theme_pct": null,
+          "realized_vol_60d_pct": 0,
+          "max_drawdown_60d_pct": 0,
+          "distance_to_20d_low_pct": 0
+        },
+        "comparison": [
+          {
+            "kind": "index",
+            "reference": "000300.SH",
+            "window_bars": 20,
+            "as_of": "20261023"
+          }
+        ],
+        "investment_thesis": [
+          "持仓 合成医药ETF（未归类）当前权重 26.67%",
+          "ETF 自身 20 日收益 0.00%，相对 000300.SH 低 1.39 个百分点",
+          "收盘 站上 20 日均价"
+        ],
+        "counter_thesis": [
+          "20 日相对强弱只描述过去，不预测未来；ETF 收益不能由行业中位收益代替。",
+          "ETF 自身 20 日收益弱于宽基：持有它的机会成本仍在。",
+          "没有 RESEARCH_VERIFIED 级别的轮动证据，任何减仓/轮动都只是研究比较。"
+        ],
+        "conditions": [
+          {
+            "stance": "HOLD",
+            "when": [
+              "在行情 READY 之前不改变研究结论：当前数据不足以证明继续持有或卖出更优。"
+            ]
+          },
+          {
+            "stance": "WATCH",
+            "when": [
+              "收盘跌破最近 20 日最低收盘（1.000 元，前复权口径）后，重新评估。",
+              "收盘持续低于 20 日均价（1.000 元）且相对宽基继续走弱。"
+            ]
+          },
+          {
+            "stance": "REDUCE",
+            "when": [
+              "集中度风险 + 自身趋势转弱 + 存在同类别中数据更优的候选，三者同时成立时研究减仓。",
+              "不设置机械的固定仓位阈值；减仓数量必须经过账户门控与可卖数量核对。"
+            ]
+          },
+          {
+            "stance": "ROTATE",
+            "when": [
+              "只有当候选具备同日可校验行情、可比的自身收益/风险指标，且存在可追溯的 RESEARCH_VERIFIED 证据时，才研究轮动。",
+              "轮动需要同时核对卖出资金来源、费用、一手金额和换仓后的集中度。"
+            ]
+          }
+        ],
+        "availability": {
+          "available": true,
+          "unavailable": [],
+          "invalid_if": [
+            "数据失效：20261023 之后出现新的交易日而本切片未更新。",
+            "复权因子发生变化（拆分/份额折算）：复权前后收益不可直接比较，必须重算。",
+            "持仓数量或账户现金发生变化：集中度与可执行数量需要重新计算。",
+            "行情被更正（上游修订）：本切片的收益与均线全部失效。"
+          ]
+        }
+      },
+      "fact_meta": {
+        "as_of": "20261023",
+        "source": "research_summary:server_cache",
+        "quality": "OK",
+        "claim_status": "FACT"
+      }
+    },
+    {
+      "ts_code": "512660.SH",
+      "name": "合成军工ETF",
+      "quantity": 32000,
+      "weight": 0.266667,
+      "market_value_cents": 3200000,
+      "price_milli": 1000,
+      "price_source": "server_cache_close",
+      "latest_bar_date": "20261023",
+      "bar_quality": "READY",
+      "stance": "HOLD",
+      "diluted_cost_per_share": 1,
+      "diluted_total_cost_cents": 3200000,
+      "cost_basis": "broker_diluted",
+      "reasons": [
+        "权重 26.67%，市值 32000.00 元",
+        "价格来源 server_cache_close，bar 日期 20261023"
+      ],
+      "counter_evidence": [
+        "行业相对强弱只反映近 20 日，不预测未来。"
+      ],
+      "research": {
+        "data": {
+          "bar_date": "20261023",
+          "as_of_trade_date": "20261023",
+          "fresh": true,
+          "bars_used": 61,
+          "price_basis": "qfq_adjusted"
+        },
+        "quote": {
+          "close_cny": 1,
+          "pct_chg": 0,
+          "amount_cny": 1000000000,
+          "vol_shares": 100000000,
+          "one_lot_cents": 10000
+        },
+        "trend": {
+          "ret5_pct": 0,
+          "ret20_pct": 0,
+          "ret60_pct": 0,
+          "ma20_cny": 1,
+          "ma60_cny": 1,
+          "above_ma20": true,
+          "above_ma60": true,
+          "excess_ret20_vs_broad_pct": -1.39,
+          "excess_ret20_vs_theme_pct": null,
+          "realized_vol_60d_pct": 0,
+          "max_drawdown_60d_pct": 0,
+          "distance_to_20d_low_pct": 0
+        },
+        "comparison": [
+          {
+            "kind": "index",
+            "reference": "000300.SH",
+            "window_bars": 20,
+            "as_of": "20261023"
+          }
+        ],
+        "investment_thesis": [
+          "持仓 合成军工ETF（未归类）当前权重 26.67%",
+          "ETF 自身 20 日收益 0.00%，相对 000300.SH 低 1.39 个百分点",
+          "收盘 站上 20 日均价"
+        ],
+        "counter_thesis": [
+          "20 日相对强弱只描述过去，不预测未来；ETF 收益不能由行业中位收益代替。",
+          "ETF 自身 20 日收益弱于宽基：持有它的机会成本仍在。",
+          "没有 RESEARCH_VERIFIED 级别的轮动证据，任何减仓/轮动都只是研究比较。"
+        ],
+        "conditions": [
+          {
+            "stance": "HOLD",
+            "when": [
+              "在行情 READY 之前不改变研究结论：当前数据不足以证明继续持有或卖出更优。"
+            ]
+          },
+          {
+            "stance": "WATCH",
+            "when": [
+              "收盘跌破最近 20 日最低收盘（1.000 元，前复权口径）后，重新评估。",
+              "收盘持续低于 20 日均价（1.000 元）且相对宽基继续走弱。"
+            ]
+          },
+          {
+            "stance": "REDUCE",
+            "when": [
+              "集中度风险 + 自身趋势转弱 + 存在同类别中数据更优的候选，三者同时成立时研究减仓。",
+              "不设置机械的固定仓位阈值；减仓数量必须经过账户门控与可卖数量核对。"
+            ]
+          },
+          {
+            "stance": "ROTATE",
+            "when": [
+              "只有当候选具备同日可校验行情、可比的自身收益/风险指标，且存在可追溯的 RESEARCH_VERIFIED 证据时，才研究轮动。",
+              "轮动需要同时核对卖出资金来源、费用、一手金额和换仓后的集中度。"
+            ]
+          }
+        ],
+        "availability": {
+          "available": true,
+          "unavailable": [],
+          "invalid_if": [
+            "数据失效：20261023 之后出现新的交易日而本切片未更新。",
+            "复权因子发生变化（拆分/份额折算）：复权前后收益不可直接比较，必须重算。",
+            "持仓数量或账户现金发生变化：集中度与可执行数量需要重新计算。",
+            "行情被更正（上游修订）：本切片的收益与均线全部失效。"
+          ]
+        }
+      },
+      "fact_meta": {
+        "as_of": "20261023",
+        "source": "research_summary:server_cache",
+        "quality": "OK",
+        "claim_status": "FACT"
+      }
+    },
+    {
+      "ts_code": "515700.SH",
+      "name": "合成新能源ETF",
+      "quantity": 32000,
+      "weight": 0.266667,
+      "market_value_cents": 3200000,
+      "price_milli": 1000,
+      "price_source": "server_cache_close",
+      "latest_bar_date": "20261023",
+      "bar_quality": "READY",
+      "stance": "HOLD",
+      "diluted_cost_per_share": 1,
+      "diluted_total_cost_cents": 3200000,
+      "cost_basis": "broker_diluted",
+      "reasons": [
+        "权重 26.67%，市值 32000.00 元",
+        "价格来源 server_cache_close，bar 日期 20261023"
+      ],
+      "counter_evidence": [
+        "行业相对强弱只反映近 20 日，不预测未来。"
+      ],
+      "research": {
+        "data": {
+          "bar_date": "20261023",
+          "as_of_trade_date": "20261023",
+          "fresh": true,
+          "bars_used": 61,
+          "price_basis": "qfq_adjusted"
+        },
+        "quote": {
+          "close_cny": 1,
+          "pct_chg": 0,
+          "amount_cny": 1000000000,
+          "vol_shares": 100000000,
+          "one_lot_cents": 10000
+        },
+        "trend": {
+          "ret5_pct": 0,
+          "ret20_pct": 0,
+          "ret60_pct": 0,
+          "ma20_cny": 1,
+          "ma60_cny": 1,
+          "above_ma20": true,
+          "above_ma60": true,
+          "excess_ret20_vs_broad_pct": -1.39,
+          "excess_ret20_vs_theme_pct": null,
+          "realized_vol_60d_pct": 0,
+          "max_drawdown_60d_pct": 0,
+          "distance_to_20d_low_pct": 0
+        },
+        "comparison": [
+          {
+            "kind": "index",
+            "reference": "000300.SH",
+            "window_bars": 20,
+            "as_of": "20261023"
+          }
+        ],
+        "investment_thesis": [
+          "持仓 合成新能源ETF（未归类）当前权重 26.67%",
+          "ETF 自身 20 日收益 0.00%，相对 000300.SH 低 1.39 个百分点",
+          "收盘 站上 20 日均价"
+        ],
+        "counter_thesis": [
+          "20 日相对强弱只描述过去，不预测未来；ETF 收益不能由行业中位收益代替。",
+          "ETF 自身 20 日收益弱于宽基：持有它的机会成本仍在。",
+          "没有 RESEARCH_VERIFIED 级别的轮动证据，任何减仓/轮动都只是研究比较。"
+        ],
+        "conditions": [
+          {
+            "stance": "HOLD",
+            "when": [
+              "在行情 READY 之前不改变研究结论：当前数据不足以证明继续持有或卖出更优。"
+            ]
+          },
+          {
+            "stance": "WATCH",
+            "when": [
+              "收盘跌破最近 20 日最低收盘（1.000 元，前复权口径）后，重新评估。",
+              "收盘持续低于 20 日均价（1.000 元）且相对宽基继续走弱。"
+            ]
+          },
+          {
+            "stance": "REDUCE",
+            "when": [
+              "集中度风险 + 自身趋势转弱 + 存在同类别中数据更优的候选，三者同时成立时研究减仓。",
+              "不设置机械的固定仓位阈值；减仓数量必须经过账户门控与可卖数量核对。"
+            ]
+          },
+          {
+            "stance": "ROTATE",
+            "when": [
+              "只有当候选具备同日可校验行情、可比的自身收益/风险指标，且存在可追溯的 RESEARCH_VERIFIED 证据时，才研究轮动。",
+              "轮动需要同时核对卖出资金来源、费用、一手金额和换仓后的集中度。"
+            ]
+          }
+        ],
+        "availability": {
+          "available": true,
+          "unavailable": [],
+          "invalid_if": [
+            "数据失效：20261023 之后出现新的交易日而本切片未更新。",
+            "复权因子发生变化（拆分/份额折算）：复权前后收益不可直接比较，必须重算。",
+            "持仓数量或账户现金发生变化：集中度与可执行数量需要重新计算。",
+            "行情被更正（上游修订）：本切片的收益与均线全部失效。"
+          ]
+        }
+      },
+      "fact_meta": {
+        "as_of": "20261023",
+        "source": "research_summary:server_cache",
+        "quality": "OK",
+        "claim_status": "FACT"
+      }
+    }
+  ],
+  "concentration": {
+    "hhi": 0.224583,
+    "effective_positions": 4.452697,
+    "top_position": {
+      "ts_code": "512010.SH",
+      "name": "合成医药ETF",
+      "weight": 0.266667
+    },
+    "equity_weight": 0.95,
+    "cash_ratio": 0.05,
+    "disclosure": [
+      "HHI 0.224583，有效持仓数 4.452697；HHI 越高越集中。",
+      "权益类权重 95.00%，现金比例 5.00%。",
+      "集中度是风险披露，不是卖出指令。"
+    ]
+  },
+  "data_quality": {
+    "status": "OK",
+    "summary_status": "NO_ACTION",
+    "missing_fields": [
+      "theme:159207.SZ",
+      "theme:159549.SZ",
+      "theme:512010.SH",
+      "theme:512660.SH",
+      "theme:515700.SH"
+    ],
+    "quotes": {
+      "ready": [
+        "159207.SZ",
+        "159549.SZ",
+        "512010.SH",
+        "512660.SH",
+        "515700.SH"
+      ],
+      "stale": [],
+      "not_ready": [],
+      "missing": []
+    },
+    "market_report": {
+      "available": true,
+      "report_id": "ASR-20261023-SYNTHETIC-DECISION-ACCEPTANCE",
+      "as_of_trade_date": "20261023",
+      "freshness": "same_day"
+    },
+    "screening": {
+      "status": "READY",
+      "missing_tables": []
+    },
+    "tiers": {
+      "market_data": {
+        "status": "READY",
+        "as_of": "20261023",
+        "detail": "A 股市场日报 ASR-20261023-SYNTHETIC-DECISION-ACCEPTANCE（20261023，same_day）"
+      },
+      "etf_price": {
+        "status": "READY",
+        "ready": [
+          "159207.SZ",
+          "159549.SZ",
+          "512010.SH",
+          "512660.SH",
+          "515700.SH"
+        ],
+        "not_ready": [],
+        "detail": "逐只 ETF 收盘行情：READY 5/5，其余 无"
+      },
+      "etf_share_adjustment": {
+        "status": "OK",
+        "detail": "缓存未报告份额或复权缺口；逐只研究窗口仍需分别检查，份额不用于持仓估值"
+      },
+      "account_identity": {
+        "status": "REAL_ACCOUNT_VERIFIED",
+        "verified": true,
+        "detail": "账户身份已由用户确认为真实账户"
+      },
+      "account_trade_completeness": {
+        "status": "CONFIRMED_THROUGH_TARGET_DATE",
+        "detail": "完整性声明覆盖目标交易日且账本门控通过"
+      },
+      "research_evidence": {
+        "status": "UNVERIFIED",
+        "detail": "没有经过前瞻检验的 RESEARCH_VERIFIED 证据；候选分数是启发式排序，不是换仓优势（Alpha 轨状态，不阻塞风险轨研究）"
+      },
+      "trade_plan_executability": {
+        "status": "EXECUTABLE",
+        "detail": "账户、权限、费用与行情门控满足，已生成下一交易日可执行规则动作（V3 攻防引擎）。"
+      }
+    },
+    "notes": [
+      "以下标的自基线以来没有成交，摊薄成本等于基线成本：159207.SZ、159549.SZ、512010.SH、512660.SH、515700.SH",
+      "基线之后没有任何成交事件，摊薄成本与基线成本一致。"
+    ]
+  },
+  "decision_summary": {
+    "schema": "ashare-decision-summary/1.0",
+    "identity": {
+      "account_id": "synthetic-decision-account",
+      "as_of_trade_date": "20261023",
+      "report_id": "d0bef56ed198977619b76fa114380250b89a18a773c2a2445fc66812696c89d0",
+      "report_schema": "ashare-daily-action-report/1.0",
+      "generated_at": "2026-10-23T13:00:00.000Z",
+      "policy_version": "v3.4.1",
+      "policy_hash": "58f5b5acca881d95da364caf6c802efa936e005ce239415483283860b4db4bbe",
+      "decision_revision": "c91ab9ee42778f1884d798aa70ed328136e5c74e1d070b11fd777ebe05f5851c"
+    },
+    "status": "CANDIDATES",
+    "conclusion_zh": "引擎候选：3 卖、1 买。清出不在当前目标组合内的持仓；补配黄金底盘。",
+    "knowledge_cutoff": {
+      "generated_at": "2026-10-23T13:00:00.000Z",
+      "quote_updated_at": null,
+      "market_as_of_trade_date": "20261023",
+      "market_report_id": "ASR-20261023-SYNTHETIC-DECISION-ACCEPTANCE"
+    },
+    "next_trade_date": "20261026",
+    "comparison": {
+      "kind": "NOT_COMPARABLE",
+      "prior": null,
+      "changes": []
+    },
+    "signals": {
+      "posture": "11f94a91369722a76bc8a6a104f7162f143168358d782ffba9dce79cd32820d7",
+      "plan": "548898ee46d885a026d0870520b78285e3986b96f5c59d111b75563abadc0e52",
+      "references": "793d58d954843e64909ede2c836d1c85da4c671ffded9cf8a858c99f3ac94339",
+      "account": "c2275959c996405698943880b3ca8c3b0d2f0b58bfe50e01d49d65ad4d9a732e",
+      "risk_projection": "bd1493dc6ecd4fd075fcdf0ae8222e6b0f38d974e3f547d3030e52381c07f57d"
+    },
+    "groups": [
+      {
+        "intent_zh": "清出不在当前目标组合内的持仓",
+        "action_ids": [
+          "P3-REGIME-ALIGN-SELL-512010.SH",
+          "P3-REGIME-ALIGN-SELL-512660.SH",
+          "P3-REGIME-ALIGN-SELL-515700.SH"
+        ],
+        "legs": [
+          {
+            "action_id": "P3-REGIME-ALIGN-SELL-512010.SH",
+            "rank": 1,
+            "leg_index": 0,
+            "side": "SELL",
+            "ts_code": "512010.SH",
+            "quantity": 18000,
+            "price_milli": 1000,
+            "quote_trade_date": "20261023",
+            "fees_cents": 1400
+          },
+          {
+            "action_id": "P3-REGIME-ALIGN-SELL-512660.SH",
+            "rank": 2,
+            "leg_index": 0,
+            "side": "SELL",
+            "ts_code": "512660.SH",
+            "quantity": 18000,
+            "price_milli": 1000,
+            "quote_trade_date": "20261023",
+            "fees_cents": 1400
+          },
+          {
+            "action_id": "P3-REGIME-ALIGN-SELL-515700.SH",
+            "rank": 3,
+            "leg_index": 0,
+            "side": "SELL",
+            "ts_code": "515700.SH",
+            "quantity": 18000,
+            "price_milli": 1000,
+            "quote_trade_date": "20261023",
+            "fees_cents": 1400
+          }
+        ]
+      },
+      {
+        "intent_zh": "补配黄金底盘",
+        "action_ids": [
+          "P3-SUPER-ETF-REBALANCE"
+        ],
+        "legs": [
+          {
+            "action_id": "P3-SUPER-ETF-REBALANCE",
+            "rank": 4,
+            "leg_index": 0,
+            "side": "BUY",
+            "ts_code": "518880.SH",
+            "quantity": 1600,
+            "price_milli": 7500,
+            "quote_trade_date": "20261023",
+            "fees_cents": 1100
+          }
+        ]
+      }
+    ],
+    "rationale": [
+      {
+        "classification": "RULE_TRIGGER",
+        "rule": "P3_REGIME_ALIGN_CLEAR_NON_TARGET",
+        "source": "portfolio.actionEngine",
+        "as_of": "20261023",
+        "action_ids": [
+          "P3-REGIME-ALIGN-SELL-512010.SH"
+        ],
+        "observed": {
+          "instrument": "512010.SH",
+          "sleeve": "UNMANAGED_LEGACY",
+          "effective_regime": "OFFENSIVE",
+          "target_alignment_due": true,
+          "opening_quantity": 32000,
+          "opening_market_value_cents": 3200000
+        },
+        "threshold": {
+          "target_cents": 0,
+          "target_bps": 0,
+          "risk_cap_bps": 8500
+        },
+        "explanation_zh": "当前档位（全面进攻档）下 合成医药ETF 不在目标组合内，按无状态单日换手平滑上限有序清出并回笼资金。",
+        "counter_evidence": "若标的随后反弹，已卖部分不能分享涨幅；剩余风险取决于实际成交，不假定已降到目标。",
+        "invalidation": [
+          "市场档位切换或持仓变动导致目标差额消失"
+        ]
+      },
+      {
+        "classification": "RULE_TRIGGER",
+        "rule": "P3_REGIME_ALIGN_CLEAR_NON_TARGET",
+        "source": "portfolio.actionEngine",
+        "as_of": "20261023",
+        "action_ids": [
+          "P3-REGIME-ALIGN-SELL-512660.SH"
+        ],
+        "observed": {
+          "instrument": "512660.SH",
+          "sleeve": "UNMANAGED_LEGACY",
+          "effective_regime": "OFFENSIVE",
+          "target_alignment_due": true,
+          "opening_quantity": 32000,
+          "opening_market_value_cents": 3200000
+        },
+        "threshold": {
+          "target_cents": 0,
+          "target_bps": 0,
+          "risk_cap_bps": 8500
+        },
+        "explanation_zh": "当前档位（全面进攻档）下 合成军工ETF 不在目标组合内，按无状态单日换手平滑上限有序清出并回笼资金。",
+        "counter_evidence": "若标的随后反弹，已卖部分不能分享涨幅；剩余风险取决于实际成交，不假定已降到目标。",
+        "invalidation": [
+          "市场档位切换或持仓变动导致目标差额消失"
+        ]
+      },
+      {
+        "classification": "RULE_TRIGGER",
+        "rule": "P3_REGIME_ALIGN_CLEAR_NON_TARGET",
+        "source": "portfolio.actionEngine",
+        "as_of": "20261023",
+        "action_ids": [
+          "P3-REGIME-ALIGN-SELL-515700.SH"
+        ],
+        "observed": {
+          "instrument": "515700.SH",
+          "sleeve": "UNMANAGED_LEGACY",
+          "effective_regime": "OFFENSIVE",
+          "target_alignment_due": true,
+          "opening_quantity": 32000,
+          "opening_market_value_cents": 3200000
+        },
+        "threshold": {
+          "target_cents": 0,
+          "target_bps": 0,
+          "risk_cap_bps": 8500
+        },
+        "explanation_zh": "当前档位（全面进攻档）下 合成新能源ETF 不在目标组合内，按无状态单日换手平滑上限有序清出并回笼资金。",
+        "counter_evidence": "若标的随后反弹，已卖部分不能分享涨幅；剩余风险取决于实际成交，不假定已降到目标。",
+        "invalidation": [
+          "市场档位切换或持仓变动导致目标差额消失"
+        ]
+      },
+      {
+        "classification": "RULE_TRIGGER",
+        "rule": "P3_SUPER_ETF_CHASSIS_GOLD",
+        "source": "portfolio.actionEngine",
+        "as_of": "20261023",
+        "action_ids": [
+          "P3-SUPER-ETF-REBALANCE"
+        ],
+        "observed": {
+          "instrument": "518880.SH",
+          "sleeve": "CHASSIS_GOLD",
+          "effective_regime": "OFFENSIVE",
+          "target_alignment_due": true,
+          "opening_quantity": 0,
+          "opening_market_value_cents": 0
+        },
+        "threshold": {
+          "target_cents": 1200000,
+          "target_bps": 1000,
+          "risk_cap_bps": 8500,
+          "min_trade_cny": 5000,
+          "drift_band_bps": 400
+        },
+        "explanation_zh": "当前处于全面进攻档且大小盘均衡，保留 15% 永久红利低波核心并按声明桶顺序配置成长与价值底盘，防御资金转入东财天天宝自动货基停泊（0 佣金，周四可按需叠加 1 天期国债逆回购）。",
+        "counter_evidence": "若市场次日跌破风格锚，需随环境切档缩减仓位；严守单日风险权益总量上限。",
+        "invalidation": [
+          "次日高开超过 +2% 或跨境品种盘中溢价超 +2.5%"
+        ]
+      },
+      {
+        "classification": "MARKET_CONTEXT",
+        "rule": "MARKET_REGIME",
+        "source": "ashare.marketRegime",
+        "as_of": "20261023",
+        "action_ids": [],
+        "observed": {
+          "raw_regime": "OFFENSIVE",
+          "effective_regime": "OFFENSIVE",
+          "work_drawdown_bps": 0,
+          "target_alignment_due": true,
+          "breadth_ma20_bps": 7000,
+          "breadth_ma60_bps": 6500,
+          "amount_vs_ma20": 1.25
+        },
+        "threshold": {
+          "l2_drawdown_bps": 1350,
+          "risk_cap_bps": 8500
+        },
+        "explanation_zh": null,
+        "counter_evidence": null,
+        "invalidation": []
+      }
+    ],
+    "projection": {
+      "opening_nav_basis": "INVESTABLE_NAV_BEFORE_REFERENCE_FILLS",
+      "opening_cash_cents": 600000,
+      "equity_cap_bps": 8500,
+      "all_fills": {
+        "status": "READY",
+        "positions": [
+          {
+            "ts_code": "159207.SZ",
+            "quantity": 9000,
+            "risk_bucket": "STOCK_ETF",
+            "price_milli": 1000,
+            "market_value_cents": 900000,
+            "price_source": "SAME_DAY_CLOSE"
+          },
+          {
+            "ts_code": "159549.SZ",
+            "quantity": 9000,
+            "risk_bucket": "STOCK_ETF",
+            "price_milli": 1000,
+            "market_value_cents": 900000,
+            "price_source": "SAME_DAY_CLOSE"
+          },
+          {
+            "ts_code": "512010.SH",
+            "quantity": 14000,
+            "risk_bucket": "STOCK_ETF",
+            "price_milli": 1000,
+            "market_value_cents": 1400000,
+            "price_source": "SAME_DAY_CLOSE"
+          },
+          {
+            "ts_code": "512660.SH",
+            "quantity": 14000,
+            "risk_bucket": "STOCK_ETF",
+            "price_milli": 1000,
+            "market_value_cents": 1400000,
+            "price_source": "SAME_DAY_CLOSE"
+          },
+          {
+            "ts_code": "515700.SH",
+            "quantity": 14000,
+            "risk_bucket": "STOCK_ETF",
+            "price_milli": 1000,
+            "market_value_cents": 1400000,
+            "price_source": "SAME_DAY_CLOSE"
+          },
+          {
+            "ts_code": "518880.SH",
+            "quantity": 1600,
+            "risk_bucket": "GOLD",
+            "price_milli": 7500,
+            "market_value_cents": 1200000,
+            "price_source": "PUBLISHED_BUY_REFERENCE"
+          }
+        ],
+        "reference_mark_mismatch_codes": [],
+        "filled_legs": [
+          {
+            "plan_index": 0,
+            "leg_index": 0,
+            "ts_code": "512010.SH",
+            "side": "SELL",
+            "quantity": 18000,
+            "gross_cents": 1800000,
+            "fees_cents": 1400,
+            "net_cents": 1798600,
+            "fee_basis": "PUBLISHED_REFERENCE"
+          },
+          {
+            "plan_index": 1,
+            "leg_index": 0,
+            "ts_code": "512660.SH",
+            "side": "SELL",
+            "quantity": 18000,
+            "gross_cents": 1800000,
+            "fees_cents": 1400,
+            "net_cents": 1798600,
+            "fee_basis": "PUBLISHED_REFERENCE"
+          },
+          {
+            "plan_index": 2,
+            "leg_index": 0,
+            "ts_code": "515700.SH",
+            "side": "SELL",
+            "quantity": 18000,
+            "gross_cents": 1800000,
+            "fees_cents": 1400,
+            "net_cents": 1798600,
+            "fee_basis": "PUBLISHED_REFERENCE"
+          },
+          {
+            "plan_index": 3,
+            "leg_index": 0,
+            "ts_code": "518880.SH",
+            "side": "BUY",
+            "quantity": 1600,
+            "gross_cents": 1200000,
+            "fees_cents": 1100,
+            "net_cents": 1201100,
+            "fee_basis": "PUBLISHED_REFERENCE"
+          }
+        ],
+        "opening_nav_cents": 12000000,
+        "risk_stock_etf_cents": 6000000,
+        "risk_gold_cents": 1200000,
+        "risk_total_cents": 7200000,
+        "risk_stock_etf_bps": 5000,
+        "risk_gold_bps": 1000,
+        "risk_total_bps": 6000,
+        "total_fees_cents": 5300,
+        "after_fees": {
+          "nav_cents": 11994700,
+          "risk_stock_etf_bps": 5002,
+          "risk_gold_bps": 1000,
+          "risk_total_bps": 6003
+        },
+        "unknown_risk_codes": [],
+        "unclassified_risk_codes": [],
+        "ending_cash_cents": 4794700,
+        "equity_cap_excess_cents": 0,
+        "issues": []
+      },
+      "no_sells": {
+        "status": "READY",
+        "positions": [
+          {
+            "ts_code": "159207.SZ",
+            "quantity": 9000,
+            "risk_bucket": "STOCK_ETF",
+            "price_milli": 1000,
+            "market_value_cents": 900000,
+            "price_source": "SAME_DAY_CLOSE"
+          },
+          {
+            "ts_code": "159549.SZ",
+            "quantity": 9000,
+            "risk_bucket": "STOCK_ETF",
+            "price_milli": 1000,
+            "market_value_cents": 900000,
+            "price_source": "SAME_DAY_CLOSE"
+          },
+          {
+            "ts_code": "512010.SH",
+            "quantity": 32000,
+            "risk_bucket": "STOCK_ETF",
+            "price_milli": 1000,
+            "market_value_cents": 3200000,
+            "price_source": "SAME_DAY_CLOSE"
+          },
+          {
+            "ts_code": "512660.SH",
+            "quantity": 32000,
+            "risk_bucket": "STOCK_ETF",
+            "price_milli": 1000,
+            "market_value_cents": 3200000,
+            "price_source": "SAME_DAY_CLOSE"
+          },
+          {
+            "ts_code": "515700.SH",
+            "quantity": 32000,
+            "risk_bucket": "STOCK_ETF",
+            "price_milli": 1000,
+            "market_value_cents": 3200000,
+            "price_source": "SAME_DAY_CLOSE"
+          },
+          {
+            "ts_code": "518880.SH",
+            "quantity": 1600,
+            "risk_bucket": "GOLD",
+            "price_milli": 7500,
+            "market_value_cents": 1200000,
+            "price_source": "PUBLISHED_BUY_REFERENCE"
+          }
+        ],
+        "reference_mark_mismatch_codes": [],
+        "filled_legs": [
+          {
+            "plan_index": 3,
+            "leg_index": 0,
+            "ts_code": "518880.SH",
+            "side": "BUY",
+            "quantity": 1600,
+            "gross_cents": 1200000,
+            "fees_cents": 1100,
+            "net_cents": 1201100,
+            "fee_basis": "PUBLISHED_REFERENCE"
+          }
+        ],
+        "opening_nav_cents": 12000000,
+        "risk_stock_etf_cents": 11400000,
+        "risk_gold_cents": 1200000,
+        "risk_total_cents": 12600000,
+        "risk_stock_etf_bps": 9500,
+        "risk_gold_bps": 1000,
+        "risk_total_bps": 10500,
+        "total_fees_cents": 1100,
+        "after_fees": {
+          "nav_cents": 11998900,
+          "risk_stock_etf_bps": 9501,
+          "risk_gold_bps": 1000,
+          "risk_total_bps": 10501
+        },
+        "unknown_risk_codes": [],
+        "unclassified_risk_codes": [],
+        "ending_cash_cents": -601100,
+        "equity_cap_excess_cents": 2400000,
+        "issues": []
+      },
+      "selected_partial_sells": null,
+      "buy_batch_dependencies": {
+        "requires_sell_proceeds": true,
+        "requires_risk_reduction": true
+      },
+      "buy_dependencies": [
+        {
+          "plan_index": 3,
+          "leg_index": 0,
+          "ts_code": "518880.SH",
+          "requires_sell_proceeds": true,
+          "requires_risk_reduction": true
+        }
+      ]
+    },
+    "evidence": {
+      "engine_status": "ACTIONABLE",
+      "research_status": "NO_ACTION",
+      "plan_generated": true,
+      "account": {
+        "status": "REAL_ACCOUNT_VERIFIED",
+        "state_basis": "ledger_reconstruction",
+        "reported_events_through": "20261023",
+        "declaration_recorded_at": "2026-10-23T12:30:00.000Z",
+        "model_gate_satisfied": true,
+        "broker_verified": false,
+        "live": {
+          "account_id": "synthetic-decision-account",
+          "risk_measurement_start_trade_date": null,
+          "target_trade_date": "20261023",
+          "replay_as_of_trade_date": "20261023",
+          "last_replayed_event_date": null,
+          "cached_holdings_match_replay": true,
+          "event_completeness": {
+            "coverage": "CONFIRMED_THROUGH_REPLAY_DATE",
+            "retrospectively_declared_through_replay": true,
+            "declaration_as_of_trade_date": "20261023",
+            "reported_events_through": "20261023",
+            "declared_unreported_trade_risk": false,
+            "broker_verified": false
+          },
+          "declaration_available_at_report_generation": true,
+          "declaration_record_timing": "NOT_RECORDED_AFTER_CUTOFF",
+          "declaration_recorded_at": "2026-10-23T12:30:00.000Z"
+        }
+      },
+      "broker": {
+        "state": "BROKER_UNVERIFIED",
+        "reasons": [
+          "BROKER_BUYING_POWER_AND_SELLABLE_UNVERIFIED",
+          "ACTUAL_FILLS_AND_FUNDING_DEPENDENCIES_UNVERIFIED"
+        ],
+        "can_present_as_executable": false
+      },
+      "blockers": [],
+      "warnings": [
+        {
+          "code": "account_snapshot_stale",
+          "detail": "账户快照日期 20261021 早于决策日 20261023；状态按账本重建，但仍需注意未录入交易的风险"
+        }
+      ]
+    }
+  },
+  "cache_path": "daily-briefs/20261023.json",
+  "session": {
+    "requested_trade_date": "20261023",
+    "as_of_trade_date": "20261023",
+    "latest_closed_trade_date": "20261023",
+    "shanghai_date": "20261023",
+    "phase": "AFTER_CLOSE",
+    "status": "READY",
+    "reason": null
+  },
+  "execution_readiness": {
+    "schema": "ashare-execution-readiness/1.0",
+    "state": "BROKER_UNVERIFIED",
+    "can_present_as_executable": false,
+    "reasons": [
+      "BROKER_BUYING_POWER_AND_SELLABLE_UNVERIFIED",
+      "ACTUAL_FILLS_AND_FUNDING_DEPENDENCIES_UNVERIFIED"
+    ],
+    "strategy_plan": {
+      "report_id": "d0bef56ed198977619b76fa114380250b89a18a773c2a2445fc66812696c89d0",
+      "v3_report_status": "ACTIONABLE",
+      "research_summary_status": "NO_ACTION",
+      "actionable_in_strategy_model": true,
+      "counts": {
+        "actions": 4,
+        "legs": 4,
+        "legacy_executable_legs": 4
+      },
+      "effective_risk_budget_bps": 8500,
+      "all_legs_projected_risk_bps": 6000,
+      "risk_basis": "v3_strategy_risk_bucket_includes_gold"
+    },
+    "account_evidence": {
+      "account_id": "synthetic-decision-account",
+      "risk_measurement_start_trade_date": null,
+      "target_trade_date": "20261023",
+      "replay_as_of_trade_date": "20261023",
+      "last_replayed_event_date": null,
+      "cached_holdings_match_replay": true,
+      "event_completeness": {
+        "coverage": "CONFIRMED_THROUGH_REPLAY_DATE",
+        "retrospectively_declared_through_replay": true,
+        "declaration_as_of_trade_date": "20261023",
+        "reported_events_through": "20261023",
+        "declared_unreported_trade_risk": false,
+        "broker_verified": false
+      },
+      "declaration_available_at_report_generation": true,
+      "declaration_record_timing": "NOT_RECORDED_AFTER_CUTOFF",
+      "declaration_recorded_at": "2026-10-23T12:30:00.000Z"
+    },
+    "funding": {
+      "ledger_cash_balance_cents": 600000,
+      "snapshot_wealth_cents": 0,
+      "ledger_unsettled_cents": 0,
+      "modeled_ledger_buying_power_cents": 600000,
+      "broker_available_cash_cents": null,
+      "projected_starting_cash_equivalent_cents": 600000,
+      "replay_modeled_cash_equivalent_cents": 600000,
+      "plan_start_cash_comparison": "MATCH",
+      "projected_sell_proceeds_net_cents": 5395800,
+      "projected_buy_outflow_net_cents": 1201100,
+      "projected_ending_cash_equivalent_cents": 4794700,
+      "projected_leg_fees_cents": 5300,
+      "projected_cash_reconciliation_error_cents": 0,
+      "confirmed_sell_funds_available_cents": null
+    },
+    "publication": "DELIVERY_UNKNOWN"
+  },
+  "decision_summary_availability": "READY"
+}

@@ -614,7 +614,8 @@ test('T5: 当日卖出 T+1 待交收在增量确认真实账户下不阻断 gate
       marketAsOf: asOf,
     });
     assert.doesNotMatch(model.conclusion, /没有经复核的相对优势证据|账户尚未完成券商对账/);
-    assert.match(model.conclusion, /15% 高水位熔断生命线/);
+    assert.equal(model.conclusion, report.decision_summary.conclusion_zh);
+    assert.deepEqual(model.decision_summary, report.decision_summary);
   } finally {
     mDb.close();
     pDb.close();

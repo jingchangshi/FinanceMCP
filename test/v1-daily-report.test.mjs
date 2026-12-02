@@ -541,7 +541,16 @@ test('D1-8 相同输入两次调用得到完全相同的 JSON（generated_at 不
   const first = build({ generatedAt: '2026-10-16T21:55:00+08:00' });
   const second = build({ generatedAt: '2026-10-16T22:30:00+08:00' });
   assert.equal(first.report_id, second.report_id);
-  assert.equal(JSON.stringify({ ...first, timestamps: null }), JSON.stringify({ ...second, timestamps: null }));
+  for (const report of [first, second]) {
+    assert.equal(report.decision_summary.identity.generated_at, report.timestamps.generated_at);
+    assert.equal(report.decision_summary.knowledge_cutoff.generated_at, report.timestamps.generated_at);
+  }
+  assert.equal(first.decision_summary.identity.decision_revision, second.decision_summary.identity.decision_revision);
+  const withoutPresentationTimes = report => ({ ...report, timestamps: null,
+    decision_summary: { ...report.decision_summary,
+      identity: { ...report.decision_summary.identity, generated_at: null },
+      knowledge_cutoff: { ...report.decision_summary.knowledge_cutoff, generated_at: null } } });
+  assert.deepEqual(withoutPresentationTimes(first), withoutPresentationTimes(second));
 });
 
 // ---------------------------------------------------------------- 9. 只读

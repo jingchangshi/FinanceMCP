@@ -132,6 +132,15 @@ export function describeBriefReadiness(options: {
   }
   if (brief && brief.account_status !== 'REAL_ACCOUNT_VERIFIED') reasons.add('BRIEF_ACCOUNT_NOT_CONFIRMED');
   if (legacyStatus === 'DATA_INSUFFICIENT') reasons.add('STRATEGY_DATA_INSUFFICIENT');
+  const decision = record(brief?.decision_summary);
+  if (decision?.schema === 'ashare-decision-summary/1.0') {
+    if (decision.status === 'DATA_BLOCKED') reasons.add('DECISION_EVIDENCE_INCOMPLETE');
+    if (actionable) {
+      const fills = record(record(decision.projection)?.all_fills);
+      if (integerOrNull(fills?.risk_total_bps) === null) reasons.add('PLAN_RISK_PROJECTION_UNVERIFIED');
+      if ((integerOrNull(fills?.equity_cap_excess_cents) ?? 0) > 0) reasons.add('PLAN_RISK_CAP_EXCEEDED');
+    }
+  }
 
   const researchStatus = record(brief?.data_quality)?.summary_status;
   const cockpit = record(brief?.v3_cockpit);

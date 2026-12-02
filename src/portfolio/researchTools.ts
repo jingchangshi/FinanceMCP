@@ -5,6 +5,7 @@ import { resolveAccountId, resolveAccountSnapshot } from './accounts.js';
 import { openPortfolioDb, portfolioDbPath, portfolioEnabled } from './db.js';
 import { buildDailyReport } from './dailyReport.js';
 import { briefNeedsRiskEvidenceRefresh, describeBriefReadiness } from './briefReadiness.js';
+import { applyLiveDecisionEvidence, isDecisionSummary } from './decisionSummary.js';
 import { DAILY_BRIEF_SCHEMA, dailyBriefPath, latestDailyBriefDate, readDailyBrief } from './dailyBrief.js';
 import { buildBenchmarkComparison } from './benchmarks.js';
 import { screenEtfCandidates } from '../ashare/etfUniverse.js';
@@ -93,9 +94,16 @@ export function runPortfolioResearchTool(name: string, args: Record<string, any>
             } else if (briefNeedsRiskEvidenceRefresh(brief)) {
               reason = 'daily_brief_risk_evidence_refresh_required';
             } else {
+              const execution_readiness = describeBriefReadiness({ db, market, accountId: account.account_id, tradeDate: asOf, brief });
+              const decision = brief.decision_summary;
+              const current = isDecisionSummary(decision) && decision.identity.report_id === brief.report_id
+                && decision.identity.account_id === account.account_id && decision.identity.as_of_trade_date === asOf
+                && decision.identity.generated_at === brief.generated_at;
               return json({
                 ...brief, brief_source: 'cached', cache_path: path, account_id_source: account.source, session,
-                execution_readiness: describeBriefReadiness({ db, market, accountId: account.account_id, tradeDate: asOf, brief }),
+                execution_readiness,
+                decision_summary: current ? applyLiveDecisionEvidence(decision, execution_readiness) : null,
+                decision_summary_availability: current ? 'READY' : 'LEGACY_OR_INVALID_CACHE',
               });
             }
           }
@@ -119,6 +127,8 @@ export function runPortfolioResearchTool(name: string, args: Record<string, any>
           account_id_source: account.source,
           reason,
           session,
+          decision_summary: null,
+          decision_summary_availability: 'BRIEF_NOT_READY',
           execution_readiness: describeBriefReadiness({ db, market, accountId: account.account_id, tradeDate: asOf, brief: null }),
           latest_cached_date: latestCached,
           latest_report_date: latestReport,

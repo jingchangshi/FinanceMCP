@@ -1,4 +1,7 @@
 import { readRiskRestartDate } from './riskRestart.js';
+import { buildDecisionSummary, type DecisionSummary } from './decisionSummary.js';
+import { calculatePlanProjection, classifyPlanRiskBucket, type CalculatePlanProjectionInput } from './planProjection.js';
+import { investableNavCents } from './riskValuation.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { buildPortfolioRiskState, loadActiveRiskPolicy } from './riskPolicy.js';
 import { createHash } from 'node:crypto';
@@ -98,6 +101,8 @@ export interface DailyReportInput {
   categories?: readonly string[];
   /** 动作上限（0–3），默认 3。 */
   maxActions?: number;
+  priorDecisionSummary?: DecisionSummary | null;
+  selectedSellQuantities?: CalculatePlanProjectionInput['selectedSellQuantities'];
   /** Receive the eligible risk update instead of applying it during report construction. */
   deferRiskState?: (apply: () => void) => void;
   /** 费用/交易单位假设；缺省 rules.ts 的默认值。 */
@@ -634,6 +639,7 @@ export interface V3CockpitSummary {
 
 export interface DailyReportResult {
   schema: typeof DAILY_REPORT_SCHEMA;
+  decision_summary?: DecisionSummary;
   report_id: string;
   status: DailyReportStatus;
   actionable: boolean;
@@ -2762,6 +2768,83 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
     disclaimer: DAILY_REPORT_DISCLAIMER,
     ...(v3Cockpit ? { v3_cockpit: v3Cockpit } : {}),
   };
+  const aligned = engineOut?.align_summary;
+  const marketReport = report.data_quality.market_report;
+  const usableQuotes = report.holdings.every(h => h.bar_quality === 'READY' && h.latest_bar_date === asOf && h.price_source === 'server_cache_close');
+  const planInputHoldings = report.holdings.map(h => {
+    const underlying = (summary.holdings ?? []).find((row: { ts_code: string }) => row.ts_code === h.ts_code);
+    const exact = h.bar_quality === 'READY' && h.latest_bar_date === asOf && h.price_source === 'server_cache_close';
+    return {
+      ts_code: h.ts_code, quantity: h.quantity, price_milli: exact ? h.price_milli : null,
+      risk_bucket: classifyPlanRiskBucket(h.ts_code, underlying?.asset_class ?? null, v3Policy.gold_core_etf),
+    };
+  });
+  const opening = new Map(report.holdings.map((h, i) => [h.ts_code, { quantity: h.quantity,
+    market_value_cents: planInputHoldings[i].price_milli === null ? null : h.market_value_cents }]));
+  const projectedBuckets = new Map(executionActions.flatMap(a => a.legs.map(l => {
+    const slot = aligned?.target_slots.find(s => s.ts_code === l.ts_code);
+    const candidate = screening?.candidates.find(c => c.ts_code === l.ts_code);
+    const assetClass = slot?.sleeve === 'CHASSIS_GOLD' || candidate?.category === 'gold' ? 'GOLD'
+      : slot?.sleeve.startsWith('CHASSIS_') ? 'EQUITY'
+      : marketDb && resolveInstrument(marketDb, l.ts_code).kind === 'STOCK' ? 'EQUITY' : null;
+    return [l.ts_code, classifyPlanRiskBucket(l.ts_code, assetClass, v3Policy.gold_core_etf)] as const;
+  })));
+  const unverifiedLegMarks = executionActions.flatMap(a => a.legs.filter(l => l.quote_trade_date !== asOf
+    || !Number.isSafeInteger(l.price_milli) || (l.price_milli ?? 0) <= 0).map(l => l.ts_code));
+  const projection = engineOut && !riskAnchorUnverified && maxActions !== 0 && unverifiedLegMarks.length === 0 ? calculatePlanProjection({
+    asOfTradeDate: asOf, holdings: planInputHoldings, plans: executionActions, riskBucketByCode: projectedBuckets,
+    openingNavCents: usableQuotes && summary.portfolio ? investableNavCents({
+      totalAssetsCents: summary.portfolio.total_assets_cents,
+      wealthCents: summary.portfolio.wealth_cents ?? 0,
+      treatWealthAsCashEquivalent: v3Policy.treat_wealth_as_cash_equivalent,
+    }) : null,
+    openingCashCents: aligned?.cash_reservoir.starting_cash_cents ?? null,
+    equityCapBps: aligned?.target_equity_cap_bps ?? null,
+    selectedSellQuantities: input.selectedSellQuantities,
+    estimatePartialSellFeesCents: (leg, grossCents) => {
+      const kind = marketDb ? resolveInstrument(marketDb, leg.ts_code).kind : 'UNKNOWN';
+      if (kind === 'UNKNOWN') return null;
+      return calculateFees(grossCents, 'sell', resolveFeeRules({ db: portfolioDb,
+        accountId, code: leg.ts_code, kind, asOf })).total_cents;
+    },
+  }) : null;
+  const decisionBlockers = [...gateReasons, ...built.blockers.map(detail => ({ code: 'ENGINE_PLAN_LIMITATION', detail }))];
+  if (!marketReport.available || marketReport.freshness !== 'same_day') decisionBlockers.push({ code: 'MARKET_REPORT_UNAVAILABLE', detail: '目标交易日市场日报缺失或滞后。' });
+  if (!usableQuotes) decisionBlockers.push({ code: 'HOLDING_CLOSE_UNVERIFIED', detail: '至少一只持仓缺少可核验的目标日收盘价。' });
+  if (unverifiedLegMarks.length) decisionBlockers.push({ code: 'PLAN_REFERENCE_UNVERIFIED', detail: `以下计划标的缺少目标日可核验参考价：${[...new Set(unverifiedLegMarks)].join('、')}。` });
+  if (!engineOut) decisionBlockers.push({ code: 'ENGINE_NOT_RUN', detail: '本次没有足够输入运行策略引擎。' });
+  else if (!engineOut.market_regime.available) decisionBlockers.push({ code: 'MARKET_REGIME_UNAVAILABLE', detail: '策略档位缺少可核验的市场输入，不能把默认档位当作当日信号。' });
+  const decisionWarnings = [...gateWarnings];
+  if (executionActions.length && projection && aligned && projection.all_fills.risk_total_bps !== aligned.post_action_risk_equity_bps) {
+    decisionWarnings.push({ code: 'PROJECTION_ENGINE_MISMATCH', detail: '按完整交易腿复算的风险占比与引擎投影不一致；执行前须复核估值口径。' });
+  }
+  if (projection?.all_fills.equity_cap_excess_cents && projection.all_fills.equity_cap_excess_cents > 0) {
+    decisionWarnings.push({ code: 'PROJECTED_RISK_CAP_EXCEEDED', detail: '全腿参考价情景仍超过风险上限；不得将该情景当成可执行配置。' });
+  }
+  const declaredCoverage = accountEvaluation?.completeness;
+  report.decision_summary = buildDecisionSummary({
+    identity: { account_id: accountId, as_of_trade_date: asOf, report_id: reportId, report_schema: report.schema,
+      generated_at: report.timestamps.generated_at, policy_version: v3Policy.version, policy_hash: v3Policy.content_hash },
+    next_trade_date: report.expected_next_trade_date, quote_updated_at: report.timestamps.quote_updated_at,
+    market_report_id: marketReport.report_id, market_as_of: marketReport.as_of_trade_date,
+    engineRan: engineOut !== null, planSuppressed: maxActions === 0,
+    quotesComplete: usableQuotes && unverifiedLegMarks.length === 0 && marketReport.available && marketReport.freshness === 'same_day' && engineOut?.market_regime.available === true,
+    engine_status: report.status, research_status: report.data_quality.summary_status,
+    gateSatisfied, riskUnverified: riskAnchorUnverified, retainedL2Lock: engineOut?.router.circuit_breaker_status === 'L2_LOCKED',
+    accountStatus, accountState: report.gate.state_basis,
+    eventsThrough: report.gate.reported_events_through, declarationRecordedAt: declaredCoverage?.updated_at ?? null,
+    blockers: decisionBlockers, warnings: decisionWarnings, actions: executionActions, opening,
+    align: aligned && !riskAnchorUnverified ? { aligned: aligned.align_due, target_bps: aligned.target_equity_cap_bps, slots: aligned.target_slots } : null,
+    risk: engineOut?.market_regime.available && !riskAnchorUnverified ? { effective_regime: engineOut.router.effective_regime,
+      raw_regime: engineOut.market_regime.raw_regime, work_drawdown_bps: engineOut.router.anchor_snapshot.work_hwm_drawdown_bps,
+      drawdown_cap_bps: engineOut.router.drawdown_equity_cap_bps, lock_trigger_bps: engineOut.router.l2_trigger_drawdown_bps,
+      stage: engineOut.router.drawdown_control_stage,
+      breadth_ma20_bps: v3Cockpit?.market_regime.pct_above_ma20 == null ? null : Math.round(v3Cockpit.market_regime.pct_above_ma20 * 10000),
+      breadth_ma60_bps: v3Cockpit?.market_regime.pct_above_ma60 == null ? null : Math.round(v3Cockpit.market_regime.pct_above_ma60 * 10000),
+      amount_vs_ma20: v3Cockpit?.market_regime.amount_vs_ma20 ?? null } : null,
+    gold: { min_trade_cny: Math.max(5000, v3Policy.gold_core_min_trade_cny), drift_band_bps: v3Policy.gold_core_drift_band_bps },
+    projection, previous: input.priorDecisionSummary,
+  });
   const state = engineOut;
   if (state && maxActions > 0 && gateSatisfied && quotesComplete) {
     const apply = () => syncAccountV3State(portfolioDb, state);

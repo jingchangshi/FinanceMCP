@@ -9,6 +9,8 @@
  * 研究倾向、执行可行性、策略证据等级是三个独立字段，任何出口都不得合并它们。
  */
 
+import type { DecisionSummary } from './decisionSummary.js';
+
 export const REPORT_MODEL_SCHEMA = 'ashare-investor-report-model/1.0';
 
 export interface InvestorReportSection {
@@ -34,6 +36,8 @@ export interface InvestorReportModel {
   };
   /** 一锤定音的结论句；所有渲染出口逐字使用，不再自行拼接。 */
   conclusion: string;
+  /** 策略首屏与日报同源；旧报告不补造。 */
+  decision_summary?: DecisionSummary;
   preferred: { action: string; label: string; lean: string; strongest_counter: string } | null;
   backup: { action: string; label: string; lean: string; strongest_counter: string } | null;
   /** 逐持仓判断，供飞书/预览表格直接渲染；不再由展示层从理由文本反推。 */
@@ -61,9 +65,11 @@ export function buildInvestorReportModel(input: {
   hotspotAsOf?: string | null;
 }): InvestorReportModel {
   const cockpit = input.portfolio?.v3_cockpit ?? null;
+  const decisionSummary: DecisionSummary | undefined = input.portfolio?.decision_summary;
   const riskAnchorUnverified = cockpit?.router?.risk_anchor_status === 'UNVERIFIED';
+  const researchUnavailable = riskAnchorUnverified || input.portfolio?.status === 'DATA_INSUFFICIENT';
   const decision = input.portfolio?.decision_comparison ?? null;
-  const plans: any[] = riskAnchorUnverified ? [] : decision?.decision_plans ?? [];
+  const plans: any[] = researchUnavailable ? [] : decision?.decision_plans ?? [];
   const preferred = plans.find(plan => plan.role === 'PREFERRED') ?? null;
   const backup = plans.find(plan => plan.role === 'BACKUP') ?? null;
   const holdings: any[] = input.portfolio?.holdings ?? [];
@@ -78,21 +84,16 @@ export function buildInvestorReportModel(input: {
     : null;
 
   let conclusion: string;
-  if (riskAnchorUnverified) {
+  if (decisionSummary) {
+    conclusion = decisionSummary.conclusion_zh;
+  } else if (riskAnchorUnverified) {
     conclusion = `高水位口径待核验。${cockpit.router.circuit_breaker_status === 'L2_LOCKED' ? '原有二级熔断锁定继续保留。' : ''}本期策略分析仅供参考，不确认新熔断、解除旧锁或可执行委托。`;
-  } else if (cockpit && v3Action) {
-    const legDesc = Array.isArray(v3Action.legs)
-      ? v3Action.legs
-          .map((l: any) => `${l.side === 'SELL' ? '卖出' : '买入'} ${l.ts_code} ${l.quantity} 份（参考价 ${((l.price_milli ?? 0) / 1000).toFixed(3)} 元，估算费用 ${((l.fees_cents ?? 0) / 100).toFixed(2)} 元）`)
-          .join('；')
-      : '';
-    conclusion = `本期可执行指令：${v3Action.title}（${legDesc}）。`
-      + `当前处于${cockpit.market_regime.regime_label_zh}、${cockpit.market_regime.style_label_zh}，`
-      + `${(cockpit.router.l2_trigger_drawdown_bps / 100).toFixed(0)}% 高水位熔断生命线 ${(cockpit.router.lifeline_nav_cents / 100).toFixed(2)} 元（安全缓冲 ${cockpit.router.lifeline_buffer_pct.toFixed(2)}%）。`;
+  } else if (input.portfolio?.status === 'DATA_INSUFFICIENT') {
+    conclusion = '本期账户或行情证据不足，不确认策略动作，也不将其解释为零调仓。';
   } else if (cockpit) {
-    conclusion = `本期处于${cockpit.market_regime.regime_label_zh}（${cockpit.market_regime.style_label_zh}），`
-      + `未触发新的规则调仓阈值；${cockpit.deconcentration.status_summary_zh}`
-      + `${(cockpit.router.l2_trigger_drawdown_bps / 100).toFixed(0)}% 高水位熔断生命线 ${(cockpit.router.lifeline_nav_cents / 100).toFixed(2)} 元（安全缓冲 ${cockpit.router.lifeline_buffer_pct.toFixed(2)}%）。`;
+    conclusion = v3Action
+      ? `旧报告记录了策略候选：${v3Action.title}；未核验券商执行条件。`
+      : '旧报告没有可核实的策略动作结论；不能据此确认零调仓。';
   } else {
     conclusion = preferred
       ? `本期研究首选：${preferred.label}。${preferred.research_lean}最强反证：${preferred.strongest_counter}`
@@ -141,10 +142,12 @@ export function buildInvestorReportModel(input: {
 
   const nextConditions = riskAnchorUnverified
     ? ['核验历史高水位口径后重算。']
-    : [
-        ...(input.portfolio?.first_section?.observation_triggers ?? []),
-        ...plans.flatMap(plan => plan.role === 'PREFERRED' ? (plan.conditions ?? []) : []),
-      ].map(String);
+    : researchUnavailable
+      ? ['补齐目标交易日的行情与账户证据后重算。']
+      : [
+          ...(input.portfolio?.first_section?.observation_triggers ?? []),
+          ...plans.flatMap(plan => plan.role === 'PREFERRED' ? (plan.conditions ?? []) : []),
+        ].map(String);
 
   const missing: string[] = [];
   if (!verified) missing.push('券商实际对账（用户完整性声明不等于券商对账）');
@@ -175,6 +178,7 @@ export function buildInvestorReportModel(input: {
           + '券商实际对账尚未确认，用户交易完整性声明与券商对账分开保存。',
     },
     conclusion,
+    ...(decisionSummary ? { decision_summary: decisionSummary } : {}),
     preferred: preferred ? { action: preferred.action, label: preferred.label, lean: preferred.research_lean, strongest_counter: preferred.strongest_counter } : null,
     backup: backup ? { action: backup.action, label: backup.label, lean: backup.research_lean, strongest_counter: backup.strongest_counter } : null,
     holdings_rows: holdingsRows,

@@ -115,11 +115,11 @@ test('candidate cash competition reuses screening eligibility and shows eligible
   } finally { f.close(); }
 });
 
-test('section F qualifies funding claims by screening eligibility', () => {
+test('legacy section F qualifies funding claims by screening eligibility', () => {
   const f = fixture({ bond: true });
   try {
     const report = f.build();
-    const user = renderDailyReport(report, { now: '2026-08-30T15:00:00Z' }).user;
+    const user = renderDailyReport({ ...report, decision_summary: undefined }, { now: '2026-08-30T15:00:00Z' }).user;
     const section = user.split('## F. 是否有更好的选择')[1].split('## G. 风险与情景')[0];
     assert.match(section, /1 项候选通过完整筛选资格/);
     // 资金比较只算 eligible；159558 的一手也买得起，但它是 research_only，不得计数。
@@ -132,7 +132,7 @@ test('section F qualifies funding claims by screening eligibility', () => {
   } finally { f.close(); }
 });
 
-test('section F does not treat research-only candidates as funding candidates', () => {
+test('legacy section F does not treat research-only candidates as funding candidates', () => {
   const f = fixture();
   try {
     const report = f.build();
@@ -140,7 +140,7 @@ test('section F does not treat research-only candidates as funding candidates', 
     const onlyEligible = report.candidate_vs_cash.entries.find(entry => entry.eligibility === 'eligible');
     assert.ok(onlyEligible);
     onlyEligible.eligibility = 'research_only';
-    const user = renderDailyReport(report, { now: '2026-08-30T15:00:00Z' }).user;
+    const user = renderDailyReport({ ...report, decision_summary: undefined }, { now: '2026-08-30T15:00:00Z' }).user;
     const section = user.split('## F. 是否有更好的选择')[1].split('## G. 风险与情景')[0];
     assert.match(section, /本期没有通过完整筛选资格的 ETF 候选/);
     assert.match(section, /只作研究观察/);
@@ -154,7 +154,7 @@ test('older reports without candidate eligibility keep the legacy section F word
   try {
     const report = f.build();
     for (const entry of report.candidate_vs_cash.entries) delete entry.eligibility;
-    const user = renderDailyReport(report, { now: '2026-08-30T15:00:00Z' }).user;
+    const user = renderDailyReport({ ...report, decision_summary: undefined }, { now: '2026-08-30T15:00:00Z' }).user;
     const section = user.split('## F. 是否有更好的选择')[1].split('## G. 风险与情景')[0];
     assert.match(section, /候选高分项集中于债券\/货币类/);
     assert.doesNotMatch(section, /完整筛选资格/);

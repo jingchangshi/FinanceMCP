@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { existsSync, readFileSync } from 'node:fs';
 import { ashareDbPath } from '../ashare/db.js';
+import { previousTradeDay } from '../ashare/ingest.js';
 import {
   DEMO_SNAPSHOT, DEMO_SNAPSHOT_ID, accountSummary, importDemoSnapshot, importSnapshot,
   latestSnapshot, markSnapshotCurrent, readSnapshot, reconcile,
@@ -21,7 +22,7 @@ import { defaultTradeDate, runResearchSummaryCommand } from './researchCli.js';
 import { listConfiguredAccounts, resolveAccountId, resolveAccountSnapshot, resolveAccountState } from './accounts.js';
 import { evaluateAccountStatus } from './decision.js';
 import { buildDailyReport } from './dailyReport.js';
-import { buildDailyBrief, DAILY_BRIEF_SCHEMA, dailyBriefPath, latestDailyBriefDate, writeDailyBrief } from './dailyBrief.js';
+import { buildDailyBrief, DAILY_BRIEF_SCHEMA, dailyBriefPath, latestDailyBriefDate, readPriorDecisionSummary, writeDailyBrief } from './dailyBrief.js';
 import { renderDailyReport } from './reportRenderer.js';
 import { screenEtfCandidates } from '../ashare/etfUniverse.js';
 import { buildLayeredScreen } from '../ashare/layeredScreen.js';
@@ -132,6 +133,7 @@ ${RISK_POLICY_USAGE}
 
   收盘日报与研究候选（D1/C2/C6）：
   portfolio-daily-report --account ID [--date YYYYMMDD] [--snapshot ID] [--max-actions 0..3] [--format json|user|technical|both|brief] [--output PATH]
+                         [--scenario-sell-fills PATH]  情景 JSON 数组，索引 plan_index / leg_index 均从 0 起；不改变计划
         [--market-db PATH] [--db PATH] [--format json|user|technical|both]
                                                       缺省 json=原始日报 JSON（向后兼容）；user/technical=双层
                                                       渲染正文；both={user,technical} JSON 信封
@@ -270,6 +272,7 @@ function refreshLatestDailyBriefAfterFvoMutation(options: {
       accountId: options.accountId,
       asOfTradeDate: latest,
       snapshotId: resolved.snapshot_id,
+      priorDecisionSummary: readPriorDecisionSummary([{ path: dailyBriefPath(latest, options.dbPath), tradeDate: latest }], options.accountId),
     });
     writeDailyBrief(dailyBriefPath(latest, options.dbPath), buildDailyBrief(report));
     return { refreshedDate: latest, error: null };
@@ -651,6 +654,20 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
         const resolved = resolveAccountSnapshot(db, account.account_id, h.arg('snapshot'));
         const asOf = h.arg('date') ? h.ymd(h.arg('date'), '--date') : defaultTradeDate(market, resolved.snapshot);
         const maxActions = intArg(h.arg('max-actions'), '--max-actions');
+        let previous: string | undefined;
+        try { if (market) previous = previousTradeDay(market, asOf); } catch { /* No comparison without a usable calendar. */ }
+        const output = format === 'brief' ? h.arg('output') : undefined;
+        const priorDecisionSummary = readPriorDecisionSummary([
+          ...(output ? [{ path: output, tradeDate: asOf }] : []),
+          { path: dailyBriefPath(asOf, dbPath), tradeDate: asOf },
+          ...(previous ? [{ path: dailyBriefPath(previous, dbPath), tradeDate: previous }] : []),
+        ], account.account_id);
+        const selected = h.arg('scenario-sell-fills');
+        const selectedSellQuantities: unknown = selected ? JSON.parse(readFileSync(selected, 'utf8')) : undefined;
+        if (selected && (!Array.isArray(selectedSellQuantities) || !selectedSellQuantities.every(row => row && typeof row === 'object'
+          && ['plan_index', 'leg_index', 'quantity'].every(key => Number.isSafeInteger(row[key]) && row[key] >= 0)))) {
+          throw new Error('--scenario-sell-fills 需要 plan_index、leg_index、quantity 均为非负整数的 JSON 数组');
+        }
         const report = buildDailyReport({
           portfolioDb: db,
           marketDb: market,
@@ -658,7 +675,9 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
           accountIdSource: account.source,
           asOfTradeDate: asOf,
           snapshotId: resolved.snapshot_id,
-          maxActions: maxActions === undefined ? undefined : maxActions,
+          ...(maxActions === undefined ? {} : { maxActions }),
+          priorDecisionSummary,
+          ...(Array.isArray(selectedSellQuantities) ? { selectedSellQuantities } : {}),
         });
         if (format === 'json') {
           h.print(report);

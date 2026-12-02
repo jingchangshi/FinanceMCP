@@ -320,7 +320,8 @@ test('DEFENSIVE + zero bond holdings + CASH_EQUIVALENT: no bond slot/leg/blocker
   const gold = slotFor(out, '518880.SH');
   assert.ok(gold, 'CASH_EQUIVALENT still targets the CORE_40 gold core');
   assert.equal(gold.sleeve, 'CHASSIS_GOLD');
-  assert.equal(gold.held_cents, 0);
+  assert.equal(gold.held_cents, legsFor(out, '518880.SH').filter(leg => leg.side === 'BUY')
+    .reduce((sum, leg) => sum + leg.gross_cents, 0), 'slot value includes the planned gold buy');
   assert.ok(
     gold.target_cents >= Math.round(START_CASH_CENTS * 0.04),
     'gold drift must exceed the 400bps gold drift band, giving align_due a real equity reason',
@@ -483,9 +484,11 @@ test('CASH_EQUIVALENT with an existing 159649.SZ holding: no additional bond BUY
   for (const leg of legsFor(out, '159649.SZ')) {
     assert.equal(leg.side, 'SELL', 'any bond leg in CASH_EQUIVALENT may only be a SELL, never a BUY');
   }
-  // align_due is driven by the unheld 10% gold core (10.5% gap >= 400bps band), not bond drift.
+  // At the opening close the gold slot is empty. The reported held value is after the planned action.
   const gold = slotFor(out, '518880.SH');
-  assert.ok(gold && gold.target_cents - gold.held_cents >= Math.round(10_500_000 * 0.04));
+  assert.ok(gold && gold.target_cents >= Math.round(10_500_000 * 0.04));
+  assert.equal(gold.held_cents, legsFor(out, '518880.SH').filter(leg => leg.side === 'BUY')
+    .reduce((sum, leg) => sum + leg.gross_cents, 0));
   assertCashReconciliation(out, 'existing bond CASH');
   db.close();
 });
@@ -514,6 +517,21 @@ test('treat_wealth_as_cash_equivalent adds wealth_cents to starting cash and inv
   assert.equal(offReservoir.starting_cash_cents, 8_000_000, 'wealth stays outside working cash when the switch is off');
   assert.equal(offReservoir.target_cents, 6_000_000, 'defensive target excludes wealth when the switch is off');
   db.close();
+});
+
+test('a positive holding without a same-day mark is unknown in alignment exposure and its slot', t => {
+  const db = freshPortfolioDb();
+  t.after(() => db.close());
+  const code = '518880.SH';
+  const out = runEngine({
+    db, policy: cashPolicy(),
+    // An optimistic legacy quality flag must not make an older mark current.
+    holdings: [{ ...holding({ code, qty: 1000, priceMilli: 7500 }), latest_bar_date: '20261125' }],
+    cashCents: 9_250_000, totalAssetsCents: 10_000_000,
+  });
+  assert.deepEqual(out.align_summary?.post_action_risk_missing_codes, [code]);
+  assert.equal(out.align_summary?.post_action_risk_equity_bps, null);
+  assert.equal(slotFor(out, code)?.held_cents, null);
 });
 
 function loadSignedV341(asOf) {
@@ -579,7 +597,11 @@ test('signed v3.4.1 neutral ICE_10: exact ordered five-leg allocation and post-f
   ]), expected);
   // All five new positions count; the gold quote is on its buy leg but not in
   // the Super ETF price map or original holdings.
+  // The legacy alignment total and every slot use the same projected reference marks.
   assert.equal(out.align_summary?.post_action_risk_equity_bps, 3455);
+  for (const [, code, , , grossCents] of expected) {
+    assert.equal(slotFor(out, code)?.held_cents, grossCents, `${code} projected slot value`);
+  }
   assertNoBondTargetSlot(out, 'signed ICE_10');
   assertNoBondReservoirBlocker(out, 'signed ICE_10');
   assert.deepEqual(assertCashReconciliation(out, 'signed ICE_10'), {

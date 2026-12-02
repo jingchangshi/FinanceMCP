@@ -406,7 +406,9 @@ export function buildInvestmentResearchBundle(input: ResearchBundleInput): any {
           illustrative: { executable: false, legs: legs.map((leg: any) => ({ ...leg, executable: false })) },
         };
       });
-      portfolio = { ...portfolio, status: 'DATA_INSUFFICIENT', actionable: false,
+      // The original presentation summary no longer describes this blocked portfolio.
+      const { decision_summary: _priorSummary, ...blockedPortfolio } = portfolio;
+      portfolio = { ...blockedPortfolio, status: 'DATA_INSUFFICIENT', actionable: false,
         market_judgement: { available: false, as_of_trade_date: asOf, reason: 'target_market_data_unavailable' },
         first_section: { ...portfolio.first_section, count: 0, actions: [], no_action_reason: 'DATA_INSUFFICIENT: target market data unavailable' },
         execution_plan: {
@@ -586,10 +588,12 @@ export function buildInvestmentResearchBundle(input: ResearchBundleInput): any {
     limitCandidates: 5,
   });
 
+  // The portable decision summary is presentation metadata, not bundle snapshot identity.
+  const { decision_summary: _decisionSummary, ...portfolioFacts } = portfolio ?? {};
   const facts = {
     schema: RESEARCH_BUNDLE_SCHEMA, as_of_trade_date: asOf, account_id: account.account_id,
     market_report_id: targetReport?.report_id ?? null, market: targetReport,
-    portfolio, benchmarks, validation, gaps,
+    portfolio: portfolio === null ? null : portfolioFacts, benchmarks, validation, gaps,
     ...(portfolio?.portfolio_risk ? { portfolio_risk: portfolio.portfolio_risk } : {}),
     versions, quality: quality?.status ?? 'NOT_READY', fees: feeSummary,
     // 完整的规范筛选结果（固定上限），不随 max_candidates 截断。

@@ -61,6 +61,9 @@ node scripts/check-secrets.mjs --tracked
       test/v340-data-fvo-pit.test.mjs \
       test/v3-hwm-cashflow.test.mjs \
       test/v3-report-actions.test.mjs \
+      test/decision-summary-acceptance.test.mjs \
+      test/decision-summary-arithmetic.test.mjs \
+      test/plan-projection.test.mjs \
       test/midday-check.test.mjs \
       test/private-daily-account-consistency.test.mjs \
       test/quality-core-v2-age.test.mjs

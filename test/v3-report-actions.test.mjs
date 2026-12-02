@@ -276,6 +276,15 @@ test('日报输出：2 个个股买单 + 成长/价值/国债蓄水池腿不被 
     assert.ok(execCodes.has('511010.SH'), '国债蓄水池腿不得被截断');
     assert.equal(execCodes.has('159290.SZ'), false, '成长桶只取 EXP-01 前 3 只');
     assert.equal(report.execution_plan.actions.filter(action => action.code === 'P3-SUPER-ETF-REBALANCE').length, 1, '成长/价值/蓄水池必须合并为一个 action');
+
+    const rendered = renderDailyReport(report, { now: report.timestamps.generated_at });
+    assert.match(rendered.user, /^# [^\n]+\n\n交易日 .*\n\n## 决定及变化/);
+    const details = rendered.user.split('## 待核验的策略候选明细')[1];
+    assert.ok(details, '策略计划既不冒充可执行指令，也不从正文明细消失');
+    const displayed = [...details.matchAll(/^  - (卖出|买入)候选 ([^，]+)，(\d+) 份/gm)].map(([, side, code, quantity]) => [side, code, Number(quantity)]);
+    assert.deepEqual(displayed, report.execution_plan.actions.flatMap(action => action.legs.map(leg => [leg.side === 'SELL' ? '卖出' : '买入', leg.ts_code, leg.quantity])));
+    assert.ok(rendered.user.indexOf('## 需要核验的事项') < rendered.user.indexOf('## 待核验的策略候选明细'));
+    assert.deepEqual(rendered.attachment['1c. 首屏决策摘要'], report.decision_summary);
   } finally {
     pDb.close();
     mDb.close();
@@ -563,6 +572,9 @@ test('研究事实包：目标日报告缺失时 execution_plan 与最终状态�
     assert.equal(missing.portfolio.status, 'DATA_INSUFFICIENT');
     assert.equal(missing.portfolio.actionable, false);
     assert.equal(missing.portfolio.first_section.actions.length, 0);
+    assert.equal(missing.portfolio.decision_summary, undefined, '不得沿用阻断前的决策摘要');
+    assert.equal(missing.report_model.decision_summary, undefined);
+    assert.match(missing.report_model.conclusion, /证据不足/);
     assert.equal(missing.portfolio.execution_plan.count, beforeCount, '执行清单数量应保留供参考');
     assert.ok(
       missing.portfolio.execution_plan.actions.every(action => action.legs.every(leg => leg.executable === false)),
