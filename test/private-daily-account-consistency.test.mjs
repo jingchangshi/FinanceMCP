@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -7,7 +7,7 @@ import { closeAshareDb, openAshareDb } from '../build/ashare/db.js';
 import { importDemoSnapshot, importSnapshot, reconcile } from '../build/portfolio/account.js';
 import { DAILY_BRIEF_SCHEMA, dailyBriefPath, writeDailyBrief } from '../build/portfolio/dailyBrief.js';
 import { openPortfolioDb } from '../build/portfolio/db.js';
-import { importEvents, initBaseline, setAccountCompleteness } from '../build/portfolio/ledger.js';
+import { importEvents, initBaseline, recordEvent, setAccountCompleteness } from '../build/portfolio/ledger.js';
 import { runPortfolioResearchTool } from '../build/portfolio/researchTools.js';
 import { runPortfolioTool } from '../build/portfolio/tools.js';
 import { parseTradeCsv } from '../build/portfolio/tradeImport.js';
@@ -169,6 +169,106 @@ test('ledger cost precision discrepancy stays advisory and is not described as a
   assert.equal(result.checks.at(-1).severity, 'advisory');
   assert.match(result.reasons.join(' '), /账本汇总.*单位成本/);
   assert.doesNotMatch(result.reasons.join(' '), /截图/);
+});
+
+test('MCP adds dated execution evidence without editing cached candidates or treating model funds as broker-available', t => {
+  const { portfolioPath, marketPath } = fixture(t);
+  const p = openPortfolioDb(portfolioPath, { marketPath });
+  const leg = { side: 'BUY', ts_code: '159999.SZ', executable: true, quantity: 100, price_milli: 1250, fees_cents: 1 };
+  const cached = {
+    schema: DAILY_BRIEF_SCHEMA, as_of_trade_date: DATE, account_id: ACCOUNT,
+    report_id: 'synthetic-four-actions', account_status: 'REAL_ACCOUNT_VERIFIED',
+    generated_at: '2026-10-19T12:20:00Z',
+    status: 'ACTIONABLE', actionable: true, data_quality: { summary_status: 'NO_ACTION' },
+    holdings: [{ ts_code: '159999', quantity: 100 }],
+    execution_plan: { count: 4, actions: [0, 1, 2, 3].map(rank => ({ rank, legs: [leg] })) },
+    v3_cockpit: {
+      policy_release: { treat_wealth_as_cash_equivalent: true },
+      align_summary: { target_equity_cap_bps: 3500, post_action_risk_equity_bps: 1213,
+        cash_reservoir: { starting_cash_cents: 87504, sell_proceeds_net_cents: 0, reconciliation_error_cents: 0 } },
+    },
+  };
+  try {
+    const declare = (asOf, through) => setAccountCompleteness(p, ACCOUNT, {
+      as_of: asOf, reported_events_through: through, unreported_trade_risk: false,
+    }, { confirm: true, recordedBy: 'fixture' });
+    const path = dailyBriefPath(DATE);
+    writeDailyBrief(path, cached);
+    const originalBytes = readFileSync(path);
+    declare(DATE, BASELINE);
+    const report = brief({});
+    assert.equal(report.status, 'ACTIONABLE');
+    assert.equal(report.actionable, true);
+    assert.deepEqual(report.execution_plan, cached.execution_plan);
+    assert.equal(report.session.as_of_trade_date, DATE);
+    const check = report.execution_readiness;
+    assert.equal(check.state, 'BLOCKED');
+    assert.equal(check.can_present_as_executable, false);
+    assert.equal(check.account_evidence.cached_holdings_match_replay, true);
+    assert.equal(check.account_evidence.replay_as_of_trade_date, DATE);
+    assert.equal(check.account_evidence.last_replayed_event_date, DATE);
+    assert.equal(check.account_evidence.event_completeness.reported_events_through, BASELINE);
+    assert.ok(check.reasons.includes('NOT_CONFIRMED_THROUGH_REPLAY_DATE'));
+    assert.ok(check.reasons.includes('PLAN_CASH_EVIDENCE_INCOMPLETE'));
+    assert.equal(check.funding.plan_start_cash_comparison, 'MATCH');
+    assert.equal(check.strategy_plan.v3_report_status, 'ACTIONABLE');
+    assert.equal(check.strategy_plan.research_summary_status, 'NO_ACTION');
+    assert.deepEqual(check.strategy_plan.counts, { actions: 4, legs: 4, legacy_executable_legs: 4 });
+    assert.equal(check.strategy_plan.effective_risk_budget_bps, 3500);
+    assert.equal(check.strategy_plan.all_legs_projected_risk_bps, 1213);
+    assert.equal(check.funding.ledger_cash_balance_cents, 87499);
+    assert.equal(check.funding.snapshot_wealth_cents, 5);
+    assert.equal(check.funding.projected_sell_proceeds_net_cents, 0);
+    assert.equal(check.funding.projected_buy_outflow_net_cents, null);
+    assert.equal(check.funding.broker_available_cash_cents, null);
+    assert.equal(check.funding.confirmed_sell_funds_available_cents, null);
+    assert.equal(check.publication, 'DELIVERY_UNKNOWN');
+    assert.deepEqual(readFileSync(path), originalBytes);
+
+    // With complete modeled cash and coverage, the only conclusion is broker-unverified.
+    const complete = structuredClone(cached);
+    Object.assign(complete.v3_cockpit.align_summary.cash_reservoir, {
+      buy_outflow_net_cents: 50004, ending_cash_cents: 37500, total_leg_fees_cents: 4,
+    });
+    writeDailyBrief(path, complete);
+    declare(DATE, DATE);
+    const current = brief({}).execution_readiness;
+    assert.equal(current.state, 'BROKER_UNVERIFIED');
+    assert.equal(current.account_evidence.event_completeness.broker_verified, false);
+    assert.equal(current.can_present_as_executable, false);
+
+    // A valid business date can be backdated, but the physical write time cannot prove availability for the report.
+    t.mock.timers.setTime(new Date('2026-10-20T12:20:00Z').getTime());
+    declare(DATE, DATE);
+    const late = brief({ as_of_trade_date: DATE }).execution_readiness;
+    assert.equal(late.account_evidence.event_completeness.coverage, 'CONFIRMED_THROUGH_REPLAY_DATE');
+    assert.equal(late.account_evidence.declaration_record_timing, 'RECORDED_AFTER_REPORT_OR_TARGET_DATE');
+    assert.ok(late.reasons.includes('DECLARATION_RECORDED_LATE'));
+    declare('20261020', DATE);
+    assert.ok(brief({ as_of_trade_date: DATE }).execution_readiness.reasons.includes('DECLARATION_AFTER_REPLAY_DATE'));
+    t.mock.timers.setTime(new Date('2026-10-19T12:20:00Z').getTime());
+    declare(DATE, DATE);
+
+    const withdrawal = recordEvent(p, {
+      event_id: 'late-cash-fixture', account_id: ACCOUNT, event_type: 'CASH_WITHDRAW',
+      occurred_on: DATE, cash_delta_cents: -87498, source: 'broker_statement',
+    });
+    assert.equal(withdrawal.status, 'RECORDED');
+    const drift = brief({}).execution_readiness;
+    assert.equal(drift.account_evidence.cached_holdings_match_replay, true);
+    assert.equal(drift.funding.plan_start_cash_comparison, 'MISMATCH');
+    assert.equal(drift.funding.ledger_cash_balance_cents, 1);
+    assert.ok(drift.reasons.includes('PLAN_START_CASH_MISMATCH'));
+
+    writeDailyBrief(path, { ...cached, holdings: [{ ts_code: '159999', quantity: 100 }, { ts_code: '159999.SZ', quantity: 100 }] });
+    assert.ok(brief({}).execution_readiness.reasons.includes('HOLDINGS_UNVERIFIABLE'));
+    writeDailyBrief(path, { ...cached, holdings: [{ ts_code: '159999.SZ', quantity: 200 }] });
+    assert.ok(brief({}).execution_readiness.reasons.includes('HOLDINGS_MISMATCH'));
+    writeDailyBrief(path, { ...cached, status: 'NO_ACTION', actionable: false });
+    assert.ok(brief({}).execution_readiness.reasons.includes('INCONSISTENT_STRATEGY_PLAN'));
+    writeDailyBrief(path, { ...cached, status: 'DATA_INSUFFICIENT', actionable: false, execution_plan: { count: 0, actions: [] } });
+    assert.ok(brief({}).execution_readiness.reasons.includes('STRATEGY_DATA_INSUFFICIENT'));
+  } finally { p.close(); }
 });
 
 test('missing calendar never presents a baseline as the requested trading day', async t => {

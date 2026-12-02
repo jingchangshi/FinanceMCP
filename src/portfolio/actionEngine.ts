@@ -3349,7 +3349,7 @@ export function syncAccountV3State(
   portfolioDb: DatabaseSync | null | undefined,
   output: V3ActionEngineOutput,
 ): void {
-  if (!portfolioDb) return;
+  if (!portfolioDb || output.router.risk_anchor_unverified) return;
   // Keep the date checks and all writes in one SQLite snapshot, including when invoked directly.
   portfolioDb.exec('SAVEPOINT v3_account_state');
   try {

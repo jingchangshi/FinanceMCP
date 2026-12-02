@@ -1790,7 +1790,7 @@ function divRoundHalfUp(a: bigint, b: bigint): bigint {
  */
 export function buildNavSeries(
   db: DatabaseSync, accountId: string,
-  options: { from?: string; to: string; prices?: PriceTable },
+  options: { from?: string; to: string; prices?: PriceTable; includeBaselineWealth?: boolean },
 ): NavSeries {
   const id = requireText(accountId, 'account_id');
   const gate = realAccountGate(db, id);
@@ -1826,6 +1826,9 @@ export function buildNavSeries(
 
   const snapshot = baseline.snapshot_id ? readSnapshot(db, baseline.snapshot_id) : undefined;
   if (baseline.snapshot_id && !snapshot) throw new Error(`基线引用的快照 ${baseline.snapshot_id} 已不存在`);
+  // Match the strategy NAV convention: wealth is the stored baseline amount,
+  // not a reconstructed historical redemption, yield or broker balance.
+  const baselineWealth = options.includeBaselineWealth ? snapshot?.totals.wealth_cents ?? 0 : 0;
 
   const runner = seedRunner(db, baseline);
   const lastKnown = new Map<string, number>();
@@ -1881,7 +1884,7 @@ export function buildNavSeries(
       }
       securities += valueCents(p.quantity, price);
     }
-    const value = state.cash.balance_cents + securities;
+    const value = state.cash.balance_cents + securities + baselineWealth;
     const flow = runner.flowOn(date);
     const isFirstPoint = first;
 

@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { existsSync } from 'node:fs';
 import { resolveResearchDate } from '../ashare/researchDate.js';
 import { accountSummary, DEMO_SNAPSHOT_ID, reconcile } from './account.js';
+import { describeEventCoverage } from './accountEvidence.js';
 import { readAccountCompleteness, settlementCalendarFromDb } from './ledger.js';
 import { isRiskEquityHolding } from './actionEngine.js';
 import { openPortfolioDb, portfolioDbPath, portfolioEnabled } from './db.js';
@@ -80,12 +81,6 @@ function summaryTool(args: Record<string, any>): ToolResult {
     const summary = accountSummary(snapshot);
     const servedDate = unavailable || snapshotDateMismatch ? null : (replayed ? date : accountFields.baseline_as_of_trade_date);
     const declaration = isDemo ? null : readAccountCompleteness(db, account.account_id);
-    const coverage = !servedDate ? 'REPLAY_UNAVAILABLE'
-      : !declaration ? 'NOT_DECLARED'
-      : declaration.as_of > servedDate ? 'DECLARATION_AFTER_REPLAY_DATE'
-      : declaration.unreported_trade_risk ? 'UNREPORTED_TRADE_RISK'
-      : !declaration.reported_events_through || declaration.reported_events_through < servedDate ? 'NOT_CONFIRMED_THROUGH_REPLAY_DATE'
-      : 'CONFIRMED_THROUGH_REPLAY_DATE';
     const strategyRiskValue = summary.positions.reduce((value, position) => (
       value + (isRiskEquityHolding(position.ts_code) ? position.market_value_cents : 0)
     ), 0);
@@ -98,13 +93,7 @@ function summaryTool(args: Record<string, any>): ToolResult {
       cash_basis: replayed ? 'ledger_balance' : 'stored_snapshot',
       wealth_basis: 'stored_snapshot',
       reconstruction: state?.reconstruction ?? null,
-      event_completeness: {
-        coverage,
-        declaration_as_of_trade_date: declaration?.as_of ?? null,
-        reported_events_through: declaration?.reported_events_through ?? null,
-        declared_unreported_trade_risk: declaration?.unreported_trade_risk ?? null,
-        broker_verified: false,
-      },
+      event_completeness: describeEventCoverage(declaration, servedDate),
       strategy_risk_exposure: {
         basis: 'reference_values_v3_risk_bucket',
         market_value_cents: strategyRiskValue,

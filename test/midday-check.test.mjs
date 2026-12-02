@@ -7,7 +7,7 @@ import test from 'node:test';
 import { openAshareDb } from '../build/ashare/db.js';
 import { PORTFOLIO_TOOL_NAMES, WRITE_SCOPE_TOOL_NAMES } from '../build/ashare/definitions.js';
 import { openPortfolioDb } from '../build/portfolio/db.js';
-import { initBaseline } from '../build/portfolio/ledger.js';
+import { initBaseline, recordEvent } from '../build/portfolio/ledger.js';
 import { buildIntradayMiddayCheck, MIDDAY_CHECK_SCHEMA, MIDDAY_CHECK_TOOL } from '../build/portfolio/middayCheck.js';
 import { writeDailyBrief, DAILY_BRIEF_SCHEMA } from '../build/portfolio/dailyBrief.js';
 import { loadApprovedV3Policy } from '../build/portfolio/v3Policy.js';
@@ -62,13 +62,13 @@ function setupFixture(t) {
       snapshot_id, as_of, source, note, warnings, is_current,
       total_assets_cents, securities_mv_cents, cash_cents, wealth_cents, unrealized_pnl_cents, created_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run('snap-1', '20261125', 'test', 'test', '[]', 1, 7_000_000, 6_000_000, 900_000, 100_000, 0, '2026-11-25T12:00:00Z');
+  `).run('snap-1', '20261125', 'test', 'test', '[]', 1, 6_000_000, 5_000_000, 900_000, 100_000, 0, '2026-11-25T12:00:00Z');
   const posStmt = portfolioDb.prepare(
     'INSERT INTO position (snapshot_id, ts_code, name, quantity, ref_price_milli, ref_cost_milli, market_value_cents) VALUES (?,?,?,?,?,?,?)',
   );
   // 159558.SZ: 36,900 shares; 600001.SH stock position: 2,000 shares @ ref cost 10.00 -> -8% stop = 9.20
   posStmt.run('snap-1', '159558.SZ', '半导体设备ETF', 36900, 740, 1200, 2_730_600);
-  posStmt.run('snap-1', '600001.SH', '样本主板股', 2000, 1000, 1000, 2_000_000);
+  posStmt.run('snap-1', '600001.SH', '样本主板股', 2000, 11347, 10000, 2_269_400);
   initBaseline(portfolioDb, 'acc-midday', { snapshotId: 'snap-1', asOf: '20261125' });
 
   portfolioDb.prepare(`
@@ -77,7 +77,7 @@ function setupFixture(t) {
       hwm_flows_applied_through, hwm_applied_same_day_flow_cents, hwm_nav_scope,
       circuit_breaker_status, locked_until_trade_date, updated_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run('acc-midday', 10_000_000, 6_000_000, '20261113', null, 0, 'INVESTABLE', 'NORMAL', null, '20261125');
+  `).run('acc-midday', 10_000_000, 6_000_000, '20261125', null, 0, 'INVESTABLE', 'NORMAL', null, '20261125');
 
   portfolioDb.prepare(`
     INSERT INTO deconcentration_plan (
@@ -332,7 +332,7 @@ function reshapeToTianTianBao(portfolioDb) {
   portfolioDb.prepare('UPDATE account_baseline SET cash_cents = ? WHERE account_id = ?').run(400_000, 'acc-midday');
   portfolioDb.prepare(
     'UPDATE account_risk_anchor SET initial_principal_cents = ?, hwm_nav_cents = ?, hwm_date = ? WHERE account_id = ?',
-  ).run(10_000_000, 10_000_000, '20261113', 'acc-midday');
+  ).run(10_000_000, 10_000_000, '20261125', 'acc-midday');
   portfolioDb.prepare(
     'UPDATE position_stop_tracker SET entry_price_milli = ?, initial_stop_milli = ?, current_stop_milli = ? WHERE account_id = ? AND ts_code = ?',
   ).run(1_000, 920, 920, 'acc-midday', '600001.SH');
@@ -635,6 +635,84 @@ async function runMidday({ portfolioDb, marketDb, briefDir, quotes, nowMs = Date
     fetchQuotes: async () => quotes,
   });
 }
+
+// A 10% loss then an equally sized external deposit doubles units, not performance.
+function setupCashFlowFixture(t) {
+  const fixture = setupFixture(t);
+  const { portfolioDb, marketDb } = fixture;
+  portfolioDb.exec(`
+    UPDATE account_snapshot SET total_assets_cents = 2000000, securities_mv_cents = 2000000,
+      cash_cents = 0, wealth_cents = 0 WHERE snapshot_id = 'snap-1';
+    DELETE FROM position WHERE snapshot_id = 'snap-1' AND ts_code = '159558.SZ';
+    UPDATE position SET ref_price_milli = 10000, ref_cost_milli = 10000, market_value_cents = 2000000
+      WHERE snapshot_id = 'snap-1' AND ts_code = '600001.SH';
+    UPDATE account_baseline SET cash_cents = 0 WHERE account_id = 'acc-midday';
+  `);
+  const insertBar = marketDb.prepare('INSERT INTO daily (ts_code, trade_date, close) VALUES (?, ?, ?)');
+  insertBar.run('600001.SH', '20261125', 10);
+  insertBar.run('600001.SH', '20261126', 9);
+  assert.equal(recordEvent(portfolioDb, {
+    event_id: 'midday-cash-flow', account_id: 'acc-midday', event_type: 'CASH_DEPOSIT',
+    occurred_on: '20261126', cash_delta_cents: 1_800_000, source: 'broker_statement',
+  }).status, 'RECORDED');
+  return fixture;
+}
+
+test('C-02 midday scales stored peaks to current units without requiring current-day close or writing anchors', async t => {
+  const fixture = setupCashFlowFixture(t);
+  const { portfolioDb } = fixture;
+  portfolioDb.exec(`
+    UPDATE account_risk_anchor SET hwm_nav_cents = 2000000, hwm_date = '20261125',
+      work_hwm_nav_cents = 2000000, work_hwm_date = '20261125',
+      hwm_flows_applied_through = '20261125' WHERE account_id = 'acc-midday';
+  `);
+  const anchor = () => portfolioDb.prepare('SELECT * FROM account_risk_anchor WHERE account_id = ?').get('acc-midday');
+  const before = anchor();
+  const run = () => runMidday({ ...fixture,
+    nowMs: Date.parse('2026-11-27T03:45:00Z'),
+    quotes: completeFixtureQuotes({ stockPrice: 9, tradeDate: '20261127' }),
+  });
+  const res = await run();
+  assert.equal(res.status, 'OK');
+  assert.equal(res.live_account.live_investable_nav_cents, 3_600_000);
+  assert.equal(res.live_account.hwm_nav_cents, 4_000_000);
+  assert.equal(res.live_account.hwm_date, '20261125');
+  assert.equal(res.live_account.work_hwm_nav_cents, 4_000_000);
+  assert.equal(res.live_account.work_hwm_date, '20261125');
+  assert.equal(res.live_account.live_hwm_drawdown_pct, 10);
+  assert.equal(res.live_account.live_reference_drawdown_pct, 10);
+  assert.equal(res.live_account.lifeline_nav_cents, 3_460_000);
+  assert.equal(res.live_account.drawdown_control_stage, 'STAGE1_CAP_50');
+  assert.equal(res.live_account.live_breaker_alert, 'BREACHED_L1');
+  assert.deepEqual(await run(), res);
+  assert.deepEqual(anchor(), before);
+});
+
+test('C-02 midday reports an unverified legacy work peak as unavailable without clearing a persisted lock', async t => {
+  const fixture = setupCashFlowFixture(t);
+  const { portfolioDb } = fixture;
+  portfolioDb.exec(`
+    UPDATE account_risk_anchor SET hwm_nav_cents = 2000000, hwm_date = '20261125',
+      work_hwm_nav_cents = 4000000, work_hwm_date = '20261125',
+      hwm_flows_applied_through = '20261125', circuit_breaker_status = 'L2_LOCKED',
+      locked_until_trade_date = '20261130', updated_at = '20261126' WHERE account_id = 'acc-midday';
+  `);
+  const readAnchor = () => portfolioDb.prepare('SELECT * FROM account_risk_anchor WHERE account_id = ?').get('acc-midday');
+  const before = readAnchor();
+  const res = await runMidday({ ...fixture,
+    nowMs: Date.parse('2026-11-27T03:45:00Z'),
+    quotes: completeFixtureQuotes({ stockPrice: 9, tradeDate: '20261127' }),
+  });
+  assert.equal(res.status, 'DEGRADED');
+  assert.equal(res.live_account.live_investable_nav_cents, 3_600_000);
+  assert.equal(res.live_account.drawdown_control_stage, 'L2_LOCKED');
+  assert.equal(res.live_account.circuit_breaker_status, 'L2_LOCKED');
+  assert.equal(res.live_account.locked_until_trade_date, '20261130');
+  for (const field of ['live_work_hwm_drawdown_pct', 'live_reference_drawdown_pct', 'lifeline_nav_cents', 'live_breaker_alert']) {
+    assert.equal(res.live_account[field], null, field);
+  }
+  assert.deepEqual(readAnchor(), before);
+});
 
 test('uses only the previous open session brief for this account and execution date', async t => {
   const fixture = setupFixture(t);

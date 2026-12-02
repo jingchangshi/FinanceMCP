@@ -542,6 +542,7 @@ export interface V3CockpitSummary {
     effective_regime: V3ActionEngineOutput['router']['effective_regime'];
     circuit_breaker_status: V3ActionEngineOutput['router']['circuit_breaker_status'];
     circuit_breaker_label_zh: string;
+    risk_anchor_status?: 'UNVERIFIED';
     drawdown_control_mode?: V3ActionEngineOutput['router']['drawdown_control_mode'];
     drawdown_control_stage?: V3ActionEngineOutput['router']['drawdown_control_stage'];
     drawdown_equity_cap_bps?: number | null;
@@ -1941,7 +1942,7 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
   } else {
     gateReasons.push({ code: 'account_gate_unavailable', detail: '账户库中没有任何快照' });
   }
-  const gateSatisfied = gateReasons.length === 0 && summary.status !== 'DATA_INSUFFICIENT';
+  let gateSatisfied = gateReasons.length === 0 && summary.status !== 'DATA_INSUFFICIENT';
 
   // 候选池：缓存缺 fund_* 表时返回 DEGRADED 行，而不是空列表。
   let screening: EtfCandidateScreenResult | null = null;
@@ -2019,6 +2020,10 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
     }
   }
 
+  if (engineOut?.router.risk_anchor_unverified) {
+    gateSatisfied = false;
+    gateReasons.push({ code: 'risk_anchor_unverified', detail: '历史高水位口径未核验；保留现有保护，不确认本日回撤或执行就绪。' });
+  }
   const ctx: ActionContext = { summary, asOf, gateSatisfied, fees, lots, candidates: screening, engineOut };
   const built = maxActions === 0 ? { actions: [] as ActionPlan[], blockers: [] as string[] } : buildActions(ctx);
   // 执行清单保留全部动作；只有一页摘要（first_section）按 maxActions 截断。
@@ -2451,6 +2456,7 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
           effective_regime: engineOut.router.effective_regime,
           circuit_breaker_status: engineOut.router.circuit_breaker_status,
           circuit_breaker_label_zh: engineOut.router.circuit_breaker_label_zh,
+          ...(engineOut.router.risk_anchor_unverified ? { risk_anchor_status: 'UNVERIFIED' as const } : {}),
           drawdown_control_mode: engineOut.router.drawdown_control_mode,
           drawdown_control_stage: engineOut.router.drawdown_control_stage,
           drawdown_equity_cap_bps: engineOut.router.drawdown_equity_cap_bps,

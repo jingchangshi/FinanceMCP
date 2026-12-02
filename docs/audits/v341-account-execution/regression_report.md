@@ -1,0 +1,26 @@
+# V3.4.1 专项回归记录（第一批候选）
+
+**范围：**兼容展示切片；不是专项最终验收，不是上线或全量通过的回执。基线 FinanceMCP `df82dc3`，固定 TactiCore `3569d7a`；以下测试使用合成 fixture 库或临时工作目录，不访问生产账户、外部行情、券商或消息渠道。
+
+## 本地复核
+
+```sh
+npm run build
+node --test test/{private-daily-account-consistency,daily-brief,midday-check,private-endpoint,mcp-schema-compat}.test.mjs
+./scripts/gate.sh --fast
+node scripts/ts_dsm_lint.mjs
+node scripts/sync_tacticore_contracts.mjs --check
+git diff --check
+```
+
+- Node 24：最终私有日报、摘要、午间、MCP 契约与签发策略定向 **44 通过、0 失败、0 跳过**（在上述 Node 测试集合上附加 `test/v341-cash-reservoir.test.mjs`）。独立审查修正后，最终 fast gate **100 通过、0 失败、0 跳过**，基线 HEAD `df82dc3` + 本地工作树，日志 SHA `2282800ede297c8edc5406a3c69132abe3fd4eec8228f1823f2b8d69f8ec2a51`。不把该工作树收据记作已发布提交的验收。
+- 目录级、文件级 SCC 均为 0，`sync --check` 无漂移。TactiCore 子模块与签发策略未改动。Phase 0 pinned TactiCore 的 163 项定向基线见 [audit_report.md](audit_report.md)。
+- 保留旧四动作/腿的深度等价及缓存字节等价，不以回归测试替换实际记录。用独立的模型侧候选断言验证真实签发 V3.4.1（哈希核验、固定中性 ICE_10）：空仓生成 5 条精确有序腿，每条方向、代码、份数、厘价、分金额与费用对照规则计算；用手写成交对照重放到下一日，确认无新增动作，不读生产行情。
+- 覆盖过期/晚到声明、声明已覆盖同日但券商仍未知、账户日期和持仓匹配/数量不符、研究摘要无动作与策略状态可并存、空计划与数据不足、完整四项、预计回笼/真实到账区分、真实未知返回 null、已知零保持零、渠道送达未知及旧原始标记不变。完整字段释义见 [contract_changes.md](contract_changes.md)。
+
+## 尚未验收、不能声称修复
+
+- 未改既有决策门控或历史绩效资格；晚到声明只在展示侧显式揭示。
+- 风控高水位两条基线反例仍属审批项。不能凭此次合成候选验收认为存量真实风险锚可信，不能把两个诊断脚本的执行成功计作正确性通过。
+- 尚无真实实盘资金/全交易腿依赖/订单冻结证据；`execution_readiness.can_present_as_executable` 不允许从模拟推导授权。
+- 未实现缓存路径迁移、持久发送去重、原始策略状态或账户 schema 变更。未验证外部 ChatGPT/Gemini 真实客户端、投递、生产日报完整历史重放或生产恢复。需要经审阅的同版部署候选及只读上线验收。

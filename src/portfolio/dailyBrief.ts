@@ -26,6 +26,17 @@ export function dailyBriefPath(date: string, dbPath?: string): string {
 
 /** 把完整日报投影成聊天可消费的 compact brief；不复制大数组字段（候选/研究证据）。 */
 export function buildDailyBrief(report: any): Record<string, any> {
+  const cockpit = report?.v3_cockpit ?? null;
+  let briefCockpit = cockpit;
+  if (cockpit?.router?.risk_anchor_status === 'UNVERIFIED') {
+    const router = { ...cockpit.router };
+    // Unknown numbers must not enter the signed ledger projection as facts.
+    for (const key of ['hwm_nav_cents', 'hwm_date', 'hwm_drawdown_pct', 'work_hwm_nav_cents',
+      'work_hwm_date', 'work_hwm_drawdown_pct', 'lifeline_nav_cents', 'lifeline_buffer_cents', 'lifeline_buffer_pct']) delete router[key];
+    // NORMAL is the model's fallback enum in this case, not verification of normal risk.
+    if (router.circuit_breaker_status !== 'L2_LOCKED') delete router.circuit_breaker_status;
+    briefCockpit = { ...cockpit, router };
+  }
   return {
     schema: DAILY_BRIEF_SCHEMA,
     brief_source: 'generated',
@@ -41,7 +52,7 @@ export function buildDailyBrief(report: any): Record<string, any> {
     account_status: report?.account_status ?? null,
     first_section: report?.first_section ?? null,
     execution_plan: report?.execution_plan ?? null,
-    v3_cockpit: report?.v3_cockpit ?? null,
+    v3_cockpit: briefCockpit,
     market_judgement: report?.market_judgement ?? null,
     holdings: report?.holdings ?? [],
     concentration: report?.concentration ?? null,

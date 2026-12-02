@@ -27,6 +27,7 @@ import {
   lifelineNavCents as computeLifelineNavCents,
   resolveGradualDrawdownStage,
 } from './riskValuation.js';
+import { readRiskAnchor, resolveIntradayHwm } from './strategyRouter.js';
 import { loadApprovedV3Policy, type ApprovedV3Policy } from './v3Policy.js';
 
 export const MIDDAY_CHECK_SCHEMA = 'ashare-intraday-midday-check/1.0';
@@ -260,10 +261,6 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
   const summary = accountSummary(state.snapshot);
   const policy = opts.policy ?? loadApprovedV3Policy({ accountId: account.account_id, asOf: clock.date_ymd });
 
-  const riskAnchor = portfolioTableExists(opts.portfolioDb, 'account_risk_anchor')
-    ? (opts.portfolioDb.prepare('SELECT * FROM account_risk_anchor WHERE account_id = ?').get(account.account_id) as Record<string, any> | undefined)
-    : undefined;
-
   const deconcPlan = policy.deconcentration_plan_enabled && portfolioTableExists(opts.portfolioDb, 'deconcentration_plan')
     ? (opts.portfolioDb.prepare("SELECT * FROM deconcentration_plan WHERE account_id = ? AND status = 'ACTIVE' ORDER BY created_at DESC LIMIT 1").get(account.account_id) as Record<string, any> | undefined)
     : undefined;
@@ -447,15 +444,16 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
     wealthCents,
     treatWealthAsCashEquivalent: policy.treat_wealth_as_cash_equivalent,
   });
+  const riskAnchor = readRiskAnchor(opts.portfolioDb, account.account_id);
   const hwmNavScope: 'INVESTABLE' | 'TOTAL' = riskAnchor?.hwm_nav_scope === 'INVESTABLE' ? 'INVESTABLE' : 'TOTAL';
   const navForHwmCents = hwmNavScope === 'INVESTABLE' ? liveInvestableNavCents : liveTotalAssetsCents;
 
-  const hwmNavCents: number | null = riskAnchor?.hwm_nav_cents
-    ? Number(riskAnchor.hwm_nav_cents)
-    : (Number.isFinite(brief?.v3_cockpit?.router?.hwm_nav_cents) ? Number(brief!.v3_cockpit!.router!.hwm_nav_cents) : null);
-  const workHwmNavCents: number | null = riskAnchor?.work_hwm_nav_cents
-    ? Number(riskAnchor.work_hwm_nav_cents)
-    : (Number.isFinite(brief?.v3_cockpit?.router?.work_hwm_nav_cents) ? Number(brief!.v3_cockpit!.router!.work_hwm_nav_cents) : null);
+  // 用本交易日等价峰值核对实时净值；持久峰值金额与旧日报均不能直接比较。
+  const resolvedHwm = resolveIntradayHwm(opts.portfolioDb, opts.marketDb, account.account_id, clock.date_ymd, policy);
+  const positivePeak = (cents: number | null) => cents !== null && Number.isSafeInteger(cents) && cents > 0 ? cents : null;
+  const hwmNavCents = positivePeak(resolvedHwm.true_hwm_nav_cents);
+  const workHwmNavCents = positivePeak(resolvedHwm.work_hwm_nav_cents);
+  const workHwmDate = riskAnchor?.work_hwm_date ?? riskAnchor?.hwm_date ?? null;
   const initialPrincipalCents = riskAnchor?.initial_principal_cents
     ? Number(riskAnchor.initial_principal_cents)
     : 10_000_000;
@@ -476,17 +474,20 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
     ? roundTo(policy.l2_preemptive_deconcentration_trigger_drawdown_bps / 100, 2)
     : roundTo(policy.l2_normal_trigger_drawdown_bps / 100, 2);
 
-  // 回撤口径 SSOT：真实峰值仅展示；HARD_STEP_LOCK 用真实峰值比较，其余模式用工作高水位。
-  const liveDrawdown = navForHwmCents !== null && hwmNavCents !== null && hwmNavCents > 0 ? hwmDrawdown({
-    hwmNavCents,
+  // 回撤口径 SSOT：HARD_STEP_LOCK 用真实峰值，其余模式用工作高水位。
+  // 任一峰值不可核验时只报告可核验的一侧，不用另一侧替代风控比较基准。
+  const liveDrawdown = navForHwmCents === null ? null : hwmDrawdown({
+    hwmNavCents: hwmNavCents ?? workHwmNavCents,
     workHwmNavCents,
     comparisonNavCents: navForHwmCents,
-  }) : null;
-  const liveHwmDrawdownPct = liveDrawdown?.true_hwm_drawdown_pct ?? null;
-  const liveWorkHwmDrawdownPct = liveDrawdown?.work_hwm_drawdown_pct ?? null;
+  });
+  const liveHwmDrawdownPct = hwmNavCents === null ? null : liveDrawdown?.true_hwm_drawdown_pct ?? null;
+  const liveWorkHwmDrawdownPct = workHwmNavCents === null ? null : liveDrawdown?.work_hwm_drawdown_pct ?? null;
   const useWorkHwmComparison = policy.drawdown_control_mode !== 'HARD_STEP_LOCK';
+  const referenceHwmCents = useWorkHwmComparison ? workHwmNavCents : hwmNavCents;
   const liveReferenceDrawdownPct = useWorkHwmComparison ? liveWorkHwmDrawdownPct : liveHwmDrawdownPct;
-  const liveReferenceDrawdownBps = useWorkHwmComparison ? liveDrawdown?.work_hwm_drawdown_bps : liveDrawdown?.true_hwm_drawdown_bps;
+  const liveReferenceDrawdownBps = liveReferenceDrawdownPct === null ? undefined
+    : useWorkHwmComparison ? liveDrawdown?.work_hwm_drawdown_bps : liveDrawdown?.true_hwm_drawdown_bps;
 
   // v3.4.1 三档缓冲：-8% -> 50%、-11% -> 25%、-13.5% -> 10% 熔断锁（锁线跟随 L2 触发值）。
   // 熔断后权益上限与路由同口径：重仓换马期用 0% 清零线，常态用 10% 生命线。
@@ -501,10 +502,7 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
       })
     : null;
 
-  const lifelineRefHwmCents = useWorkHwmComparison
-    ? (workHwmNavCents && workHwmNavCents > 0 ? workHwmNavCents : hwmNavCents)
-    : hwmNavCents;
-  const lifelineNavCents = l2TriggerPct === null ? null : computeLifelineNavCents(lifelineRefHwmCents, Math.round(l2TriggerPct * 100));
+  const lifelineNavCents = l2TriggerPct === null ? null : computeLifelineNavCents(referenceHwmCents, Math.round(l2TriggerPct * 100));
 
   let liveBreakerAlert: 'BREACHED_L2' | 'NEAR_L2' | 'BREACHED_L1' | 'NEAR_L1' | 'NORMAL' | null = null;
   if (liveReferenceDrawdownPct !== null && l2TriggerPct !== null) {
@@ -514,15 +512,18 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
     else if (liveReferenceDrawdownPct >= l1TriggerPct - 2) liveBreakerAlert = 'NEAR_L1';
     else liveBreakerAlert = 'NORMAL';
   }
-  const liveDrawdownStage = policy.drawdown_control_mode === 'TWO_STAGE_GRADUAL'
-    ? gradualResolution?.stage ?? null
-    : liveBreakerAlert === null
-      ? null
-      : liveBreakerAlert === 'BREACHED_L2'
-        ? 'L2_LOCKED'
-        : liveBreakerAlert === 'BREACHED_L1' || liveBreakerAlert === 'NEAR_L1' || liveBreakerAlert === 'NEAR_L2'
-          ? 'L1_WARN'
-          : 'NORMAL';
+  const persistedL2Locked = riskAnchor?.circuit_breaker_status === 'L2_LOCKED';
+  const liveDrawdownStage = persistedL2Locked
+    ? 'L2_LOCKED'
+    : policy.drawdown_control_mode === 'TWO_STAGE_GRADUAL'
+      ? gradualResolution?.stage ?? null
+      : liveBreakerAlert === null
+        ? null
+        : liveBreakerAlert === 'BREACHED_L2'
+          ? 'L2_LOCKED'
+          : liveBreakerAlert === 'BREACHED_L1' || liveBreakerAlert === 'NEAR_L1' || liveBreakerAlert === 'NEAR_L2'
+            ? 'L1_WARN'
+            : 'NORMAL';
   const gradualBufferView = policy.drawdown_control_mode === 'TWO_STAGE_GRADUAL'
     ? [
         { stage: 'STAGE1_CAP_50', trigger_drawdown_pct: roundTo(gradualBuffers.stage1.trigger_bps / 100, 2), equity_cap_pct: roundTo(gradualBuffers.stage1.cap_bps / 100, 2) },
@@ -782,6 +783,9 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
   if (!heldQuotesComplete) {
     checklist.push(`持仓今日报价缺失（${heldQuoteCoverage.missing_codes.join('、')}）：实时净值和账户回撤不可用，不提供计划执行核对。`);
   }
+  if (referenceHwmCents === null) {
+    checklist.push('无法核验本交易日的等价高水位，实时参考回撤及熔断预警不可用。');
+  }
   if (!anchorQuotesComplete) {
     checklist.push(`指数锚点今日报价缺失（${anchorQuoteCoverage.missing_codes.join('、')}）：盘中风险观测不完整，不提供计划执行核对。`);
   }
@@ -802,6 +806,9 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
   }
   if (rightSideHintZh) {
     checklist.push(`🎯 ${rightSideHintZh}`);
+  }
+  if (persistedL2Locked) {
+    checklist.push('⚠️ 账户已记录 L2 熔断锁；午间只读核对不会解除该锁。');
   }
   if (liveBreakerAlert === 'BREACHED_L2' || liveBreakerAlert === 'NEAR_L2') {
     checklist.push(`⚠️ 实时${useWorkHwmComparison ? '工作高水位' : '动态高水位'}回撤 ${liveReferenceDrawdownPct}%（当前 L2 熔断线 ${l2TriggerPct}%），请紧盯生命线 ¥${lifelineNavCents !== null ? (lifelineNavCents / 100).toFixed(2) : '-'}。`);
@@ -848,7 +855,8 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
   return {
     schema: MIDDAY_CHECK_SCHEMA,
     status: !quoteFreshForToday ? 'QUOTE_UNAVAILABLE'
-      : !heldQuotesComplete || !anchorQuotesComplete || plannedQuoteCoverage.missing_codes.length || cal.isOpen !== true ? 'DEGRADED' : 'OK',
+      : !heldQuotesComplete || !anchorQuotesComplete || plannedQuoteCoverage.missing_codes.length || cal.isOpen !== true
+        || referenceHwmCents === null ? 'DEGRADED' : 'OK',
     read_only: true,
     shanghai_date: clock.date_ymd,
     shanghai_time: clock.iso_shanghai,
@@ -885,6 +893,7 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
       live_investable_nav_cents: liveInvestableNavCents,
       hwm_nav_scope: hwmNavScope,
       nav_for_hwm_cents: navForHwmCents,
+      /** 本交易日份额口径下的等价峰值，不是锚点日原始金额。 */
       hwm_nav_cents: hwmNavCents,
       hwm_date: riskAnchor?.hwm_date ?? null,
       /** 真实峰值回撤（展示口径，永不被工作峰值覆盖）。 */
@@ -892,10 +901,12 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
       drawdown_control_mode: policy.drawdown_control_mode,
       drawdown_reference: useWorkHwmComparison ? 'WORK_HWM' : 'TRUE_PEAK',
       live_reference_drawdown_pct: liveReferenceDrawdownPct,
+      circuit_breaker_status: riskAnchor?.circuit_breaker_status ?? null,
+      locked_until_trade_date: riskAnchor?.locked_until_trade_date ?? null,
       drawdown_control_stage: liveDrawdownStage,
       gradual_drawdown_buffers: gradualBufferView,
       work_hwm_nav_cents: workHwmNavCents,
-      work_hwm_date: riskAnchor?.work_hwm_date ?? (brief?.v3_cockpit?.router?.work_hwm_date ?? null),
+      work_hwm_date: workHwmDate,
       live_work_hwm_drawdown_pct: liveWorkHwmDrawdownPct,
       deconcentration_preemptive_active: deconcPreemptiveActive,
       l1_trigger_pct: l1TriggerPct,

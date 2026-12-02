@@ -510,3 +510,104 @@ test('treat_wealth_as_cash_equivalent adds wealth_cents to starting cash and inv
   assert.equal(offReservoir.target_cents, 6_000_000, 'defensive target excludes wealth when the switch is off');
   db.close();
 });
+
+function loadSignedV341(asOf) {
+  const legacyOverrides = [
+    'ASHARE_V3_POLICY_RELEASE_PATH',
+    'ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES',
+  ].map(key => [key, process.env[key]]);
+  try {
+    for (const [key] of legacyOverrides) delete process.env[key];
+    return loadApprovedV3Policy({ accountId: 'real-main', asOf });
+  } finally {
+    for (const [key, value] of legacyOverrides) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+test('signed v3.4.1 neutral ICE_10: exact ordered five-leg allocation and post-fill cash-reservoir silence', t => {
+  const asOf = '20261201'; // First fixture session after the 2026-11-30 amendment.
+  const policy = loadSignedV341(asOf);
+  assert.equal(policy.version, 'v3.4.1');
+  assert.equal(policy.content_hash, '58f5b5acca881d95da364caf6c802efa936e005ce239415483283860b4db4bbe');
+  assert.deepEqual(policy.override_diagnostics, []);
+  assert.equal(policy.approved, true);
+  assert.equal(policy.runtime_can_open, true);
+  assert.equal(policy.defensive_reservoir_mode, 'CASH_EQUIVALENT');
+  assert.equal(policy.treat_wealth_as_cash_equivalent, true);
+
+  const db = freshPortfolioDb();
+  t.after(() => db.close());
+  const ice = date => makeRegime(date, {
+    ice10_active: true,
+    ice10_remaining_days: date === asOf ? 15 : 14,
+    breadth: { pct_above_ma60: 0.08 },
+  });
+  const out = runEngine({
+    db, asOf, policy, marketRegime: ice(asOf),
+    cashCents: 8_000_000, wealthCents: 2_000_000,
+  });
+  assert.equal(out.router.effective_regime, 'ICE_10');
+  assert.equal(out.router.circuit_breaker_status, 'NORMAL');
+  assert.equal(out.fundamental_regime.b1_state, 'NEUTRAL');
+  assert.equal(out.router.fvo.effective_delta_bps, 0);
+  assert.equal(out.align_summary?.align_due, true);
+  assert.equal(out.align_summary?.target_equity_cap_bps, 3500);
+  assert.equal(out.align_summary?.defensive_reservoir_mode, 'CASH_EQUIVALENT');
+
+  // Signed CORE_40 at ¥100k NAV: 15% low-vol gives ¥7,500 each, 10% gold gives ¥10,000,
+  // and the rest of neutral ICE_10's 35% gives ¥5,000 each to growth and value (BALANCED).
+  // Floor each budget to 100-share lots at the fixture close. Fees in cents are separately
+  // rounded 0.5bp Super ETF commission (gold: 2.5bp with ¥5 minimum) and 5bp slippage.
+  const expected = [
+    // side, code, quantity, price_milli, gross_cents, fees_cents, net_cents
+    ['BUY', '159549.SZ', 7500, 1000, 750_000, 413, 750_413],
+    ['BUY', '159207.SZ', 7500, 1000, 750_000, 413, 750_413],
+    ['BUY', '518880.SH', 1300, 7500, 975_000, 988, 975_988],
+    ['BUY', '159205.SZ', 5000, 1000, 500_000, 275, 500_275],
+    ['BUY', '159330.SZ', 1200, 4000, 480_000, 264, 480_264],
+  ];
+  assert.deepEqual(allLegs(out).map(leg => [
+    leg.side, leg.ts_code, leg.quantity, leg.price_milli, leg.gross_cents, leg.fees_cents, leg.net_cents,
+  ]), expected);
+  assertNoBondTargetSlot(out, 'signed ICE_10');
+  assertNoBondReservoirBlocker(out, 'signed ICE_10');
+  assert.deepEqual(assertCashReconciliation(out, 'signed ICE_10'), {
+    target_cents: 6_500_000,
+    starting_cash_cents: 10_000_000,
+    sell_proceeds_net_cents: 0,
+    buy_outflow_net_cents: 3_457_353,
+    ending_cash_cents: 6_542_647,
+    reconciliation_error_cents: 0,
+    total_leg_fees_cents: 2353,
+    reservoir_fee_cents: 0,
+    slippage_cents: 0,
+  });
+
+  // Replay the independently expected fills, not the engine output. Gold and satellites are
+  // still inside their drift bands at the same fixture prices; no alignDue override is needed.
+  const nextDate = '20261202';
+  const quiet = runEngine({
+    db, asOf: nextDate, policy: loadSignedV341(nextDate), marketRegime: ice(nextDate),
+    holdings: expected.map(([, code, qty, priceMilli]) => holding({ code, qty, priceMilli, asOf: nextDate })),
+    cashCents: 4_542_647, wealthCents: 2_000_000, totalAssetsCents: 9_997_647,
+  });
+  assert.equal(quiet.router.effective_regime, 'ICE_10');
+  assert.equal(quiet.align_summary?.align_due, false);
+  assert.deepEqual(quiet.actions, []);
+  assertNoBondTargetSlot(quiet, 'signed ICE_10 post-fill');
+  assertNoBondReservoirBlocker(quiet, 'signed ICE_10 post-fill');
+  assert.deepEqual(assertCashReconciliation(quiet, 'signed ICE_10 post-fill'), {
+    target_cents: 6_498_471,
+    starting_cash_cents: 6_542_647,
+    sell_proceeds_net_cents: 0,
+    buy_outflow_net_cents: 0,
+    ending_cash_cents: 6_542_647,
+    reconciliation_error_cents: 0,
+    total_leg_fees_cents: 0,
+    reservoir_fee_cents: 0,
+    slippage_cents: 0,
+  });
+});

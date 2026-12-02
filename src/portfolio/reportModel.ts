@@ -78,7 +78,9 @@ export function buildInvestorReportModel(input: {
   const gatePassed = input.portfolio?.gate?.satisfied === true;
 
   let conclusion: string;
-  if (cockpit && v3Action) {
+  if (cockpit?.router?.risk_anchor_status === 'UNVERIFIED') {
+    conclusion = '高水位口径待核验。本期策略分析仅供参考，不确认新熔断、解除旧锁或可执行委托。';
+  } else if (cockpit && v3Action) {
     const legDesc = Array.isArray(v3Action.legs)
       ? v3Action.legs
           .map((l: any) => `${l.side === 'SELL' ? '卖出' : '买入'} ${l.ts_code} ${l.quantity} 份（参考价 ${((l.price_milli ?? 0) / 1000).toFixed(3)} 元，估算费用 ${((l.fees_cents ?? 0) / 100).toFixed(2)} 元）`)

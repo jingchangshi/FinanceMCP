@@ -687,3 +687,70 @@ test('P1-2 旧 TOTAL 锚：峰日缺行情仅有沿用价时不得迁移为 INVE
     portfolioDb.close();
   }
 }));
+
+test('signed v3.4.1 persists the work peak origin and keeps its equivalent stable after reopening', () => {
+  const { portfolioDb, marketDb } = setupAccount({
+    name: 'v341-work-origin', startDay: DAY.d0, cashCents: 0,
+    positions: [position('600519.SH', 100, 10_000)],
+    prices: { '600519.SH': { [DAY.d0]: 10, [DAY.d1]: 9, [DAY.d2]: 9 } },
+  });
+  const path = portfolioDb.prepare('PRAGMA database_list').all().find(row => row.name === 'main').file;
+  try {
+    const peak = evaluate(portfolioDb, marketDb, { asOf: DAY.d0, nav: 100_000 });
+    assert.equal(peak.policy_version, 'v3.4.1');
+    assert.equal(persistRiskAnchor(portfolioDb, peak), true);
+    recordCash(portfolioDb, { id: 'dep-work-origin', type: 'CASH_DEPOSIT', day: DAY.d1, cents: 90_000 });
+    const first = evaluate(portfolioDb, marketDb, { asOf: DAY.d1, nav: 180_000 });
+    assert.equal(first.anchor_snapshot.work_hwm_nav_cents, 200_000);
+    assert.equal(persistRiskAnchor(portfolioDb, first), true);
+    assert.equal(readRiskAnchor(portfolioDb, ACCOUNT).work_hwm_nav_cents, 100_000);
+  } finally { portfolioDb.close(); }
+  const reopened = new DatabaseSync(path);
+  try {
+    for (const asOf of [DAY.d1, DAY.d2]) {
+      const again = evaluate(reopened, marketDb, { asOf, nav: 180_000 });
+      assert.equal(again.risk_anchor_unverified, false);
+      assert.equal(again.anchor_snapshot.work_hwm_nav_cents, 200_000);
+      assert.equal(again.anchor_snapshot.work_hwm_drawdown_bps, 1000);
+      assert.equal(again.circuit_breaker_status, 'L1_WARN');
+    }
+  } finally { reopened.close(); marketDb.close(); }
+});
+
+for (const amount of [20_000, -20_000]) test(`signed v3.4.1 uses the same wealth range for shares and NAV: ${amount}`, () => {
+  const { portfolioDb, marketDb } = setupAccount({
+    name: 'v341-same-range', startDay: DAY.d0, positions: [], cashCents: 40_000, wealthCents: 60_000,
+  });
+  try {
+    const initial = evaluate(portfolioDb, marketDb, { asOf: DAY.d0, nav: 100_000 });
+    assert.equal(initial.policy_version, 'v3.4.1');
+    assert.equal(persistRiskAnchor(portfolioDb, initial), true);
+    recordCash(portfolioDb, { id: 'wealth-range-flow', type: amount > 0 ? 'CASH_DEPOSIT' : 'CASH_WITHDRAW', day: DAY.d1, cents: amount });
+    const out = evaluate(portfolioDb, marketDb, { asOf: DAY.d1, nav: 100_000 + amount });
+    assert.equal(out.risk_anchor_unverified, false);
+    assert.equal(out.anchor_snapshot.hwm_nav_cents, 100_000 + amount);
+    assert.equal(out.anchor_snapshot.work_hwm_nav_cents, 100_000 + amount);
+    assert.equal(out.anchor_snapshot.work_hwm_drawdown_bps, 0);
+    assert.equal(out.should_advance_hwm, false);
+    assert.equal(out.circuit_breaker_status, 'NORMAL');
+  } finally { portfolioDb.close(); marketDb.close(); }
+});
+
+test('signed v3.4.1 does not rewrite or auto-unlock a legacy peak of ambiguous scope', () => {
+  const { portfolioDb, marketDb } = setupAccount({
+    name: 'v341-legacy-scope', startDay: DAY.d0, positions: [], cashCents: 40_000, wealthCents: 60_000,
+  });
+  try {
+    portfolioDb.prepare(`INSERT INTO account_risk_anchor
+      (account_id, initial_principal_cents, hwm_nav_cents, hwm_date, hwm_nav_scope, work_hwm_nav_cents,
+       work_hwm_date, circuit_breaker_status, locked_until_trade_date, updated_at)
+      VALUES (?, 40000, 40000, ?, 'INVESTABLE', 40000, ?, 'L2_LOCKED', ?, ?)`).run(ACCOUNT, DAY.d0, DAY.d0, DAY.d1, DAY.d0);
+    const stored = readRiskAnchor(portfolioDb, ACCOUNT);
+    const next = evaluate(portfolioDb, marketDb, { asOf: DAY.d2, nav: 100_000 });
+    assert.equal(next.risk_anchor_unverified, true);
+    assert.equal(next.circuit_breaker_status, 'L2_LOCKED');
+    assert.equal(next.just_unlocked, false);
+    assert.equal(persistRiskAnchor(portfolioDb, next), false);
+    assert.deepEqual(readRiskAnchor(portfolioDb, ACCOUNT), stored);
+  } finally { portfolioDb.close(); marketDb.close(); }
+});

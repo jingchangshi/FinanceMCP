@@ -4,6 +4,7 @@ import { ashareDbPath, getAshareDb } from '../ashare/db.js';
 import { resolveAccountId, resolveAccountSnapshot } from './accounts.js';
 import { openPortfolioDb, portfolioDbPath, portfolioEnabled } from './db.js';
 import { buildDailyReport } from './dailyReport.js';
+import { describeBriefReadiness } from './briefReadiness.js';
 import { DAILY_BRIEF_SCHEMA, dailyBriefPath, latestDailyBriefDate, readDailyBrief } from './dailyBrief.js';
 import { buildBenchmarkComparison } from './benchmarks.js';
 import { screenEtfCandidates } from '../ashare/etfUniverse.js';
@@ -88,7 +89,10 @@ export function runPortfolioResearchTool(name: string, args: Record<string, any>
             // The file is keyed by date, not by account. Never relabel it or
             // return another account's holdings, even if the caller is authorized.
             if (brief.account_id === account.account_id) {
-              return json({ ...brief, brief_source: 'cached', cache_path: path, account_id_source: account.source });
+              return json({
+                ...brief, brief_source: 'cached', cache_path: path, account_id_source: account.source, session,
+                execution_readiness: describeBriefReadiness({ db, market, accountId: account.account_id, tradeDate: asOf, brief }),
+              });
             }
             reason = 'daily_brief_account_mismatch';
           }
@@ -112,6 +116,7 @@ export function runPortfolioResearchTool(name: string, args: Record<string, any>
           account_id_source: account.source,
           reason,
           session,
+          execution_readiness: describeBriefReadiness({ db, market, accountId: account.account_id, tradeDate: asOf, brief: null }),
           latest_cached_date: latestCached,
           latest_report_date: latestReport,
           message_zh: reason === 'daily_brief_account_mismatch'
