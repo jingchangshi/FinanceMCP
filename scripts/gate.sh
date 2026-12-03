@@ -44,8 +44,13 @@ node scripts/check-secrets.mjs --tracked
   npm run build
   if [[ "$MODE" == "--fast" ]]; then
     node --test \
+      test/ashare-backup-rotation.test.mjs \
       test/v341-policy-release.test.mjs \
       test/v341-default-policy.test.mjs \
+      test/v3-hwm-cashflow.test.mjs \
+      test/v3-report-actions.test.mjs \
+      test/plan-projection.test.mjs \
+      test/midday-check.test.mjs \
       test/v341-cash-reservoir.test.mjs \
       test/v341-risk-restart.test.mjs \
       test/v340-parity.test.mjs \

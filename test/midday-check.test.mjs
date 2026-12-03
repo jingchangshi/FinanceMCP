@@ -297,11 +297,25 @@ test('endpoint isolation: private-only, readOnlyHint=true, no write scope', asyn
 
 /** v3.4.1 已签参数口径（天天宝现金等价物 + TWO_STAGE_GRADUAL 三档控撤）。 */
 function tianTianBaoPolicy() {
-  const base = {
-    ...loadApprovedV3Policy(),
-    defensive_reservoir_mode: 'TREASURY_ETF',
-    treat_wealth_as_cash_equivalent: false,
-  };
+  // The full gate exports an archived v3.2.0 override. Load the embedded signed
+  // v3.4.1 release so the wrapper identity matches the version below.
+  const savedPath = process.env.ASHARE_V3_POLICY_RELEASE_PATH;
+  const savedAllowed = process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
+  delete process.env.ASHARE_V3_POLICY_RELEASE_PATH;
+  delete process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
+  let base;
+  try {
+    base = {
+      ...loadApprovedV3Policy(),
+      defensive_reservoir_mode: 'TREASURY_ETF',
+      treat_wealth_as_cash_equivalent: false,
+    };
+  } finally {
+    if (savedPath === undefined) delete process.env.ASHARE_V3_POLICY_RELEASE_PATH;
+    else process.env.ASHARE_V3_POLICY_RELEASE_PATH = savedPath;
+    if (savedAllowed === undefined) delete process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
+    else process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = savedAllowed;
+  }
   return {
     ...base,
     version: 'v3.4.1',

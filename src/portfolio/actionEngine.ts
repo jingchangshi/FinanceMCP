@@ -898,6 +898,16 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
       : null,
   };
 
+  if (router.risk_policy_unverified) {
+    return {
+      schema: 'portfolio-action-engine/1.0', as_of_trade_date: input.asOf,
+      market_regime: regime, fundamental_regime: fundamentalRegime, router, deconcentration,
+      reconciliation_reminder: reconciliationReminder, actions: [], stop_tracker_updates: [],
+      blockers: ['策略发布身份或高水位证据契约未核验；本次不生成动作，也不改动现有保护。'],
+      super_etf_candidates: [], cross_border_monitor: [], stock_swing_candidates: [], sector_pioneer_candidates: [],
+    };
+  }
+
   const blockers: string[] = [];
   const actions: ActionEnginePlan[] = [];
   const stopTrackerUpdates: StopTrackerRow[] = [];

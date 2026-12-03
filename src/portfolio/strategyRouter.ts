@@ -21,7 +21,7 @@ import {
   lifelineNavCents as computeLifelineNavCents,
   resolveGradualDrawdownStage,
 } from './riskValuation.js';
-import { loadApprovedV3Policy, type ApprovedV3Policy } from './v3Policy.js';
+import { loadApprovedV3Policy, resolveV3RiskBasisPolicy, type ApprovedV3Policy } from './v3Policy.js';
 import type { CircuitBreakerStatus } from './circuitBreakerTypes.js';
 
 export type { CircuitBreakerStatus } from './circuitBreakerTypes.js';
@@ -82,6 +82,8 @@ export interface StrategyRouterResult {
   should_persist_anchor: boolean;
   /** An earlier anchor could not be established in the selected risk NAV basis. */
   risk_anchor_unverified?: boolean;
+  risk_policy_unverified?: true;
+  risk_evidence_version?: 1;
   /** Persistence uses the original work peak, never its comparison-date equivalent. */
   work_hwm_original_nav_cents?: number;
   work_hwm_applied_same_day_flow_cents?: number;
@@ -754,7 +756,6 @@ function establishedRiskBasis(
   events: EventRow[],
   allowSameDayRebase: boolean,
 ): boolean {
-  if (policy.version !== 'v3.4.1') return true;
   const { portfolioDb: db, marketDb, accountId, asOf } = input;
   if (!db || anchor.hwm_basis_version !== riskBasisVersion(policy) || anchor.hwm_nav_scope !== 'INVESTABLE'
     || anchor.updated_at > asOf) return false;
@@ -780,7 +781,8 @@ export function resolveIntradayHwm(
   anchor = readRiskAnchor(portfolioDb, accountId),
 ): { true_hwm_nav_cents: number | null; work_hwm_nav_cents: number | null } {
   const unknown = { true_hwm_nav_cents: null, work_hwm_nav_cents: null };
-  if (!anchor) return unknown;
+  const riskBasisPolicy = resolveV3RiskBasisPolicy(policy);
+  if (!anchor || riskBasisPolicy === 'UNSUPPORTED') return unknown;
   const events = loadRiskEvents(portfolioDb, accountId, tradeDate);
   const flows = externalFlows(events);
   if (flows.get(tradeDate)) return unknown;
@@ -789,7 +791,8 @@ export function resolveIntradayHwm(
       .get(tradeDate) as { date: string | null } | undefined
     : undefined;
   const evidenceDate = lastClose?.date ?? tradeDate;
-  if (!establishedRiskBasis({ portfolioDb, marketDb, accountId, asOf: evidenceDate }, anchor, policy, flows, events, false)) return unknown;
+  if (riskBasisPolicy === 'PROVENANCE_V1'
+    && !establishedRiskBasis({ portfolioDb, marketDb, accountId, asOf: evidenceDate }, anchor, policy, flows, events, false)) return unknown;
   const convert = (date: string, amount: number) => {
     if (!hasExternalFlowBetween(flows, date, tradeDate)) return amount;
     if (!lastClose?.date || lastClose.date < date || hasExternalFlowBetween(flows, lastClose.date, tradeDate)) return null;
@@ -807,17 +810,19 @@ export function evaluateStrategyRouter(input: EvaluateStrategyRouterInput): Stra
   const existing = readRiskAnchor(input.portfolioDb, input.accountId);
   const v3Policy = input.policy ?? loadApprovedV3Policy({ accountId: input.accountId, asOf: input.asOf });
   const includeWealth = v3Policy.treat_wealth_as_cash_equivalent;
-  const prospective = v3Policy.version === 'v3.4.1';
-  const events = loadRiskEvents(input.portfolioDb, input.accountId, input.asOf);
+  const riskBasisPolicy = resolveV3RiskBasisPolicy(v3Policy);
+  const prospective = riskBasisPolicy === 'PROVENANCE_V1';
+  const riskPolicyUnsupported = riskBasisPolicy === 'UNSUPPORTED';
+  const events = riskPolicyUnsupported ? [] : loadRiskEvents(input.portfolioDb, input.accountId, input.asOf);
   const flows = externalFlows(events);
   const sameDayFlow = flows.get(input.asOf) ?? 0;
   const hasInvalidSameDayRebase = (date: string | null | undefined, applied: number | null | undefined) =>
     date === input.asOf && sameDayFlow !== applied && input.currentNavCents - (sameDayFlow - (applied ?? 0)) <= 0;
-  const riskAnchorUnverified = prospective && (!(input.currentNavCents > 0) || (existing !== null && (
+  const riskAnchorUnverified = riskPolicyUnsupported || (prospective && (!(input.currentNavCents > 0) || (existing !== null && (
     !establishedRiskBasis(input, existing, v3Policy, flows, events, true)
     || hasInvalidSameDayRebase(existing.hwm_date, existing.hwm_applied_same_day_flow_cents)
     || hasInvalidSameDayRebase(existing.work_hwm_date, existing.work_hwm_applied_same_day_flow_cents)
-  )));
+  ))));
   const metaPrincipal = readInitialPrincipalCents(input.portfolioDb, input.accountId);
   const initialPrincipalCents = metaPrincipal
     ?? existing?.initial_principal_cents
@@ -941,20 +946,21 @@ export function evaluateStrategyRouter(input: EvaluateStrategyRouterInput): Stra
   }
   // 回撤口径单一事实源：真实峰值只用于展示，风控统一比较工作高水位
   // （work_hwm_nav_cents ?? hwm_nav_cents）；入场资金流由单位化份额折算，不摊薄回撤。
-  const drawdown = hwmDrawdown({
+  const drawdown = riskPolicyUnsupported ? null : hwmDrawdown({
     hwmNavCents: effectiveHwmCents,
     workHwmNavCents,
     comparisonNavCents,
   });
-  const hwmDrawdownBps = drawdown.true_hwm_drawdown_bps;
-  const hwmDrawdownPct = drawdown.true_hwm_drawdown_pct;
-  const workHwmDrawdownBps = drawdown.work_hwm_drawdown_bps;
-  const workHwmDrawdownPct = drawdown.work_hwm_drawdown_pct;
+  // The existing numeric router fields serialize unavailable metrics as null.
+  const hwmDrawdownBps = drawdown?.true_hwm_drawdown_bps ?? NaN;
+  const hwmDrawdownPct = drawdown?.true_hwm_drawdown_pct ?? NaN;
+  const workHwmDrawdownBps = drawdown?.work_hwm_drawdown_bps ?? NaN;
+  const workHwmDrawdownPct = drawdown?.work_hwm_drawdown_pct ?? NaN;
 
   const lifelineRefHwmCents = v3Policy.drawdown_control_mode === 'HARD_STEP_LOCK' ? effectiveHwmCents : workHwmNavCents;
-  const lifelineNavCents = computeLifelineNavCents(lifelineRefHwmCents, l2TriggerBps) ?? 0;
+  const lifelineNavCents = riskPolicyUnsupported ? NaN : (computeLifelineNavCents(lifelineRefHwmCents, l2TriggerBps) ?? 0);
   const lifelineBufferCents = comparisonNavCents - lifelineNavCents;
-  const lifelineBufferPct = lifelineRefHwmCents > 0
+  const lifelineBufferPct = riskPolicyUnsupported ? NaN : lifelineRefHwmCents > 0
     ? r2(((comparisonNavCents - lifelineNavCents) / lifelineRefHwmCents) * 100)
     : 0;
 
@@ -1050,8 +1056,8 @@ export function evaluateStrategyRouter(input: EvaluateStrategyRouterInput): Stra
   const effectiveRegime: MarketRegimeTier = circuitBreakerStatus === 'L2_LOCKED'
     ? 'DEFENSIVE'
     : (ice10Triggered ? 'ICE_10' : input.marketRegime.regime);
-  const fvoState: EvaluatedFvoState = input.fvo
-    ?? (v3Policy.fvo_enabled
+  const fvoState: EvaluatedFvoState = (riskPolicyUnsupported ? undefined : input.fvo)
+    ?? (v3Policy.fvo_enabled && !riskPolicyUnsupported
       ? evaluateForwardViewOverlay({
           portfolioDb: input.portfolioDb,
           accountId: input.accountId,
@@ -1178,11 +1184,13 @@ export function evaluateStrategyRouter(input: EvaluateStrategyRouterInput): Stra
     post_breaker_equity_bps: postBreakerEquityBps,
     deconcentration_preemptive_active: deconcActive,
     policy_version: v3Policy.version,
-    should_advance_hwm: shouldAdvanceHwm,
-    should_write_hwm: hwm.shouldWriteHwm,
+    should_advance_hwm: !riskPolicyUnsupported && shouldAdvanceHwm,
+    should_write_hwm: !riskPolicyUnsupported && hwm.shouldWriteHwm,
     // The peak date is not the date of the current breaker/work-peak state.
     should_persist_anchor: !riskAnchorUnverified && shouldPersistAnchor && (!existing || input.asOf >= existing.updated_at),
     risk_anchor_unverified: riskAnchorUnverified,
+    ...(riskPolicyUnsupported ? { risk_policy_unverified: true as const } : {}),
+    ...(prospective ? { risk_evidence_version: 1 as const } : {}),
     work_hwm_original_nav_cents: workHwmOriginalNavCents,
     work_hwm_applied_same_day_flow_cents: workAppliedFlow,
     hwm_basis_version: prospective ? riskBasisVersion(v3Policy) : undefined,
@@ -1195,11 +1203,11 @@ export function evaluateStrategyRouter(input: EvaluateStrategyRouterInput): Stra
       cumulative_pnl_cents: cumulativePnlCents,
       cumulative_return_pct: cumulativeReturnPct,
       recovery_needed_pct: recoveryNeededPct,
-      hwm_nav_cents: effectiveHwmCents,
-      hwm_original_nav_cents: hwm.originalHwmCents,
-      hwm_date: effectiveHwmDate,
-      work_hwm_nav_cents: workHwmNavCents,
-      work_hwm_date: workHwmDate,
+      hwm_nav_cents: riskPolicyUnsupported ? NaN : effectiveHwmCents,
+      hwm_original_nav_cents: riskPolicyUnsupported ? NaN : hwm.originalHwmCents,
+      hwm_date: riskPolicyUnsupported ? '' : effectiveHwmDate,
+      work_hwm_nav_cents: riskPolicyUnsupported ? NaN : workHwmNavCents,
+      work_hwm_date: riskPolicyUnsupported ? '' : workHwmDate,
       work_hwm_drawdown_bps: workHwmDrawdownBps,
       work_hwm_drawdown_pct: workHwmDrawdownPct,
       hwm_flows_applied_through: hwm.flowsAppliedThrough,

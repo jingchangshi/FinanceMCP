@@ -29,7 +29,7 @@ import {
   resolveGradualDrawdownStage,
 } from './riskValuation.js';
 import { readRiskAnchor, resolveIntradayHwm } from './strategyRouter.js';
-import { loadApprovedV3Policy, type ApprovedV3Policy } from './v3Policy.js';
+import { loadApprovedV3Policy, resolveV3RiskBasisPolicy, type ApprovedV3Policy } from './v3Policy.js';
 
 export const MIDDAY_CHECK_SCHEMA = 'ashare-intraday-midday-check/1.0';
 export const MIDDAY_CHECK_TOOL = 'ashare_intraday_midday_check';
@@ -486,7 +486,9 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
   const liveWorkHwmDrawdownPct = workHwmNavCents === null ? null : liveDrawdown?.work_hwm_drawdown_pct ?? null;
   const useWorkHwmComparison = policy.drawdown_control_mode !== 'HARD_STEP_LOCK';
   const referenceHwmCents = useWorkHwmComparison ? workHwmNavCents : hwmNavCents;
-  const blockedByCurrentRiskBasis = policy.version === 'v3.4.1' && referenceHwmCents === null;
+  const riskBasisPolicy = resolveV3RiskBasisPolicy(policy);
+  const blockedByCurrentRiskBasis = riskBasisPolicy === 'UNSUPPORTED'
+    || (riskBasisPolicy === 'PROVENANCE_V1' && referenceHwmCents === null);
   const changedSinceBrief = brief?.v3_cockpit?.router?.risk_evidence_version === 1 && previousOpenDate !== null
     && state.reconstruction?.last_event_date != null && state.reconstruction.last_event_date > previousOpenDate;
   const executionReadiness = blockedByCurrentRiskBasis || changedSinceBrief ? {
@@ -530,7 +532,8 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
     else if (liveReferenceDrawdownPct >= l1TriggerPct - 2) liveBreakerAlert = 'NEAR_L1';
     else liveBreakerAlert = 'NORMAL';
   }
-  const persistedL2Locked = riskAnchor?.circuit_breaker_status === 'L2_LOCKED';
+  const persistedL2Locked = riskAnchor?.circuit_breaker_status === 'L2_LOCKED'
+    && (riskBasisPolicy !== 'UNSUPPORTED' || riskAnchor.updated_at <= clock.date_ymd);
   const liveDrawdownStage = persistedL2Locked
     ? 'L2_LOCKED'
     : policy.drawdown_control_mode === 'TWO_STAGE_GRADUAL'

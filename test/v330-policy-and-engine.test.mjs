@@ -107,7 +107,19 @@ function freshPortfolioDb() {
 }
 
 function makeV330Policy(overrides = {}) {
-  const base = loadApprovedV3Policy();
+  const savedPath = process.env.ASHARE_V3_POLICY_RELEASE_PATH;
+  const savedAllowed = process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
+  process.env.ASHARE_V3_POLICY_RELEASE_PATH = TACTICORE_RELEASE;
+  process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = V330_HASH;
+  let base;
+  try {
+    base = loadApprovedV3Policy();
+  } finally {
+    if (savedPath === undefined) delete process.env.ASHARE_V3_POLICY_RELEASE_PATH;
+    else process.env.ASHARE_V3_POLICY_RELEASE_PATH = savedPath;
+    if (savedAllowed === undefined) delete process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
+    else process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = savedAllowed;
+  }
   return {
     ...base,
     version: 'v3.3.0',

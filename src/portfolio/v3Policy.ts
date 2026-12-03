@@ -9,6 +9,54 @@ import {
 export const V3_POLICY_V3_1_0_HASH = 'eeacd72de68d463a045a1be1159bede7b3dbae13da92f9b05e68983995e4e008';
 export const V3_POLICY_LEGACY_V3_2_0_HASH = '05346a961e01f746055143e0bb5790caa9d6460aa579bb26c085cca20d77b55f';
 export const V3_POLICY_EXPECTED_HASH = V3_POLICY_ACTIVE_HASH;
+export const V3_POLICY_V3_4_1_HASH = '58f5b5acca881d95da364caf6c802efa936e005ce239415483283860b4db4bbe';
+
+const legacyRiskHashes: ReadonlyMap<string, string> = new Map([
+  ['v3.1.0', V3_POLICY_V3_1_0_HASH],
+  ['v3.2.0', V3_POLICY_LEGACY_V3_2_0_HASH],
+  ['v3.2.1', '9869bd0b0ef02336c09fbaab921f5545d069a60039957c6f58b3fa1736e7eb9a'],
+  ['v3.3.0', 'e192ffc764f2bcf5ccd020e62254d1e1b518a6ab7a9074acd1d91c74a5462051'],
+  ['v3.3.1', '29ad8fa8e2123df838f0c53630d77e9351dd60ee0ba8ac323e77480da2f9bb50'],
+  ['v3.4.0', 'de6879a2ea178453a7772bd51dbf0e4418380ff7d4f8f4bfd4d4904c9f128ebb'],
+]);
+// Preserve explicitly allowlisted, validated overrides for supported archive versions.
+// This is bound to the verified release instance/hash, not just its version or a wrapper flag.
+const validatedArchiveOverrides = new WeakMap<StrategyRelease, string>();
+
+const policyVersion = (version: string): string => version.startsWith('v') ? version : `v${version}`;
+
+export function isKnownV3RiskPolicyVersion(version: string): boolean {
+  const normalized = policyVersion(version);
+  return normalized === 'v3.4.1' || legacyRiskHashes.has(normalized);
+}
+
+export type V3RiskBasisPolicy = 'PROVENANCE_V1' | 'LEGACY' | 'UNSUPPORTED';
+
+function releaseRiskBasis(release: StrategyRelease, hash: string): V3RiskBasisPolicy {
+  if (Object.keys(release.parameters).some(key => key.startsWith('risk_anchor_evidence'))) return 'UNSUPPORTED';
+  const version = policyVersion(release.strategy.version);
+  if (version === 'v3.4.1' && hash === V3_POLICY_V3_4_1_HASH) return 'PROVENANCE_V1';
+  if (legacyRiskHashes.has(version) && (legacyRiskHashes.get(version) === hash
+    || validatedArchiveOverrides.get(release) === hash)) return 'LEGACY';
+  return 'UNSUPPORTED';
+}
+
+/** The release identity, not the mutable runtime label, determines HWM evidence requirements. */
+export function resolveV3RiskBasisPolicy(policy: ApprovedV3Policy): V3RiskBasisPolicy {
+  const { release } = policy;
+  let hash: string;
+  try {
+    hash = validateStrategyRelease(release);
+  } catch {
+    return 'UNSUPPORTED';
+  }
+  if (policy.content_hash !== hash || policy.strategy_id !== release.strategy.id
+    || policy.version !== policyVersion(release.strategy.version)
+    || release.strategy.id !== V3_OFFENSIVE_STRATEGY_ID
+    || release.applicability.market !== V3_ACTIVE_RELEASE.applicability.market
+    || release.applicability.environment !== V3_ACTIVE_RELEASE.applicability.environment) return 'UNSUPPORTED';
+  return releaseRiskBasis(release, hash);
+}
 
 /**
  * 防守期资金蓄水池路由（v3.4.1+）：
@@ -856,6 +904,11 @@ function tryLoadOverrideRelease(overridePath: string, embedded: StrategyRelease)
       blocksNewBuys: true,
     };
   }
+  if (!isKnownV3RiskPolicyVersion(policyVersion(release.strategy.version))) {
+    // Do not parse this as a known release or silently turn it into an active
+    // baseline run. Keep the rejected identity so close/intraday fail closed.
+    return { release, hash: verifiedHash, diagnostics: [], blocksNewBuys: true };
+  }
   for (const b2Key of findForbiddenB2Keys(release.parameters)) {
     return {
       release: null,
@@ -995,13 +1048,20 @@ export function loadApprovedV3Policy(options: { accountId?: string; asOf?: strin
     if (override.release && override.hash) {
       release = override.release;
       verifiedHash = override.hash;
+      if (legacyRiskHashes.has(policyVersion(release.strategy.version))) {
+        validatedArchiveOverrides.set(release, verifiedHash);
+      }
     }
   }
 
-  const runtime = loadRuntimeAdmission(release, verifiedHash, options);
+  const riskPolicyUnsupported = releaseRiskBasis(release, verifiedHash) === 'UNSUPPORTED';
+  if (riskPolicyUnsupported) {
+    overrideDiagnostics.push(`v3_policy_risk_basis_unsupported:${release.strategy.version}`);
+  }
+  const runtime = loadRuntimeAdmission(release, verifiedHash, riskPolicyUnsupported ? {} : options);
 
   const p = release.parameters;
-  const approved = release.production_admission === 'APPROVED_FOR_ACCOUNT';
+  const approved = !riskPolicyUnsupported && release.production_admission === 'APPROVED_FOR_ACCOUNT';
   const deconcMode = p.deconcentration_mode === 'BOTTOM_GRIND_25' ? 'BOTTOM_GRIND_25' : 'STANDARD';
   const ddRaw = p.drawdown_control_mode?.trim();
   const drawdownMode: ApprovedV3Policy['drawdown_control_mode'] =
@@ -1010,10 +1070,10 @@ export function loadApprovedV3Policy(options: { accountId?: string; asOf?: strin
     release,
     approved,
     strategy_id: release.strategy.id,
-    version: release.strategy.version.startsWith('v') ? release.strategy.version : `v${release.strategy.version}`,
+    version: policyVersion(release.strategy.version),
     content_hash: verifiedHash,
     override_diagnostics: overrideDiagnostics,
-    runtime_can_open: runtime.canOpen && !overrideBlocksNewBuys,
+    runtime_can_open: !riskPolicyUnsupported && runtime.canOpen && !overrideBlocksNewBuys,
     runtime_admission: runtime.state,
     bp1_pullback_enabled: p.bp1_pullback_status === 'ENABLED',
     bp2_breakout_enabled: p.bp2_breakout_status === 'ENABLED',

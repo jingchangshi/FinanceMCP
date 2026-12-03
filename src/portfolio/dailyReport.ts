@@ -2038,7 +2038,9 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
 
   const riskAnchorUnverified = engineOut?.router.risk_anchor_unverified === true;
   const riskMeasurementStart = readRiskRestartDate(portfolioDb, accountId);
-  const riskAnchorDetail = '历史高水位口径未核验；保留现有保护，不确认本日回撤或执行就绪。';
+  const riskAnchorDetail = engineOut?.router.risk_policy_unverified
+    ? '策略发布身份或高水位证据契约未核验；保留现有保护，不确认本日回撤或执行就绪。'
+    : '历史高水位口径未核验；保留现有保护，不确认本日回撤或执行就绪。';
   if (riskAnchorUnverified) {
     gateSatisfied = false;
     gateReasons.push({ code: 'risk_anchor_unverified', detail: riskAnchorDetail });
@@ -2345,7 +2347,7 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
             strategy_id: approvedPolicy.strategy_id,
             version: approvedPolicy.version,
             content_hash: approvedPolicy.content_hash,
-            production_admission: approvedPolicy.release.production_admission,
+            production_admission: router.risk_policy_unverified ? 'NOT_APPROVED' : approvedPolicy.release.production_admission,
             bp1_pullback_enabled: approvedPolicy.bp1_pullback_enabled,
             bp2_breakout_enabled: approvedPolicy.bp2_breakout_enabled,
             bp2_status: approvedPolicy.bp2_breakout_status,
@@ -2488,7 +2490,7 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
         router: {
           circuit_breaker_label_zh: riskLabel,
           ...(riskMeasurementStart && riskMeasurementStart <= asOf ? { risk_measurement_start_trade_date: riskMeasurementStart } : {}),
-          ...(approvedPolicy.version === 'v3.4.1' ? { risk_evidence_version: 1 as const } : {}),
+          ...(router.risk_evidence_version === 1 ? { risk_evidence_version: 1 as const } : {}),
           drawdown_control_mode: router.drawdown_control_mode,
           l2_trigger_drawdown_bps: router.l2_trigger_drawdown_bps,
           post_breaker_equity_bps: router.post_breaker_equity_bps,
@@ -2502,7 +2504,7 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
               locked_until_trade_date: router.locked_until_trade_date,
             } : {}),
           } : {
-            ...(approvedPolicy.version === 'v3.4.1' ? { risk_anchor_status: 'VERIFIED' as const } : {}),
+            ...(router.risk_evidence_version === 1 ? { risk_anchor_status: 'VERIFIED' as const } : {}),
             effective_regime: router.effective_regime,
             circuit_breaker_status: router.circuit_breaker_status,
             drawdown_control_stage: router.drawdown_control_stage,

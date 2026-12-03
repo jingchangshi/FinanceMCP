@@ -1,12 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, chmodSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, symlinkSync, chmodSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join, resolve, delimiter } from 'node:path';
+import { join, delimiter } from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const script = fileURLToPath(new URL('../deploy/ashare/backup-rotation.sh', import.meta.url));
+const cleanup = fileURLToPath(new URL('../deploy/ashare/cleanup-storage.py', import.meta.url));
+const labels = ['ashare', 'portfolio', 'oauth', 'research', 'validation'];
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'ashare backup '));
@@ -14,7 +17,8 @@ function fixture(t) {
   const state = join(root, 'state'), data = join(root, 'data'), privateDir = join(root, 'private');
   const backups = join(state, 'backups'), cwd = join(root, 'cwd');
   for (const dir of [backups, data, privateDir, cwd, join(data, 'research-validation')]) mkdirSync(dir, { recursive: true });
-  const env = { ...process.env, ASHARE_STATE_DIR: state, ASHARE_HOST_DATA_DIR: data, ASHARE_PRIVATE_HOST_DIR: privateDir, ASHARE_BACKUP_KEEP: '2' };
+  const env = { ...process.env, ASHARE_STATE_DIR: state, ASHARE_HOST_DATA_DIR: data, ASHARE_PRIVATE_HOST_DIR: privateDir,
+    ASHARE_BACKUP_KEEP: '2', ASHARE_CLEANUP_TMP_ROOT: cwd, ASHARE_OPS_LOCK: join(data, 'ops.lock'), ASHARE_OPS_LOCK_HELD: '0' };
   function run(...args) { return execFileSync(script, args, { cwd, env, encoding: 'utf8' }); }
   function db(path) { execFileSync('sqlite3', [path, 'CREATE TABLE sample(value TEXT); INSERT INTO sample VALUES (\'hello\');']); }
   return { root, backups, cwd, data, privateDir, env, run, db };
@@ -68,60 +72,83 @@ test('empty matches never rotate files in the working directory', t => {
   f.db(join(f.data, 'ashare.sqlite'));
   for (let i = 0; i < 5; i++) writeFileSync(join(f.cwd, `unrelated${i}`), `content${i}`);
   const output = f.run();
-  assert.match(output, /portfolio: no backups found/);
+  assert.match(output, /Backup removal candidates: 0/);
   for (let i = 0; i < 5; i++) assert.equal(readFileSync(join(f.cwd, `unrelated${i}`), 'utf8'), `content${i}`);
 });
 
-test('rotation preserves baseline, symlinks and restore checks; dry-run changes nothing', t => {
-  const f = fixture(t);
-  f.db(join(f.data, 'ashare.sqlite'));
-  for (let i = 0; i < 3; i++) {
-    const path = join(f.backups, `portfolio.old ${i}.sqlite`);
-    f.db(path);
-    utimesSync(path, 1000 + i, 1000 + i);
+function group(f, stamp, release = false) {
+  for (const label of labels) {
+    const name = `${label}.${stamp}.sqlite`;
+    f.db(join(f.backups, name));
+    if (!release) writeFileSync(join(f.backups, `${name}.ok`), '');
   }
-  const baseline = join(f.backups, 'ashare.pre-v1.0.sqlite');
-  const restore = join(f.backups, 'portfolio.restore-check.old.sqlite');
-  writeFileSync(baseline, 'baseline');
-  writeFileSync(restore, 'restore');
-  symlinkSync(resolve(f.backups, 'portfolio.old 0.sqlite'), join(f.backups, 'portfolio.link.sqlite'));
-  const before = readdirSync(f.backups);
-  assert.match(f.run('--dry-run'), /would delete:/);
-  assert.deepEqual(readdirSync(f.backups), before);
-  f.run();
-  const after = readdirSync(f.backups);
-  assert.ok(!after.includes('portfolio.old 0.sqlite'));
-  for (const name of ['portfolio.old 1.sqlite', 'portfolio.old 2.sqlite', 'portfolio.link.sqlite', 'portfolio.restore-check.old.sqlite', 'ashare.pre-v1.0.sqlite', 'ashare.latest.sqlite']) assert.ok(after.includes(name), name);
+  if (!release) return;
+  const market = join(f.backups, `ashare.${stamp}.sqlite`);
+  const sha = createHash('sha256').update(readFileSync(market)).digest('hex');
+  writeFileSync(join(f.backups, `rollback-${stamp}.env`),
+    `rollback_image_tag=finance-mcp-ashare:rollback-${stamp}\nold_container_image=sha256:${'a'.repeat(64)}\ndb_backup=${market}\ndb_sha256=${sha}\n`);
+  writeFileSync(join(f.backups, `private-config.${stamp}.env`), 'fixture');
+  writeFileSync(join(f.backups, `deploy-config.${stamp}.tar.gz`), 'fixture');
+}
+
+test('rotation retains separate complete groups, symlink targets and one-off snapshots', t => {
+  const f = fixture(t);
+  const releases = ['20240101T000001Z', '20240101T000002Z', '20240101T000003Z', '20240101T000004Z'];
+  for (const stamp of releases) group(f, stamp, true);
+  const weekly = ['20240102T000001Z', '20240102T000002Z', '20240102T000003Z', '20240102T000004Z'];
+  for (const stamp of weekly) group(f, stamp);
+  const independent = 'portfolio.20231201T000001Z.sqlite';
+  f.db(join(f.backups, independent));
+  symlinkSync(join(f.backups, `ashare.${weekly[0]}.sqlite`), join(f.backups, 'pinned.sqlite'));
+  for (const name of ['ashare.pre-v1.0.sqlite', 'portfolio.restore-check.old.sqlite']) writeFileSync(join(f.backups, name), 'leave');
+  const list = () => readdirSync(f.backups);
+  const before = list();
+  const args = [cleanup, '--scope', 'backups'];
+  assert.match(execFileSync('python3', args, { env: f.env, encoding: 'utf8' }), /Backup removal candidates: 2/);
+  assert.deepEqual(list(), before);
+  const bin = join(f.root, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'docker'), `#!/bin/sh\nprintf '%s\n' 'sha256:${'a'.repeat(64)}'\n`, { mode: 0o755 });
+  const env = { ...f.env, PATH: `${bin}${delimiter}${process.env.PATH}` };
+  const removed = execFileSync('python3', [...args, '--apply'], { env, encoding: 'utf8' });
+  assert.match(removed, /Backups removed: 2 complete groups/);
+  assert.deepEqual(list(), before.filter(name => !name.includes(releases[0]) && !name.includes(weekly[1])));
+  assert.match(execFileSync('python3', [...args, '--apply'], { env, encoding: 'utf8' }), /Backup removal candidates: 0/);
 });
 
-test('a corrupt backup is quarantined and cannot displace a good legacy backup', t => {
+test('bad retained copy or a busy lock stops deletion', t => {
   const f = fixture(t);
-  f.db(join(f.data, 'ashare.sqlite'));
-  // Two valid legacy backups (no .ok sidecar) and one corrupt file that is newer
-  // than both. Without verification the corrupt file would take the first KEEP
-  // slot and one good backup would be deleted.
-  for (let i = 0; i < 2; i++) {
-    const path = join(f.backups, `portfolio.old${i}.sqlite`);
-    f.db(path);
-    utimesSync(path, 1000 + i, 1000 + i);
-  }
-  const corrupt = join(f.backups, 'portfolio.bad.sqlite');
-  writeFileSync(corrupt, 'this is not a sqlite database');
-  utimesSync(corrupt, 2000, 2000);
+  for (const stamp of ['20240101T000001Z', '20240101T000002Z', '20240101T000003Z']) group(f, stamp);
+  writeFileSync(join(f.backups, 'portfolio.20240101T000003Z.sqlite'), 'not a database');
+  const before = readdirSync(f.backups);
+  const argv = [cleanup, '--scope', 'backups', '--apply'];
+  assert.notEqual(spawnSync('python3', argv, { env: f.env, encoding: 'utf8' }).status, 0);
+  const busy = spawnSync('flock', [f.env.ASHARE_OPS_LOCK, 'python3', ...argv], { env: f.env, encoding: 'utf8' });
+  assert.notEqual(busy.status, 0);
+  assert.match(busy.stderr, /BlockingIOError|Resource temporarily unavailable/);
+  assert.deepEqual(readdirSync(f.backups), before);
+});
 
-  const dry = f.run('--dry-run');
-  assert.match(dry, /would quarantine corrupt backup: .*portfolio\.bad\.sqlite/);
-  assert.ok(!dry.includes('would delete:'), 'a corrupt file must not consume a KEEP slot');
-  assert.ok(readFileSync(corrupt, 'utf8').includes('not a sqlite'), 'dry-run must not rename anything');
-
-  f.run();
-  assert.ok(!readdirSync(f.backups).includes('portfolio.bad.sqlite'), 'the corrupt file must leave the candidate set');
-  assert.ok(readdirSync(f.backups).includes('portfolio.bad.sqlite.corrupt'), 'the corrupt file must be quarantined');
-  for (let i = 0; i < 2; i++) {
-    const kept = join(f.backups, `portfolio.old${i}.sqlite`);
-    assert.ok(readdirSync(f.backups).includes(`portfolio.old${i}.sqlite`), `good backup ${kept} must not be displaced`);
-    assert.equal(execFileSync('sqlite3', [kept, 'SELECT value FROM sample;'], { encoding: 'utf8' }).trim(), 'hello');
+test('fixture cleanup honors source prefixes, age, live readers and symlinks', t => {
+  const f = fixture(t);
+  const old = join(f.cwd, 'ashare-v3-phase3-abcdef');
+  const active = join(f.cwd, 'ashare-v3-phase3-bcdefg');
+  const unknown = join(f.cwd, 'manual-audit-abcdef');
+  for (const dir of [old, active, unknown]) {
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'marker'), 'fixture');
   }
+  const orphanLink = join(f.cwd, 'ashare-v3-phase3-cdefgh');
+  symlinkSync(unknown, orphanLink);
+  // Use a future clock only for the isolated test; keep the reader open in /proc.
+  const code = `import runpy,sys,time,pathlib
+ns=runpy.run_path(sys.argv[1]); real=time.time
+with (pathlib.Path(sys.argv[2]) / 'ashare-v3-phase3-bcdefg' / 'marker').open():
+    time.time=lambda: real()+2*86400
+    ns['clean_fixtures'](pathlib.Path(sys.argv[2]), 24, True, False)
+`;
+  assert.match(execFileSync('python3', ['-c', code, cleanup, f.cwd], { env: f.env, encoding: 'utf8' }), /Fixtures removed: 1/);
+  assert.deepEqual(readdirSync(f.cwd).sort(), ['ashare-v3-phase3-bcdefg', 'ashare-v3-phase3-cdefgh', 'manual-audit-abcdef']);
 });
 
 test('dry-run combined with backup-only creates no backups and skips rotation', t => {

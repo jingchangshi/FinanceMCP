@@ -5,11 +5,9 @@
 #
 # The backup directory is ~/.local/share/ashare-v1/backups by default. Every
 # run takes an online (.backup) copy of ashare, portfolio, oauth, research
-# and validation databases, verifies integrity_check, then deletes all but
-# the newest KEEP (default 2) timestamped copies per database, always keeping
-# ashare.pre-v1.0.sqlite. upgrade.sh already backs up before a deploy; this
-# script is the independent, scheduled backup so a database damaged between
-# two deploys still has a recent restore point.
+# and validation databases, verifies integrity_check, then delegates retention
+# and stale test-fixture cleanup to cleanup-storage.py. Release rollback groups
+# are retained separately from weekly groups; independent snapshots are excluded.
 set -eu
 DRY=0; BACKUP_ONLY=0
 while [ $# -gt 0 ]; do
@@ -25,11 +23,17 @@ DATA_DIR="${ASHARE_HOST_DATA_DIR:-$HOME/.local/share/finance-mcp-ashare}"
 PRIVATE_DIR="${ASHARE_PRIVATE_HOST_DIR:-$HOME/.local/share/ashare-private}"
 KEEP="${ASHARE_BACKUP_KEEP:-2}"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-mkdir -p "$BACKUP_DIR"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ "$DRY" -eq 0 ]; then
+  . "$HERE/ops-lock.sh"
+  acquire_ashare_ops_lock || exit $?
+  mkdir -p "$BACKUP_DIR"
+fi
 umask 077
 
 say() { echo "[backup-rotation] $1"; }
-free_before="$(df --output=avail "$BACKUP_DIR" | tail -1 | tr -d ' ')K"
+usage_dir="$HOME"; [ ! -d "$STATE_DIR" ] || usage_dir="$STATE_DIR"
+free_before="$(df --output=avail "$usage_dir" | tail -1 | tr -d ' ')K"
 
 # A backup counts only after it exists and passes integrity_check. The target is
 # removed on any failure — including an interrupted sqlite3 — together with the
@@ -72,49 +76,12 @@ else
   done
 fi
 
-# --- 2. rotate ---
-# Only regular .sqlite files inside BACKUP_DIR; symlinks (ashare.latest.sqlite)
-# and the pre-V1.0 baseline are never deletion candidates.
-#
-# Every candidate is verified before it counts toward KEEP:
-#   - a new backup carries a .ok sidecar written only after integrity_check;
-#   - a legacy backup (no sidecar) is integrity-checked here, before it is counted;
-#   - a corrupt file is renamed to .corrupt and excluded, so it can neither be
-#     kept as a restore point nor displace a good one by occupying a KEEP slot.
-if [ "$BACKUP_ONLY" -eq 0 ]; then
-for label in ashare portfolio oauth research validation; do
-  # NUL-delimited records preserve spaces and newlines in backup paths.
-  mapfile -d '' -t files < <(
-    find "$BACKUP_DIR" -maxdepth 1 -type f -name "$label.*.sqlite" \
-      ! -name '*.restore-check.*' ! -name 'ashare.pre-v1.0.sqlite' \
-      -printf '%T@ %p\0' | sort -z -nr
-  )
-  if [ "${#files[@]}" -eq 0 ]; then
-    say "$label: no backups found"
-    continue
-  fi
-  i=0
-  for record in "${files[@]}"; do
-    f="${record#* }"
-    if [ ! -f "$f.ok" ] && ! verify_db "$f"; then
-      if [ "$DRY" -eq 1 ]; then say "would quarantine corrupt backup: $f ($(du -h "$f" | cut -f1))"
-      else
-        mv -f -- "$f" "$f.corrupt"
-        rm -f -- "$f.ok" "$f-journal" "$f-wal" "$f-shm"
-        say "quarantined corrupt backup: $f -> $f.corrupt"
-      fi
-      continue
-    fi
-    i=$((i + 1))
-    if [ "$i" -gt "$KEEP" ]; then
-      if [ "$DRY" -eq 1 ]; then say "would delete: $f ($(du -h "$f" | cut -f1))"
-      else rm -f -- "$f" "$f.ok" "$f-journal" "$f-wal" "$f-shm"; say "deleted: $f"; fi
-    fi
-  done
-done
-fi
-
+# --- 2. Rotate whole groups and remove stale project test fixtures. ---
 if [ "$BACKUP_ONLY" -eq 1 ]; then
   say "backup-only: rotation skipped"
+else
+  cleanup_args=(--keep-weekly "$KEEP" --tmp-root "${ASHARE_CLEANUP_TMP_ROOT:-/tmp}")
+  if [ "$DRY" -eq 0 ]; then cleanup_args+=(--apply); fi
+  python3 "$HERE/cleanup-storage.py" "${cleanup_args[@]}"
 fi
-say "free space: $free_before -> $(df --output=avail "$BACKUP_DIR" | tail -1 | tr -d ' ')K"
+say "free space: $free_before -> $(df --output=avail "$usage_dir" | tail -1 | tr -d ' ')K"

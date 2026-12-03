@@ -4,6 +4,7 @@ import { describeEventCoverage } from './accountEvidence.js';
 import { normalizeInstrumentCode, normalizeSecurityCode } from './instrument.js';
 import { readAccountCompleteness, settlementCalendarFromDb } from './ledger.js';
 import { readRiskRestartDate } from './riskRestart.js';
+import { isKnownV3RiskPolicyVersion, V3_POLICY_V3_4_1_HASH } from './v3Policy.js';
 
 function record(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -63,9 +64,19 @@ const shanghaiDateFormat = new Intl.DateTimeFormat('sv-SE', {
 export function briefNeedsRiskEvidenceRefresh(brief: Record<string, unknown>): boolean {
   const cockpit = record(brief.v3_cockpit);
   const router = record(cockpit?.router);
-  const signedV341 = record(cockpit?.policy_release)?.version === 'v3.4.1' || router?.policy_version === 'v3.4.1';
-  return signedV341 && (router?.risk_evidence_version !== 1
-    || (router.risk_anchor_status !== 'VERIFIED' && router.risk_anchor_status !== 'UNVERIFIED'));
+  const release = record(cockpit?.policy_release);
+  const releaseVersion = release?.version;
+  const routerVersion = router?.policy_version;
+  const versions = [releaseVersion, routerVersion].filter(version => version !== undefined);
+  // Some older caches have no identity fields at all. Do not turn an explicitly
+  // unknown or contradictory release label into that legacy compatibility path.
+  if (versions.some(version => typeof version !== 'string' || !isKnownV3RiskPolicyVersion(version))
+    || (releaseVersion !== undefined && routerVersion !== undefined && releaseVersion !== routerVersion)) return true;
+  const signedV341 = versions.includes('v3.4.1');
+  if (!signedV341) return release?.content_hash === V3_POLICY_V3_4_1_HASH || router?.risk_evidence_version !== undefined;
+  return (release?.content_hash !== undefined && release.content_hash !== V3_POLICY_V3_4_1_HASH)
+    || router?.risk_evidence_version !== 1
+    || (router.risk_anchor_status !== 'VERIFIED' && router.risk_anchor_status !== 'UNVERIFIED');
 }
 
 /** MCP presentation only: do not persist these fields or send them through prospective ingest. */

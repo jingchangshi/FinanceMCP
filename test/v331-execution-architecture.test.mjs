@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
+const V331_HASH = '29ad8fa8e2123df838f0c53630d77e9351dd60ee0ba8ac323e77480da2f9bb50';
 
 const dir = mkdtempSync(join(tmpdir(), 'ashare-v331-'));
 process.env.ASHARE_DATA_DIR = dir;
@@ -151,12 +152,11 @@ function makeRegime(asOf, regime = 'DEFENSIVE', style = 'BALANCED', extra = {}) 
 }
 
 function makeV331Policy(overrides = {}) {
-  const legacyPath = join(dir, 'v331-legacy-v320.json');
-  writeFileSync(legacyPath, JSON.stringify(V3_OFFENSIVE_POLICY_RELEASE_V3_2_0));
+  const signedPath = join(REPO_ROOT, 'submodules/TactiCore/research/ashare/releases/v3_offensive_policy_release_v3.3.1.json');
   const savedPath = process.env.ASHARE_V3_POLICY_RELEASE_PATH;
   const savedAllowed = process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES;
-  process.env.ASHARE_V3_POLICY_RELEASE_PATH = legacyPath;
-  process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = '05346a961e01f746055143e0bb5790caa9d6460aa579bb26c085cca20d77b55f';
+  process.env.ASHARE_V3_POLICY_RELEASE_PATH = signedPath;
+  process.env.ASHARE_V3_POLICY_RELEASE_ALLOWED_HASHES = V331_HASH;
   let base;
   try {
     base = loadApprovedV3Policy();
