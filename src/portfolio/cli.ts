@@ -22,7 +22,11 @@ import { defaultTradeDate, runResearchSummaryCommand } from './researchCli.js';
 import { listConfiguredAccounts, resolveAccountId, resolveAccountSnapshot, resolveAccountState } from './accounts.js';
 import { evaluateAccountStatus } from './decision.js';
 import { buildDailyReport } from './dailyReport.js';
-import { buildDailyBrief, DAILY_BRIEF_SCHEMA, dailyBriefPath, latestDailyBriefDate, readPriorDecisionSummary, writeDailyBrief } from './dailyBrief.js';
+import {
+  buildDailyBrief, DAILY_BRIEF_SCHEMA, dailyBriefPath, latestDailyBriefDate,
+  readDailyBrief, readPriorDecisionSummary, writeDailyBrief,
+} from './dailyBrief.js';
+import { describeBriefReadiness } from './briefReadiness.js';
 import { renderDailyReport } from './reportRenderer.js';
 import { screenEtfCandidates } from '../ashare/etfUniverse.js';
 import { buildLayeredScreen } from '../ashare/layeredScreen.js';
@@ -106,7 +110,11 @@ ${RISK_POLICY_USAGE}
   账本完整性声明（跨日重建的产品前提；不改变账本数据）：
   portfolio-completeness-set --account ID --as-of YYYYMMDD --recorded-by WHO --confirm [--db PATH]
         [--last-reconciled-at ISO] [--events-through YYYYMMDD] [--unreported-risk yes|no] [--note TEXT]
+        [--refresh-brief] [--market-db PATH] [--output PATH]
                                                        声明"用户已核对到哪个时点"；缺省按存在未上报交易风险处理
+  portfolio-confirm-no-trades --recorded-by WHO --confirm [--account ID] [--date YYYYMMDD]
+        [--db PATH] [--market-db PATH] [--output PATH] [--note TEXT] [--no-refresh-brief]
+                                                       一键确认"截至目标日无未上报新交易"并自动刷新日报简报缓存
   portfolio-completeness --account ID [--db PATH]      只读查看当前完整性声明
   portfolio-account-list [--db PATH]                   只读列出本部署配置的账户及默认解析结果（C1）
 
@@ -255,29 +263,38 @@ function loadSnapshot(db: DatabaseSync, id: string | undefined) {
  * 只有“最新缓存存在 + 市场库可读”时才重算；任何失败都不回滚已提交的 FVO，
  * 但必须在 CLI JSON 中显式披露 `daily_brief_refresh_error`，绝不静默吞掉。
  */
-function refreshLatestDailyBriefAfterFvoMutation(options: {
+function refreshDailyBriefCache(options: {
   portfolioDb: DatabaseSync;
   dbPath: string;
   accountId: string;
   marketDb: DatabaseSync | null;
-}): { refreshedDate: string | null; error: string | null } {
-  const latest = latestDailyBriefDate(options.dbPath);
-  if (!latest) return { refreshedDate: null, error: null };
-  if (!options.marketDb) return { refreshedDate: null, error: 'market_db_unavailable' };
+  targetDate?: string | null;
+  briefPath?: string;
+}): { refreshedDate: string | null; path: string | null; error: string | null; brief: Record<string, any> | null } {
+  const target = options.targetDate ?? latestDailyBriefDate(options.dbPath);
+  if (!target) return { refreshedDate: null, path: null, error: null, brief: null };
+  const targetPath = options.briefPath ?? dailyBriefPath(target, options.dbPath);
+  if (!options.marketDb) return { refreshedDate: null, path: targetPath, error: 'market_db_unavailable', brief: null };
   try {
     const resolved = resolveAccountSnapshot(options.portfolioDb, options.accountId, undefined);
+    const defaultPath = dailyBriefPath(target, options.dbPath);
+    const priorPaths = options.briefPath && defaultPath !== targetPath
+      ? [{ path: targetPath, tradeDate: target }, { path: defaultPath, tradeDate: target }]
+      : [{ path: targetPath, tradeDate: target }];
     const report = buildDailyReport({
       portfolioDb: options.portfolioDb,
       marketDb: options.marketDb,
       accountId: options.accountId,
-      asOfTradeDate: latest,
+      asOfTradeDate: target,
       snapshotId: resolved.snapshot_id,
-      priorDecisionSummary: readPriorDecisionSummary([{ path: dailyBriefPath(latest, options.dbPath), tradeDate: latest }], options.accountId),
+      priorDecisionSummary: readPriorDecisionSummary(priorPaths, options.accountId),
+      deferRiskState: () => {},
     });
-    writeDailyBrief(dailyBriefPath(latest, options.dbPath), buildDailyBrief(report));
-    return { refreshedDate: latest, error: null };
+    const brief = buildDailyBrief(report);
+    writeDailyBrief(targetPath, brief);
+    return { refreshedDate: target, path: targetPath, error: null, brief };
   } catch (err) {
-    return { refreshedDate: null, error: err instanceof Error ? err.message : String(err) };
+    return { refreshedDate: null, path: targetPath, error: err instanceof Error ? err.message : String(err), brief: null };
   }
 }
 
@@ -524,19 +541,110 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
     case 'portfolio-completeness-set': {
       const accountId = requireArg(h, 'account');
       if (!h.flag('confirm')) throw new Error('声明账本完整性需要显式 --confirm（该动作只能由用户本人执行）');
-      const db = openPortfolioDb(h.arg('db'));
+      const dbPath = h.arg('db') ?? portfolioDbPath();
+      const db = openPortfolioDb(dbPath);
       try {
+        const asOf = h.ymd(requireArg(h, 'as-of'), '--as-of');
         const unreportedRisk = (h.arg('unreported-risk') ?? 'yes').toLowerCase() !== 'no';
         const result = setAccountCompleteness(db, accountId, {
-          as_of: h.ymd(requireArg(h, 'as-of'), '--as-of'),
+          as_of: asOf,
           last_user_reconciled_at: h.arg('last-reconciled-at') ?? (unreportedRisk ? null : new Date().toISOString()),
           reported_events_through: h.arg('events-through') ? h.ymd(h.arg('events-through')!, '--events-through') : null,
           // --unreported-risk yes|no：缺省保守为「存在未上报交易风险」。
           unreported_trade_risk: unreportedRisk,
           note: h.arg('note') ?? '',
         }, { confirm: true, recordedBy: requireArg(h, 'recorded-by') });
-        h.print({ ...result, db: portfolioDbPath(), note: '完整性声明只描述"用户已核对到哪个时点"，不代表券商实时余额。' });
+        let dailyBriefRefresh: Record<string, unknown> | undefined;
+        if (h.flag('refresh-brief')) {
+          const market = openMarketCache(h.arg('market-db') ?? ashareDbPath());
+          try {
+            const targetDate = latestDailyBriefDate(dbPath) ?? asOf;
+            const refresh = refreshDailyBriefCache({
+              portfolioDb: db,
+              dbPath,
+              accountId,
+              marketDb: market,
+              targetDate,
+              briefPath: h.arg('output'),
+            });
+            dailyBriefRefresh = {
+              refreshed: refresh.error === null && refresh.refreshedDate !== null,
+              date: refresh.refreshedDate,
+              path: refresh.path,
+              error: refresh.error,
+            };
+          } finally {
+            market?.close();
+          }
+        }
+        h.print({
+          ...result,
+          ...(dailyBriefRefresh ? { daily_brief_refresh: dailyBriefRefresh } : {}),
+          db: portfolioDbPath(),
+          note: '完整性声明只描述"用户已核对到哪个时点"，不代表券商实时余额。',
+        });
       } finally {
+        db.close();
+      }
+      return true;
+    }
+    case 'portfolio-confirm-no-trades': {
+      if (!h.flag('confirm')) throw new Error('确认无新交易并声明账本完整性需要显式 --confirm（该动作只能由用户本人执行）');
+      const recordedBy = requireArg(h, 'recorded-by');
+      const dbPath = h.arg('db') ?? portfolioDbPath();
+      const db = openPortfolioDb(dbPath);
+      const market = openMarketCache(h.arg('market-db') ?? ashareDbPath());
+      try {
+        const account = resolveAccountId(db, h.arg('account'));
+        const resolved = resolveAccountSnapshot(db, account.account_id);
+        const targetDate = h.arg('date')
+          ? h.ymd(h.arg('date'), '--date')
+          : (latestDailyBriefDate(dbPath) ?? defaultTradeDate(market, resolved.snapshot));
+        const nowIso = new Date().toISOString();
+        const note = h.arg('note') ?? 'confirmed no new trades';
+        const result = setAccountCompleteness(db, account.account_id, {
+          as_of: targetDate,
+          reported_events_through: targetDate,
+          unreported_trade_risk: false,
+          last_user_reconciled_at: nowIso,
+          note,
+        }, { confirm: true, recordedBy });
+        const skipRefresh = h.flag('no-refresh-brief');
+        const outputPath = h.arg('output');
+        const refresh = skipRefresh
+          ? { refreshedDate: null, path: outputPath ?? dailyBriefPath(targetDate, dbPath), error: null, brief: null }
+          : refreshDailyBriefCache({
+              portfolioDb: db,
+              dbPath,
+              accountId: account.account_id,
+              marketDb: market,
+              targetDate,
+              briefPath: outputPath,
+            });
+        const effectiveBrief = refresh.brief ?? readDailyBrief(outputPath ?? dailyBriefPath(targetDate, dbPath));
+        const executionReadiness = describeBriefReadiness({
+          db,
+          market,
+          accountId: account.account_id,
+          tradeDate: targetDate,
+          brief: effectiveBrief,
+        });
+        h.print({
+          account_id: account.account_id,
+          date: targetDate,
+          completeness: result.completeness,
+          daily_brief_refresh: {
+            refreshed: !skipRefresh && refresh.error === null && refresh.refreshedDate !== null,
+            skipped: skipRefresh,
+            date: refresh.refreshedDate,
+            path: refresh.path,
+            error: refresh.error,
+          },
+          execution_readiness: executionReadiness,
+          db: dbPath,
+        });
+      } finally {
+        market?.close();
         db.close();
       }
       return true;
@@ -1040,7 +1148,7 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
           try {
             const refresh = h.flag('no-refresh-brief')
               ? { refreshedDate: null, error: null }
-              : refreshLatestDailyBriefAfterFvoMutation({
+              : refreshDailyBriefCache({
                   portfolioDb: db, dbPath, accountId: resolvedAcc, marketDb: market,
                 });
             h.print({
@@ -1075,7 +1183,7 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
           }, market);
           const refresh = h.flag('no-refresh-brief')
             ? { refreshedDate: null, error: null }
-            : refreshLatestDailyBriefAfterFvoMutation({
+            : refreshDailyBriefCache({
                 portfolioDb: db, dbPath, accountId: resolvedAcc, marketDb: market,
               });
           h.print({

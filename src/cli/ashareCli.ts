@@ -50,6 +50,8 @@ const USAGE = `用法: finance-ashare <command> [options]
   portfolio-strategy-admission <grant|pause|resume|revoke|status>  本地策略准入记录
   portfolio-strategy-feedback <import|list>                      本地策略反馈事件
   portfolio-news-evidence <import|list>                          本地可核验消息/公告证据
+  portfolio-confirm-no-trades --recorded-by WHO --confirm [--account ID] [--date YYYYMMDD]
+                                                                 一键确认无新交易并自动刷新日报简报缓存
   oauth-client-create --name NAME --redirect-uri URI[,URI...] [--auth-method client_secret_post|client_secret_basic|none] [--db PATH]
                                                                  创建 OAuth 2.1 客户端（供 Gemini/ChatGPT 自定义 MCP 连接）
   oauth-client-list [--db PATH]                                  列出已注册的 OAuth 客户端`;

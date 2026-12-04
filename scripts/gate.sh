@@ -72,7 +72,8 @@ node scripts/check-secrets.mjs --tracked
       test/v341-bond-funding-differential.test.mjs \
       test/v35-risk-capability-prototype.test.mjs \
       test/v35TechnicalOverlayConformance.test.mjs \
-      test/v341-e2e-bugfixes.test.mjs
+      test/v341-e2e-bugfixes.test.mjs \
+      test/v341-workflow-and-technicals.test.mjs
   else
     # The broad regression suite was authored against the archived v3.2.0
     # contract. v3.4.1-focused files explicitly clear or override these vars.

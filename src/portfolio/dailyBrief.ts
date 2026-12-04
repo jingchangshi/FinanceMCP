@@ -100,6 +100,7 @@ export function buildDailyBrief(report: any): Record<string, any> {
     concentration: report?.concentration ?? null,
     data_quality: report?.data_quality ?? null,
     ...(!legacyUnverified && isDecisionSummary(report?.decision_summary) ? { decision_summary: report.decision_summary } : {}),
+    ...(report?.technical_context ? { technical_context: report.technical_context } : {}),
   };
 }
 

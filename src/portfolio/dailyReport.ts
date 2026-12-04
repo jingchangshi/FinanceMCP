@@ -32,6 +32,10 @@ import {
   type RightSideInflectionWatch,
 } from '../ashare/marketRegime.js';
 import { CASH_RESERVOIR_LABEL_ZH, loadApprovedV3Policy } from './v3Policy.js';
+import {
+  buildInstrumentTechnicalContext,
+  type InstrumentTechnicalAdvisory,
+} from './technicalContext.js';
 
 /**
  * D1 收盘日报：先给“下一交易日最值得做的 0–3 个动作及理由”。
@@ -771,6 +775,8 @@ export interface DailyReportResult {
   disclaimer: string;
   /** V3 进取型低频攻防驾驶舱（仅注入确定性业务字段，不改变 report[0]==='schema'）。 */
   v3_cockpit?: V3CockpitSummary;
+  /** 只读辅助技术面背景（在动作引擎与 report_id 之后计算，不影响任何 V3.4.1 决策）。 */
+  technical_context?: InstrumentTechnicalAdvisory;
 }
 
 // ---------------------------------------------------------------- 小工具
@@ -2769,6 +2775,14 @@ export function buildDailyReport(input: DailyReportInput): DailyReportResult {
     ],
     disclaimer: DAILY_REPORT_DISCLAIMER,
     ...(v3Cockpit ? { v3_cockpit: v3Cockpit } : {}),
+    technical_context: buildInstrumentTechnicalContext(
+      marketDb ?? null,
+      [
+        ...holdings.map(h => h.ts_code),
+        ...executionActions.flatMap(a => a.legs.map(l => l.ts_code)),
+      ],
+      asOf,
+    ),
   };
   const aligned = engineOut?.align_summary;
   const marketReport = report.data_quality.market_report;
