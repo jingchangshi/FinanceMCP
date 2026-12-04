@@ -256,6 +256,24 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
     };
   }
 
+  if (sessionPhase === 'POST_CLOSE') {
+    const nextTradeDay = cal.isOpen === true && opts.marketDb
+      ? ((opts.marketDb.prepare('SELECT MIN(cal_date) AS d FROM trade_cal WHERE cal_date > ? AND is_open = 1').get(clock.date_ymd) as { d?: string } | undefined)?.d ?? null)
+      : cal.nextTradeDay;
+    return {
+      schema: MIDDAY_CHECK_SCHEMA,
+      status: 'POST_CLOSE',
+      read_only: true,
+      shanghai_date: clock.date_ymd,
+      shanghai_time: clock.iso_shanghai,
+      is_trade_day: cal.isOpen,
+      session_phase: 'POST_CLOSE',
+      next_trade_day: nextTradeDay,
+      planned_actions_check: [],
+      message_zh: `今日（${clock.date_ymd}）A 股已收盘（${clock.time_hms} >= 15:01），盘中执行核对窗口已关闭，请等待盘后数据落库后运行盘后决策工具。`,
+    };
+  }
+
   const account = resolveAccountId(opts.portfolioDb, opts.accountId);
   const resolved = resolveAccountSnapshot(opts.portfolioDb, account.account_id);
   const state = resolveAccountState(opts.portfolioDb, account.account_id, clock.date_ymd, resolved.snapshot_id);
@@ -502,7 +520,7 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
   const blockedByAccountEvidence = brief?.v3_cockpit?.router?.risk_evidence_version === 1 && executionReadiness.state === 'BLOCKED';
   const brokerUnverified = brief?.v3_cockpit?.router?.risk_evidence_version === 1 && readiness.state === 'BROKER_UNVERIFIED';
   const rightSideHintZh = rightSideWatch && briefAllowsExecution && heldQuotesComplete && anchorQuotesComplete
-    && !blockedByCurrentRiskBasis && !blockedByAccountEvidence && !brokerUnverified
+    && !blockedByCurrentRiskBasis && !blockedByAccountEvidence
     ? rightSideInflectionWatchHintZh(rightSideWatch as any, { middayCoherentThrust: anchorThrust.triggered })
     : null;
   const liveReferenceDrawdownPct = useWorkHwmComparison ? liveWorkHwmDrawdownPct : liveHwmDrawdownPct;
@@ -579,6 +597,18 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
         : !anchorQuotesComplete ? 'ANCHOR_QUOTES_INCOMPLETE'
         : !actionQuotesComplete ? 'ACTION_QUOTES_INCOMPLETE'
         : null;
+      // 券商可用资金未核验（BROKER_UNVERIFIED）只阻断“直接下单许可”，
+      // 不得静默吞掉盘中防追高、溢价红灯或推力反转等实时风控监测。
+      const monitoringBlockedCheck = !briefAllowsExecution ? 'BRIEF_NOT_ACTIONABLE'
+        : blockedByCurrentRiskBasis ? 'RISK_ANCHOR_UNVERIFIED'
+        : blockedByAccountEvidence ? 'ACCOUNT_EVIDENCE_BLOCKED'
+        : !briefExecutable ? 'LEG_NOT_EXECUTABLE'
+        : !actionExecutable ? 'ACTION_NOT_EXECUTABLE'
+        : !q ? 'QUOTE_MISSING'
+        : !heldQuotesComplete ? 'ACCOUNT_QUOTES_INCOMPLETE'
+        : !anchorQuotesComplete ? 'ANCHOR_QUOTES_INCOMPLETE'
+        : !actionQuotesComplete ? 'ACTION_QUOTES_INCOMPLETE'
+        : null;
       const refPrice = Number.isFinite(leg?.price_milli) ? roundTo(Number(leg.price_milli) / 1000, 4) : null;
       const livePrice = q?.close ?? null;
       const gapFromRefPct = pctDiff(livePrice, refPrice);
@@ -595,7 +625,7 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
         || (nav?.lag_trade_days !== null && nav?.lag_trade_days !== undefined && nav.lag_trade_days > buyThresholds.max_nav_lag_trade_days),
       );
 
-      const buyEval = blockedCheck === null && side === 'BUY'
+      const buyEval = monitoringBlockedCheck === null && side === 'BUY'
         ? evaluateBuyExecutionGuard({
             livePriceCny: livePrice,
             refPriceCny: refPrice,
@@ -608,7 +638,7 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
       let sellPreCloseCny: number | null = null;
       let sellInstrumentPctChg: number | null = null;
       let sellInstrumentCounterattackOk = false;
-      const sellEval = blockedCheck === null && side === 'SELL' && guard?.sell
+      const sellEval = monitoringBlockedCheck === null && side === 'SELL' && guard?.sell
         ? (() => {
             const eod = readEodRefMetrics(opts.marketDb, tsCode, clock.date_ymd, false);
             sellMa20Cny = eod.ma20_cny;
@@ -628,7 +658,8 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
           })()
         : null;
 
-      const executionCheck = blockedCheck ?? buyEval?.status ?? sellEval?.status ?? 'SELL_CHECK_ORDER';
+      const monitoringCheck = monitoringBlockedCheck ?? buyEval?.status ?? sellEval?.status ?? 'SELL_CHECK_ORDER';
+      const executionCheck = blockedCheck ?? monitoringCheck;
 
       return {
         side,
@@ -648,8 +679,16 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
         live_premium_pct: livePremiumPct,
         premium_blocked: isEtf ? premiumBlocked : false,
         brief_executable: briefExecutable,
-        execution_check: executionCheck,
+        execution_check: executionCheck as string,
+        monitoring_check: monitoringCheck as string,
+        execution_blocked_by: brokerUnverified ? 'BROKER_UNVERIFIED' as const : null,
         execution_guard: guard ?? null,
+        ...(side === 'BUY'
+          ? {
+              deferred_by_sell_legs: [] as string[],
+              defer_reason_zh: null as string | null,
+            }
+          : {}),
         ...(side === 'SELL'
           ? {
               ma20_cny: sellMa20Cny,
@@ -677,6 +716,33 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
       legs,
     };
   });
+
+  // B-02：若日报内任一融资/减仓 SELL 腿触发盘中推力反转暂停，依赖卖出的 WITHIN_BUY_ZONE 买入腿同步顺延。
+  const suspendedExecutionSellCodes = plannedActionsCheck
+    .flatMap(act => act.legs.filter(l => l.side === 'SELL' && l.execution_check === 'SUSPEND_SELL_ON_THRUST_REVERSAL').map(l => l.ts_code));
+  const suspendedMonitoringSellCodes = plannedActionsCheck
+    .flatMap(act => act.legs.filter(l => l.side === 'SELL' && l.monitoring_check === 'SUSPEND_SELL_ON_THRUST_REVERSAL').map(l => l.ts_code));
+  if (suspendedExecutionSellCodes.length > 0 || suspendedMonitoringSellCodes.length > 0) {
+    const uniqueExecCodes = [...new Set(suspendedExecutionSellCodes)];
+    const uniqueMonCodes = [...new Set(suspendedMonitoringSellCodes)];
+    for (const act of plannedActionsCheck) {
+      for (const leg of act.legs) {
+        if (leg.side !== 'BUY') continue;
+        if (uniqueExecCodes.length > 0 && leg.execution_check === 'WITHIN_BUY_ZONE') {
+          leg.execution_check = 'DEFER_BUY_PENDING_SELL_EXECUTION';
+          leg.deferred_by_sell_legs = uniqueExecCodes;
+          leg.defer_reason_zh = `因卖出腿 ${uniqueExecCodes.join('、')} 触发盘中推力反转暂停，依赖买入腿同步顺延至卖出确认后再执行。`;
+        }
+        if (uniqueMonCodes.length > 0 && leg.monitoring_check === 'WITHIN_BUY_ZONE') {
+          leg.monitoring_check = 'DEFER_BUY_PENDING_SELL_EXECUTION';
+          if (!leg.deferred_by_sell_legs?.length) leg.deferred_by_sell_legs = uniqueMonCodes;
+          if (!leg.defer_reason_zh) {
+            leg.defer_reason_zh = `因卖出腿 ${uniqueMonCodes.join('、')} 触发盘中推力反转暂停，依赖买入腿同步顺延至卖出确认后再执行。`;
+          }
+        }
+      }
+    }
+  }
 
   // 4. 持仓午间防线巡检
   const pendingTranche = deconcTranches.find(t => t.status === 'PENDING' || t.status === 'TRIGGERED') ?? null;
@@ -751,6 +817,7 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
       etf_live_premium_pct: nav ? pctDiff(livePrice, nav.unit_nav) : null,
       deconcentration_levels: deconcLevels,
       intraday_flags: flags,
+      execution_blocked_by: brokerUnverified ? 'BROKER_UNVERIFIED' as const : null,
     };
   });
 
@@ -848,32 +915,36 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
         : `接近/触及第一级 ${l1TriggerPct}% 警戒线`;
     checklist.push(`⚠️ 实时${useWorkHwmComparison ? '工作高水位' : '动态高水位'}回撤 ${liveReferenceDrawdownPct}%（${stageText}），暂勿新开个股仓位。`);
   }
+  const brokerTagZh = brokerUnverified ? '（仅盘中监控提示，执行门控：BROKER_UNVERIFIED）' : '';
   for (const act of plannedActionsCheck) {
     for (const leg of act.legs) {
-      if (leg.execution_check === 'SKIP_CHASE_ABOVE_2PCT') {
-        checklist.push(`🚫 昨夜计划买入 ${leg.ts_code}（${leg.name}）实时高开/涨幅达 +${leg.gap_from_ref_pct}%（超过 +${leg.execution_guard?.buy?.max_ref_gap_pct ?? 2}% 阈值），按纪律放弃追高。`);
-      } else if (leg.execution_check === 'BLOCKED_ETF_PREMIUM_OR_STALE_NAV') {
-        checklist.push(`🚫 计划买入 ${leg.ts_code} 触发溢价/净值滞后红灯（溢价 ${leg.live_premium_pct ?? '未知'}%，滞后 ${leg.nav_lag_trade_days ?? '未知'} 日；上限 +${leg.execution_guard?.buy?.max_etf_premium_pct ?? 2.5}% / ${leg.execution_guard?.buy?.max_nav_lag_trade_days ?? 3} 日），严禁买入。`);
-      } else if (leg.execution_check === 'SUSPEND_SELL_ON_THRUST_REVERSAL') {
-        checklist.push(`⏸️ 防御性卖出 ${leg.ts_code}（${leg.name}）触发盘中推力反转暂停：${leg.suspend_reason_zh}`);
+      const checkForAlert = leg.monitoring_check ?? leg.execution_check;
+      if (checkForAlert === 'SKIP_CHASE_ABOVE_2PCT') {
+        checklist.push(`🚫 昨夜计划买入 ${leg.ts_code}（${leg.name}）实时高开/涨幅达 +${leg.gap_from_ref_pct}%（超过 +${leg.execution_guard?.buy?.max_ref_gap_pct ?? 2}% 阈值），按纪律放弃追高${brokerTagZh}。`);
+      } else if (checkForAlert === 'BLOCKED_ETF_PREMIUM_OR_STALE_NAV') {
+        checklist.push(`🚫 计划买入 ${leg.ts_code} 触发溢价/净值滞后红灯（溢价 ${leg.live_premium_pct ?? '未知'}%，滞后 ${leg.nav_lag_trade_days ?? '未知'} 日；上限 +${leg.execution_guard?.buy?.max_etf_premium_pct ?? 2.5}% / ${leg.execution_guard?.buy?.max_nav_lag_trade_days ?? 3} 日），严禁买入${brokerTagZh}。`);
+      } else if (checkForAlert === 'SUSPEND_SELL_ON_THRUST_REVERSAL') {
+        checklist.push(`⏸️ 防御性卖出 ${leg.ts_code}（${leg.name}）触发盘中推力反转暂停：${leg.suspend_reason_zh}${brokerTagZh}`);
+      } else if (checkForAlert === 'DEFER_BUY_PENDING_SELL_EXECUTION') {
+        checklist.push(`⏸️ 计划买入 ${leg.ts_code}（${leg.name}）因卖出腿 ${(leg.deferred_by_sell_legs ?? []).join('、')} 暂缓而同步顺延${brokerTagZh}。`);
       }
     }
   }
-  // 单标的有效报价仍保留在 holdings_check；账户估值不完整时不生成持仓操作提示。
-  for (const h of heldQuotesComplete && !blockedByCurrentRiskBasis && !blockedByAccountEvidence && !brokerUnverified ? holdingsCheck : []) {
+  // 单标的有效报价仍保留在 holdings_check；账户估值不完整或证据阻塞时不生成持仓操作提示（BROKER_UNVERIFIED 仍提示盘中风控警报）。
+  for (const h of heldQuotesComplete && !blockedByCurrentRiskBasis && !blockedByAccountEvidence ? holdingsCheck : []) {
     if (h.intraday_flags.includes('STOP_BREACHED_INTRADAY_WATCH_CLOSE')) {
-      checklist.push(`🔎 持仓 ${h.ts_code} 盘中跌破 -8% 硬止损参考位（¥${h.hard_stop_cny}），若 14:45–15:00 未收回按规则执行止损/次日离场。`);
+      checklist.push(`🔎 持仓 ${h.ts_code} 盘中跌破 -8% 硬止损参考位（¥${h.hard_stop_cny}），若 14:45–15:00 未收回按规则执行止损/次日离场${brokerTagZh}。`);
     }
     if (h.intraday_flags.includes('BELOW_MA20_WATCH_CLOSE')) {
-      checklist.push(`🔎 持仓个股 ${h.ts_code} 盘中低于 MA20（¥${h.ma20_cny}），以 14:50 收盘确认是否有效跌破，不建议 13:00 盲目市价情绪化割肉。`);
+      checklist.push(`🔎 持仓个股 ${h.ts_code} 盘中低于 MA20（¥${h.ma20_cny}），以 14:50 收盘确认是否有效跌破，不建议 13:00 盲目市价情绪化割肉${brokerTagZh}。`);
     }
     if (h.intraday_flags.includes('DEEP_BELOW_SUPPORT_FLOOR')) {
-      checklist.push(`⚠️ ${h.ts_code} 盘中深穿 0.780 箱体下方 4% 防守线（<= ¥${h.deconcentration_levels?.deep_break_cny}），尾盘若仍处于该位下方按降浓预案执行减仓。`);
+      checklist.push(`⚠️ ${h.ts_code} 盘中深穿 0.780 箱体下方 4% 防守线（<= ¥${h.deconcentration_levels?.deep_break_cny}），尾盘若仍处于该位下方按降浓预案执行减仓${brokerTagZh}。`);
     } else if (h.intraday_flags.includes('BELOW_SUPPORT_FLOOR_WATCH_CLOSE')) {
-      checklist.push(`🔎 ${h.ts_code} 盘中位于箱体防守位 ¥${h.deconcentration_levels?.support_floor_cny} 下方，留意 14:45 能否收回（当前第 ${h.deconcentration_levels?.next_tranche?.tranche_no ?? '-'} 批 ${h.deconcentration_levels?.next_tranche?.planned_shares ?? '-'} 份）。`);
+      checklist.push(`🔎 ${h.ts_code} 盘中位于箱体防守位 ¥${h.deconcentration_levels?.support_floor_cny} 下方，留意 14:45 能否收回（当前第 ${h.deconcentration_levels?.next_tranche?.tranche_no ?? '-'} 批 ${h.deconcentration_levels?.next_tranche?.planned_shares ?? '-'} 份）${brokerTagZh}。`);
     }
     if (h.intraday_flags.includes('ABOVE_REBOUND_8PCT_TARGET')) {
-      checklist.push(`🎯 ${h.ts_code} 实时价格 ¥${h.live_price_cny} 已触及反弹 +8% 兑现参考位（¥${h.deconcentration_levels?.rebound_8pct_target_cny}），可评估分批高抛降浓。`);
+      checklist.push(`🎯 ${h.ts_code} 实时价格 ¥${h.live_price_cny} 已触及反弹 +8% 兑现参考位（¥${h.deconcentration_levels?.rebound_8pct_target_cny}），可评估分批高抛降浓${brokerTagZh}。`);
     }
   }
   if (!checklist.length) {

@@ -64,14 +64,15 @@ node scripts/check-secrets.mjs --tracked
       test/v3-policy-admission.test.mjs \
       test/v331-execution-architecture.test.mjs \
       test/v340-data-fvo-pit.test.mjs \
-      test/v3-hwm-cashflow.test.mjs \
-      test/v3-report-actions.test.mjs \
       test/decision-summary-acceptance.test.mjs \
       test/decision-summary-arithmetic.test.mjs \
-      test/plan-projection.test.mjs \
-      test/midday-check.test.mjs \
       test/private-daily-account-consistency.test.mjs \
-      test/quality-core-v2-age.test.mjs
+      test/quality-core-v2-age.test.mjs \
+      test/v341-signed-baseline-differential.test.mjs \
+      test/v341-bond-funding-differential.test.mjs \
+      test/v35-risk-capability-prototype.test.mjs \
+      test/v35TechnicalOverlayConformance.test.mjs \
+      test/v341-e2e-bugfixes.test.mjs
   else
     # The broad regression suite was authored against the archived v3.2.0
     # contract. v3.4.1-focused files explicitly clear or override these vars.

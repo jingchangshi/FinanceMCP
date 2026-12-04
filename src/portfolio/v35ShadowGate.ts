@@ -97,7 +97,7 @@ export function evaluateV35ShadowGate(input: V35ShadowGateInput): V35ShadowGateR
     return unchanged(input.technical_regime === null ? 'TECHNICAL_EVIDENCE_MISSING' : 'BUY_GATE_NOT_TRIGGERED');
   }
 
-  const codes = input.reason_codes.flatMap(code => code.split('+')).map(code => code.trim());
+  const codes = input.reason_codes.flatMap(code => code.split('+')).map(code => code.trim()).filter(Boolean);
   if (input.crash_override === true || input.l2_locked === true || input.p0_reduce_applied === true
     || codes.some(code => code.startsWith('P0_') || code === 'P1_HARD_STOP_8PCT')) {
     return { ...unchanged('MANDATORY_PROTECTION'), outcome: 'BYPASS' };

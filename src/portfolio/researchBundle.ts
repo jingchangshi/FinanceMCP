@@ -21,7 +21,7 @@ import { classifyRecord } from './forwardReview.js';
 import { loadFeeContext, feeRulesFor, type FeeEvidence } from './fees.js';
 import { resolveInstrument } from './instrument.js';
 import { loadValidationSummary } from '../ashare/validation.js';
-import { evaluateAccountStatus, type AccountStatusEvaluation } from './decision.js';
+import { evaluateAccountStatus, isDeclarationRecordedLate, type AccountStatusEvaluation } from './decision.js';
 import { realAccountGate, readAccountCompleteness, type AccountCompleteness } from './ledger.js';
 import {
   EVIDENCE_MODEL_SCHEMA, registerEvidence, summarizeEvidenceState, fromChatgptEvidence,
@@ -61,6 +61,7 @@ export interface AccountVerificationState {
   account_id: string;
   as_of: string;
   identity_status: 'REAL_ACCOUNT_VERIFIED' | 'REAL_ACCOUNT_PENDING';
+  recorded_late?: boolean;
   /** 汇总门控：全部八项 VERIFIED 才是 VERIFIED。 */
   summary_status: 'VERIFIED' | 'DEGRADED' | 'UNAVAILABLE';
   dimensions: {
@@ -115,6 +116,7 @@ export function buildAccountVerification(input: {
   snapshot: AccountStatusEvaluation | null;
   completeness: AccountCompleteness | null;
   feeRules: any;
+  generatedAt?: string | Date | null;
 }): AccountVerificationState {
   const identity = realAccountGate(input.db, input.accountId);
   const evaluation = input.snapshot;
@@ -172,24 +174,32 @@ export function buildAccountVerification(input: {
         : dim('UNKNOWN', null, '费用档案不可得，费用口径未知'))
     : dim('UNKNOWN', null, '未按目标日加载费用档案，费用核验未知');
 
+  const recordedLate = evaluation?.recorded_late
+    ?? isDeclarationRecordedLate(input.completeness, input.asOf, input.generatedAt);
+
   const unreportedRisk = input.completeness === null
     ? dim('UNCONFIRMED_RISK', null, '缺少覆盖目标日的完整性声明，按存在未上报交易风险处理')
     : (evaluation?.unreported_trade_risk ?? true)
       ? dim('UNCONFIRMED_RISK', input.completeness.as_of,
         `完整性声明存在但风险未清：声明 as_of=${input.completeness.as_of}，已录入至 ${input.completeness.reported_events_through ?? '未声明'}`)
-      : dim('VERIFIED', input.completeness.reported_events_through,
-        `用户声明无未上报交易（已录入至 ${input.completeness.reported_events_through}）`);
+      : recordedLate
+        ? dim('UNCONFIRMED_RISK', input.completeness.updated_at ?? input.completeness.reported_events_through,
+          `完整性声明系事后补录（DECLARATION_RECORDED_LATE，updated_at=${input.completeness.updated_at} 晚于目标日/生成时点 ${input.asOf}）：不阻塞执行计划，但不得用于净值绩效核验`)
+        : dim('VERIFIED', input.completeness.reported_events_through,
+          `用户声明无未上报交易（已录入至 ${input.completeness.reported_events_through}）`);
 
   const navEligible = identity.verified && (evaluation?.reconciliation?.ok ?? false) && !(evaluation?.unreported_trade_risk ?? true)
-    && input.completeness !== null;
+    && input.completeness !== null && !recordedLate;
   const navPerformanceEligible = navEligible
     ? dim('VERIFIED', input.completeness?.as_of ?? null,
       '账本已确认、对账一致、无未上报交易风险：净值序列可用于正式绩效分析')
     : dim(identity.verified && (evaluation?.reconciliation?.ok ?? false) ? 'UNCONFIRMED_RISK' : 'UNVERIFIED',
       identity.confirmed_at,
-      identity.verified
-        ? '账本尚未完成最终对账或仍存在未上报交易风险：净值只作参考，不作正式绩效'
-        : '账户未确认为真实账户：净值不得用于正式绩效分析');
+      recordedLate
+        ? `完整性声明系事后补录（DECLARATION_RECORDED_LATE，updated_at=${input.completeness?.updated_at ?? '未知'}）：净值只作参考，不作正式绩效`
+        : identity.verified
+          ? '账本尚未完成最终对账或仍存在未上报交易风险：净值只作参考，不作正式绩效'
+          : '账户未确认为真实账户：净值不得用于正式绩效分析');
 
   const dimensions = {
     account_identity: accountIdentity,
@@ -210,6 +220,7 @@ export function buildAccountVerification(input: {
     account_id: input.accountId,
     as_of: input.asOf,
     identity_status: identity.verified ? 'REAL_ACCOUNT_VERIFIED' : 'REAL_ACCOUNT_PENDING',
+    recorded_late: recordedLate,
     summary_status: summary,
     dimensions,
     narrative: '',
@@ -505,14 +516,14 @@ export function buildInvestmentResearchBundle(input: ResearchBundleInput): any {
         is_current: (snapshot.snapshot as any).is_current,
         positions: snapshot.snapshot.positions.map((p: any) => ({ ts_code: p.ts_code, quantity: p.quantity, ref_price_milli: p.ref_price_milli })),
         totals: { cash_cents: snapshot.snapshot.totals.cash_cents, securities_mv_cents: snapshot.snapshot.totals.securities_mv_cents },
-      }, account.account_id, asOf);
+      }, account.account_id, asOf, { generatedAt });
     } catch (error: any) {
       gaps.push({ module: 'account_verification', reason: String(error?.message ?? error), affected: ['account_verification'] });
     }
     const feeRow = (feeSummary ?? []).find((row: any) => row && typeof row === 'object' && 'values' in row) ?? null;
     verification = safe('account_verification', () => buildAccountVerification({
       db: input.portfolioDb, accountId: account.account_id, asOf, snapshot: evaluation,
-      completeness, feeRules: feeRow ? feeRow.values : null,
+      completeness, feeRules: feeRow ? feeRow.values : null, generatedAt,
     }));
   } else if (asOf) {
     gaps.push({ module: 'account_verification', reason: 'account_snapshot_unavailable', affected: ['account_verification'] });

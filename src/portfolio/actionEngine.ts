@@ -614,6 +614,8 @@ interface PendingRiskSell {
   triggers: string[];
   invalidation_conditions: string[];
   risk_impact: string[];
+  stage_fees_cents: number;
+  stage_net_cents: number;
 }
 
 interface RegimeStylePoint {
@@ -1085,6 +1087,8 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
     trigger: string;
     invalidation: string;
     riskImpact: string;
+    feesCents: number;
+    netCents: number;
   }) => {
     if (opts.shares < 100) return;
     soldCodesToday.add(opts.tsCode);
@@ -1112,6 +1116,8 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
         triggers: [opts.trigger],
         invalidation_conditions: [opts.invalidation],
         risk_impact: [opts.riskImpact],
+        stage_fees_cents: opts.feesCents,
+        stage_net_cents: opts.netCents,
       });
       return;
     }
@@ -1122,6 +1128,8 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
     if (priorityRank(opts.priority) < priorityRank(existing.highest_priority)) {
       existing.highest_priority = opts.priority;
     }
+    existing.stage_fees_cents += opts.feesCents;
+    existing.stage_net_cents += opts.netCents;
     if (!existing.titles.includes(opts.title)) existing.titles.push(opts.title);
     if (!existing.reasons.includes(opts.reason)) existing.reasons.push(opts.reason);
     if (!existing.counter_evidence.includes(opts.counterEvidence)) existing.counter_evidence.push(opts.counterEvidence);
@@ -1192,6 +1200,8 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
             trigger: `次日开盘竞价或盘中限价卖出 ${h.ts_code}`,
             invalidation: '当日盘后账户回撤修复至风控警戒线之上',
             riskImpact: `压降风险权益至 ${capPct.toFixed(0)}% 上限以内，绝不被单日平滑换手上限截断`,
+            feesCents: fees.total_cents,
+            netCents,
           });
         };
 
@@ -1526,6 +1536,8 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
           trigger: `下一交易日按市价/限价清仓全部可卖 ${remSellable} 股/份`,
           invalidation: '交易前标的已停牌',
           riskImpact: '切断单笔下行尾部亏损或兑现移动止盈，释放可用资金',
+          feesCents: fees.total_cents,
+          netCents,
         });
       } else {
         actions.push({
@@ -1655,6 +1667,8 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
           trigger: `次日开盘或盘中分笔限价卖出 ${sellShares} 份 159558.SZ`,
           invalidation: '成交并在账本录入卖出事件后自动更新',
           riskImpact: `有序维持 159558.SZ 约 ${keepPctLabel}% 核心底仓并锁盈降本`,
+          feesCents: fees.total_cents,
+          netCents,
         });
       } else {
         actions.push({
@@ -1971,6 +1985,8 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
             trigger: `次日开盘或盘中限价卖出 ${h.ts_code}`,
             invalidation: '市场档位切换或持仓变动导致目标差额消失',
             riskImpact: '消除非目标或超配暴露，维持目标组合权重一致',
+            feesCents: fees.total_cents,
+            netCents,
           });
         };
 
@@ -2054,6 +2070,7 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
       const grossCents = roundCent(totalShares * priceCents);
       const fees = calculateFees(grossCents, 'sell', rules);
       const netCents = grossCents - fees.total_cents;
+      workingCashCents += netCents - entry.stage_net_cents;
       const actionCode = entry.p0_code ?? entry.p1_code ?? entry.p2_code ?? entry.p3_code ?? `P3-REGIME-ALIGN-SELL-${entry.ts_code}`;
       const mergedTitle = entry.titles.length === 1
         ? entry.titles[0]
@@ -2147,7 +2164,18 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
     let stockFeesPaidCents = 0;
     let sectorBuysAdded = 0;
     let fundingActionIndex = -1;
-    let fundingSellRevert: { code: string; shares: number; netCents: number } | null = null;
+    const fundingSellRecords: Array<{
+      code: string;
+      name: string | null;
+      shares: number;
+      priceMilli: number;
+      grossCents: number;
+      feesCents: number;
+      netCents: number;
+      quoteDate: string | null;
+      freshQuoteMilli: number;
+      rules: ReturnType<typeof feeFor>;
+    }> = [];
 
     // 1) 计算 P3-BUY 候选队列（仅在非 L2 锁定、准入允许且风险权益仍有额度时）
     const chassisSlots = [...targetPortfolio.slots.values()]
@@ -2195,13 +2223,13 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
         && router.effective_regime !== 'DEFENSIVE'
         && router.effective_regime !== 'ICE_10'
         && router.sub_strategies.s_stock_swing === 'ACTIVE'
-        && stockSwingCandidates.length > 0
+        && screenedStockCandidates.length > 0
       ) {
         let intentOpenCount = input.holdings.filter(
           h => !isEtfCode(h.ts_code) && (workingQty.get(h.ts_code) ?? h.quantity) > 0,
         ).length;
         let intentGapCents = pioneerGapRemainingCents;
-        for (const cand of stockSwingCandidates) {
+        for (const cand of screenedStockCandidates) {
           if (intentOpenCount >= policy.stock_max_positions || intentRoomCents < minStockOrderCents) break;
           if (soldCodesToday.has(cand.ts_code) || (workingQty.get(cand.ts_code) ?? 0) > 0) continue;
           if (!(cand.entry_ref_price_milli > 0) || !(cand.hard_stop_price_milli > 0)) continue;
@@ -2281,35 +2309,39 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
       const intendedBuyNetCents = stockIntentNetCents + sectorIntentNetCents + etfIntentNetCents;
       const availableCashForBuysCents = Math.max(0, workingCashCents - cashBufferCents);
       const fundingShortfallCents = Math.max(0, intendedBuyNetCents - availableCashForBuysCents);
-      const fundSellCode = [...reservoirCodes].reverse().find(c => {
-        if (soldCodesToday.has(c)) return false;
-        const qty = workingQty.get(c) ?? 0;
-        const sellable = Math.floor((workingSellable.get(c) ?? 0) / 100) * 100;
-        return qty >= 100 && sellable >= 100 && quoteOfBond(c).priceMilli > 0;
-      });
-      if (fundingShortfallCents > 0 && fundSellCode && intendedBuyNetCents > 0) {
-        const { row: sellRow, holding: sellHolding, freshQuoteMilli: sellFreshMilli, priceMilli: sellPriceMilli, quoteDate: sellQuoteDate } = quoteOfBond(fundSellCode);
-        const sellBondQty = workingQty.get(fundSellCode) ?? 0;
-        const bondHeldNow = totalReservoirHeldCents() ?? 0;
-        const defensiveExcessCents = defensiveAssetsNow === null
+      if (fundingShortfallCents > 0 && intendedBuyNetCents > 0) {
+        let remainingShortfallCents = fundingShortfallCents;
+        let remainingDefensiveExcessCents = defensiveAssetsNow === null
           ? 0
           : Math.max(0, defensiveAssetsNow - targetDefensiveCents);
-        const sellMaxGrossCents = Math.min(roundCent(sellBondQty * (sellPriceMilli / 10)), bondHeldNow, defensiveExcessCents);
-        const priceCents = sellPriceMilli / 10;
-        const sellableQty = Math.floor((workingSellable.get(fundSellCode) ?? 0) / 100) * 100;
-        const maxShares = Math.min(
-          sellableQty,
-          Math.floor((sellMaxGrossCents / priceCents) / 100) * 100,
-          sellBondQty,
-        );
-        if (maxShares >= 100) {
+        let sawUnderMinThreshold = false;
+        for (const fundSellCode of [...reservoirCodes].reverse()) {
+          if (remainingShortfallCents <= 0 || remainingDefensiveExcessCents <= 0) break;
+          if (soldCodesToday.has(fundSellCode)) continue;
+          const { row: sellRow, holding: sellHolding, freshQuoteMilli: sellFreshMilli, priceMilli: sellPriceMilli, quoteDate: sellQuoteDate } = quoteOfBond(fundSellCode);
+          const sellBondQty = workingQty.get(fundSellCode) ?? 0;
+          const sellableQty = Math.floor((workingSellable.get(fundSellCode) ?? 0) / 100) * 100;
+          if (sellBondQty < 100 || sellableQty < 100 || !(sellPriceMilli > 0)) continue;
+          const bondHeldNow = totalReservoirHeldCents() ?? 0;
+          const sellMaxGrossCents = Math.min(
+            roundCent(sellBondQty * (sellPriceMilli / 10)),
+            bondHeldNow,
+            remainingDefensiveExcessCents,
+          );
+          const priceCents = sellPriceMilli / 10;
+          const maxShares = Math.min(
+            sellableQty,
+            Math.floor((sellMaxGrossCents / priceCents) / 100) * 100,
+            sellBondQty,
+          );
+          if (maxShares < 100) continue;
           const rules = feeFor(fundSellCode, 'ETF');
           let chosen: { shares: number; gross: number; fees: number; net: number } | null = null;
-          const estimateShares = Math.ceil(fundingShortfallCents / (priceCents * 100)) * 100;
+          const estimateShares = Math.ceil(remainingShortfallCents / (priceCents * 100)) * 100;
           for (let shares = Math.max(100, Math.min(maxShares, estimateShares)); shares <= maxShares; shares += 100) {
             const gross = roundCent(shares * priceCents);
             const fees = calculateFees(gross, 'sell', rules).total_cents;
-            if (gross - fees >= fundingShortfallCents) {
+            if (gross - fees >= remainingShortfallCents) {
               chosen = { shares, gross, fees, net: gross - fees };
               break;
             }
@@ -2318,7 +2350,6 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
             const gross = roundCent(maxShares * priceCents);
             const fees = calculateFees(gross, 'sell', rules).total_cents;
             chosen = { shares: maxShares, gross, fees, net: gross - fees };
-            blockers.push('防御蓄水池可卖超额不足以覆盖全部买入净缺口，本次按上限卖出，买入随剩余现金缩量。');
           }
           if (chosen.gross >= 500_000) {
             if (sellFreshMilli <= 0) {
@@ -2327,44 +2358,64 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
             workingQty.set(fundSellCode, sellBondQty - chosen.shares);
             workingSellable.set(fundSellCode, Math.max(0, (workingSellable.get(fundSellCode) ?? 0) - chosen.shares));
             workingCashCents += chosen.net;
-            fundingSellRevert = { code: fundSellCode, shares: chosen.shares, netCents: chosen.net };
+            remainingShortfallCents = Math.max(0, remainingShortfallCents - chosen.net);
+            remainingDefensiveExcessCents = Math.max(0, remainingDefensiveExcessCents - chosen.gross);
             soldCodesToday.add(fundSellCode);
             etfFeesEstimated = etfFeesEstimated || Boolean(rules.fee_model?.estimated);
-            fundingActionIndex = actions.length;
-            actions.push({
-              priority: 'P3',
-              code: 'P3-BOND-RESERVOIR-FUNDING',
-              kind: 'ROTATE',
-              rank: actions.length + 1,
-              title: '卖出超额国债基金为买入腿融资',
-              reasons: [
-                '防守转进攻：卖出超出防御目标的国债基金，为本次已形成且满足风控上限的风险权益买入提供资金；该卖出腿先于所有依赖买入执行。',
-              ],
-              counter_evidence: ['若次日权益低开，融资买入部分承担短期波动；剩余国债与现金仍覆盖防御目标。'],
-              legs: [{
-                side: 'SELL',
-                ts_code: fundSellCode,
-                name: sellHolding?.name ?? sellRow?.name ?? null,
-                quantity: chosen.shares,
-                lot_size: 100,
-                lots: chosen.shares / 100,
-                price_milli: sellPriceMilli,
-                gross_cents: chosen.gross,
-                fees_cents: chosen.fees,
-                net_cents: chosen.net,
-                quote_trade_date: sellQuoteDate,
-                executable: true,
-                reason: 'P3_DEFENSIVE_RESERVOIR_FUNDING',
-              }],
-              fees_cents: chosen.fees,
-              fees_estimated: Boolean(rules.fee_model?.estimated),
-              triggers: [`先卖出 ${chosen.shares} 份 ${fundSellCode}（参考价 ${(sellPriceMilli / 1000).toFixed(3)} 元），再执行后续买入腿`],
-              invalidation_conditions: ['国债基金当日无可用报价时不下单'],
-              risk_impact: ['只变现防御目标以上的超额国债，防御底线不变'],
+            fundingSellRecords.push({
+              code: fundSellCode,
+              name: sellHolding?.name ?? sellRow?.name ?? null,
+              shares: chosen.shares,
+              priceMilli: sellPriceMilli,
+              grossCents: chosen.gross,
+              feesCents: chosen.fees,
+              netCents: chosen.net,
+              quoteDate: sellQuoteDate,
+              freshQuoteMilli: sellFreshMilli,
+              rules,
             });
           } else {
-            blockers.push('国债基金融资卖出低于最低毛额门槛（最低佣金摊薄不经济），本次不融资，买入按现有现金缩量。');
+            sawUnderMinThreshold = true;
           }
+        }
+        if (fundingSellRecords.length > 0) {
+          if (remainingShortfallCents > 0) {
+            blockers.push('防御蓄水池可卖超额不足以覆盖全部买入净缺口，本次按上限卖出，买入随剩余现金缩量。');
+          }
+          fundingActionIndex = actions.length;
+          actions.push({
+            priority: 'P3',
+            code: 'P3-BOND-RESERVOIR-FUNDING',
+            kind: 'ROTATE',
+            rank: actions.length + 1,
+            title: '卖出超额国债基金为买入腿融资',
+            reasons: [
+              '防守转进攻：卖出超出防御目标的国债基金，为本次已形成且满足风控上限的风险权益买入提供资金；该卖出腿先于所有依赖买入执行。',
+            ],
+            counter_evidence: ['若次日权益低开，融资买入部分承担短期波动；剩余国债与现金仍覆盖防御目标。'],
+            legs: fundingSellRecords.map(rec => ({
+              side: 'SELL',
+              ts_code: rec.code,
+              name: rec.name,
+              quantity: rec.shares,
+              lot_size: 100,
+              lots: rec.shares / 100,
+              price_milli: rec.priceMilli,
+              gross_cents: rec.grossCents,
+              fees_cents: rec.feesCents,
+              net_cents: rec.netCents,
+              quote_trade_date: rec.quoteDate,
+              executable: rec.freshQuoteMilli > 0,
+              reason: 'P3_DEFENSIVE_RESERVOIR_FUNDING',
+            })),
+            fees_cents: fundingSellRecords.reduce((sum, rec) => sum + rec.feesCents, 0),
+            fees_estimated: etfFeesEstimated,
+            triggers: fundingSellRecords.map(rec => `先卖出 ${rec.shares} 份 ${rec.code}（参考价 ${(rec.priceMilli / 1000).toFixed(3)} 元），再执行后续买入腿`),
+            invalidation_conditions: ['国债基金当日无可用报价时不下单'],
+            risk_impact: ['只变现防御目标以上的超额国债，防御底线不变'],
+          });
+        } else if (sawUnderMinThreshold) {
+          blockers.push('国债基金融资卖出低于最低毛额门槛（最低佣金摊薄不经济），本次不融资，买入按现有现金缩量。');
         }
       }
 
@@ -2650,16 +2701,83 @@ export function runActionEngine(input: RunActionEngineInput): V3ActionEngineOutp
       }
       }
 
-      if (fundingActionIndex >= 0 && stockBuysAdded === 0 && sectorBuysAdded === 0 && !etfLegs.some(leg => leg.side === 'BUY')) {
-        actions.splice(fundingActionIndex, 1);
-        if (fundingSellRevert) {
-          workingQty.set(fundingSellRevert.code, (workingQty.get(fundingSellRevert.code) ?? 0) + fundingSellRevert.shares);
-          workingSellable.set(fundingSellRevert.code, (workingSellable.get(fundingSellRevert.code) ?? 0) + fundingSellRevert.shares);
-          workingCashCents -= fundingSellRevert.netCents;
-          soldCodesToday.delete(fundingSellRevert.code);
-          fundingSellRevert = null;
+      if (fundingActionIndex >= 0) {
+        const hasAnyBuys = stockBuysAdded > 0 || sectorBuysAdded > 0 || etfLegs.some(leg => leg.side === 'BUY');
+        if (!hasAnyBuys) {
+          actions.splice(fundingActionIndex, 1);
+          for (const rec of fundingSellRecords) {
+            workingQty.set(rec.code, (workingQty.get(rec.code) ?? 0) + rec.shares);
+            workingSellable.set(rec.code, (workingSellable.get(rec.code) ?? 0) + rec.shares);
+            workingCashCents -= rec.netCents;
+            soldCodesToday.delete(rec.code);
+          }
+          fundingSellRecords.length = 0;
+          blockers.push('本次未形成任何可执行的买入腿，已取消国债基金融资卖出。');
+        } else {
+          // 实际买入落地后若部分买腿被跳过，按剩余可用现金（保留 cashBufferCents + 不足一手余量）回缩融资卖债手数。
+          let excessCashCents = workingCashCents - cashBufferCents;
+          for (let i = fundingSellRecords.length - 1; i >= 0 && excessCashCents > 0; i--) {
+            const rec = fundingSellRecords[i];
+            if (rec.netCents <= excessCashCents) {
+              workingQty.set(rec.code, (workingQty.get(rec.code) ?? 0) + rec.shares);
+              workingSellable.set(rec.code, (workingSellable.get(rec.code) ?? 0) + rec.shares);
+              workingCashCents -= rec.netCents;
+              excessCashCents -= rec.netCents;
+              soldCodesToday.delete(rec.code);
+              fundingSellRecords.splice(i, 1);
+              continue;
+            }
+            const priceCents = rec.priceMilli / 10;
+            const minKeepShares = Math.max(100, Math.ceil(500_000 / priceCents / 100) * 100);
+            let resized: { shares: number; gross: number; fees: number; net: number } | null = null;
+            for (let shares = minKeepShares; shares < rec.shares; shares += 100) {
+              const gross = roundCent(shares * priceCents);
+              const fees = calculateFees(gross, 'sell', rec.rules).total_cents;
+              const net = gross - fees;
+              if (rec.netCents - net <= excessCashCents) {
+                resized = { shares, gross, fees, net };
+                break;
+              }
+            }
+            if (resized) {
+              const shareDelta = rec.shares - resized.shares;
+              const netDelta = rec.netCents - resized.net;
+              workingQty.set(rec.code, (workingQty.get(rec.code) ?? 0) + shareDelta);
+              workingSellable.set(rec.code, (workingSellable.get(rec.code) ?? 0) + shareDelta);
+              workingCashCents -= netDelta;
+              excessCashCents -= netDelta;
+              rec.shares = resized.shares;
+              rec.grossCents = resized.gross;
+              rec.feesCents = resized.fees;
+              rec.netCents = resized.net;
+            }
+          }
+          if (fundingSellRecords.length === 0) {
+            actions.splice(fundingActionIndex, 1);
+            blockers.push('实际形成买入腿可用现有现金覆盖，已取消国债基金融资卖出。');
+          } else {
+            const fundingAction = actions[fundingActionIndex];
+            fundingAction.legs = fundingSellRecords.map(rec => ({
+              side: 'SELL',
+              ts_code: rec.code,
+              name: rec.name,
+              quantity: rec.shares,
+              lot_size: 100,
+              lots: rec.shares / 100,
+              price_milli: rec.priceMilli,
+              gross_cents: rec.grossCents,
+              fees_cents: rec.feesCents,
+              net_cents: rec.netCents,
+              quote_trade_date: rec.quoteDate,
+              executable: rec.freshQuoteMilli > 0,
+              reason: 'P3_DEFENSIVE_RESERVOIR_FUNDING',
+            }));
+            fundingAction.fees_cents = fundingSellRecords.reduce((sum, rec) => sum + rec.feesCents, 0);
+            fundingAction.triggers = fundingSellRecords.map(
+              rec => `先卖出 ${rec.shares} 份 ${rec.code}（参考价 ${(rec.priceMilli / 1000).toFixed(3)} 元），再执行后续买入腿`,
+            );
+          }
         }
-        blockers.push('本次未形成任何可执行的买入腿，已取消国债基金融资卖出。');
       }
 
       if (etfLegs.length > 0) {

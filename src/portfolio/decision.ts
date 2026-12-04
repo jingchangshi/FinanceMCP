@@ -430,6 +430,7 @@ export type DecisionReasonCode =
   | 'account_reconciliation_mismatch'
   | 'unreported_trade_risk'
   | 'unreported_trade_lag_warning'
+  | 'DECLARATION_RECORDED_LATE'
   | 'as_of_not_trading_day'
   | 'risk_budget_exceeded'
   | 'stock_not_cached'
@@ -670,6 +671,8 @@ export interface EffectiveDeclarationDisposition {
   unreported_trade_risk: boolean;
   /** 原始风险来源；无风险时为 null。 */
   risk_basis: DeclarationRiskBasis | null;
+  /** 完整性声明是否事后补录（updated_at 晚于目标日或生成截断时间）。 */
+  recorded_late: boolean;
   /** 有效执行门控：true 时任何交易腿（含 HOLD 附带的减仓对照腿）都不得 executable。 */
   blocks_execution: boolean;
   /** 可执行依据：同日已存当前快照 / 账本重建 / 不成立。 */
@@ -686,6 +689,8 @@ export interface DeclarationFacts {
   completeness: AccountCompleteness | null;
   /** 与 evaluateAccountStatus 的保守推导一致：缺失/滞后/显式承认都为 true。 */
   unreported_trade_risk: boolean;
+  /** 声明记录时间是否晚于目标交易日或报告生成截断时间。 */
+  recorded_late?: boolean;
   /** 账本门控已确认 REAL_ACCOUNT_VERIFIED。 */
   account_verified: boolean;
   /** 传入快照就是账户库中已存储的当前快照（同日路径）。 */
@@ -696,12 +701,44 @@ export interface DeclarationFacts {
   replay_ok: boolean;
 }
 
+function completenessTimestampMs(value: unknown): number | null {
+  if (typeof value !== 'string' || !/T.*(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+const completenessShanghaiDateFormat = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+});
+
+/**
+ * 判定完整性声明是否为事后补录（与 briefReadiness.ts 同源）：
+ * `updated_at` 严格晚于生成截断时间 `generatedAt`，或按上海日期晚于目标交易日 `asOf`。
+ */
+export function isDeclarationRecordedLate(
+  completeness: AccountCompleteness | null | undefined,
+  asOf: string | null | undefined,
+  generatedAt?: string | Date | null,
+): boolean {
+  if (!completeness) return false;
+  const recordedMs = completenessTimestampMs(completeness.updated_at);
+  const recordedDay = recordedMs === null ? null : completenessShanghaiDateFormat.format(recordedMs).replaceAll('-', '');
+  if (recordedMs === null || recordedDay === null) return false;
+  const generatedMs = generatedAt instanceof Date
+    ? (Number.isFinite(generatedAt.getTime()) ? generatedAt.getTime() : null)
+    : completenessTimestampMs(generatedAt);
+  if (generatedMs !== null && recordedMs > generatedMs) return true;
+  if (typeof asOf === 'string' && /^\d{8}$/.test(asOf) && recordedDay > asOf) return true;
+  return false;
+}
+
 /**
  * 把「原始未上报交易风险」与「是否阻塞执行」拆开：
  * 声明缺失/滞后只在可执行依据成立时降为警告；显式承认风险永远阻塞。
  */
 export function effectiveDeclarationDisposition(facts: DeclarationFacts): EffectiveDeclarationDisposition {
   const raw = facts.unreported_trade_risk;
+  const recordedLate = Boolean(facts.recorded_late);
   const riskBasis: DeclarationRiskBasis | null = !raw
     ? null
     : facts.completeness === null
@@ -746,9 +783,16 @@ export function effectiveDeclarationDisposition(facts: DeclarationFacts): Effect
         : '尚未声明账本完整性（reported_events_through 缺失），按可能存在未上报成交披露；请核对并补录后再依赖委托份数。',
     });
   }
+  if (recordedLate) {
+    warnings.push({
+      code: 'DECLARATION_RECORDED_LATE',
+      detail: `完整性声明记录时间（${facts.completeness?.updated_at ?? '未知'}）晚于目标交易日或报告生成时点（${facts.as_of}）：不阻塞执行计划，但不得用于净值绩效核验。`,
+    });
+  }
   return {
     unreported_trade_risk: raw,
     risk_basis: riskBasis,
+    recorded_late: recordedLate,
     blocks_execution: blocks,
     execution_basis: basis,
     reason,
@@ -757,7 +801,9 @@ export function effectiveDeclarationDisposition(facts: DeclarationFacts): Effect
       ? '完整性状态阻塞执行：显式风险声明始终阻塞；声明缺失/滞后仅在账户可执行依据不成立时阻塞。'
       : raw
         ? '完整性状态不阻塞执行：原始风险仍保留披露，可执行依据成立（真实账户 + 已存储快照/基线 + 成功重放）。'
-        : '完整性声明覆盖决策日且用户声明无未上报交易风险。',
+        : recordedLate
+          ? '完整性声明覆盖决策日但属事后补录（DECLARATION_RECORDED_LATE）：不阻塞执行，净值绩效保持未核验。'
+          : '完整性声明覆盖决策日且用户声明无未上报交易风险。',
   };
 }
 
@@ -821,6 +867,8 @@ export interface AccountStatusEvaluation {
   completeness_as_of: string | null;
   /** 是否存在未上报交易风险（原始披露：声明缺失时默认 true）。 */
   unreported_trade_risk: boolean;
+  /** 完整性声明记录时间是否晚于目标交易日或生成截断时间（DECLARATION_RECORDED_LATE）。 */
+  recorded_late: boolean;
   /** 真实性门控是否已确认（与 gate 区分：缺少基线时 gate 会降为 PENDING）。 */
   account_verified: boolean;
   /** 传入快照即账户库中已存储的当前快照（同日可执行路径）。 */
@@ -855,7 +903,7 @@ export function evaluateAccountStatus(
   snapshot: AccountSnapshotLike,
   accountId: string,
   asOf: string,
-  options: { calendar?: SettlementCalendar } = {},
+  options: { calendar?: SettlementCalendar; generatedAt?: string | Date | null } = {},
 ): AccountStatusEvaluation {
   const reasons: Reason[] = [];
   const warnings: Reason[] = [];
@@ -1027,10 +1075,12 @@ export function evaluateAccountStatus(
   }
 
   // 完整性声明的有效处置：原始风险披露与执行阻塞位分离（decision/report/scenario 同源）。
+  const recordedLate = isDeclarationRecordedLate(completeness, asOf, options.generatedAt);
   const declaration = effectiveDeclarationDisposition({
     as_of: asOf,
     completeness,
     unreported_trade_risk: unreportedRisk,
+    recorded_late: recordedLate,
     account_verified: accountVerified,
     same_day_snapshot_stored: sameDaySnapshotStored,
     reconstruction_stored: reconstructionStored,
@@ -1074,6 +1124,7 @@ export function evaluateAccountStatus(
     last_user_reconciled_at: completeness?.last_user_reconciled_at ?? null,
     completeness_as_of: completeness?.as_of ?? null,
     unreported_trade_risk: unreportedRisk,
+    recorded_late: recordedLate,
     account_verified: accountVerified,
     same_day_snapshot_stored: sameDaySnapshotStored,
     reconstruction_stored: reconstructionStored,

@@ -181,7 +181,7 @@ function legAmounts(output) {
 }
 
 // Only persist the engine's risk anchor, not a plan/fill. The next pass gets the exact same inputs.
-function riskReplay(build, scenario) {
+function riskReplay(build, scenario, { includeSellLegs = false } = {}) {
   return withFixture(build, (db, market, reopen) => {
     const { closeMilli, deposit, wealthCents = 0, refCostMilli } = scenario;
     const positions = closeMilli === undefined ? [] : [holding(PEAK, 10_000, refCostMilli)];
@@ -218,7 +218,7 @@ function riskReplay(build, scenario) {
     const sellLeg = output => output.actions.flatMap(action => action.legs).find(leg => leg.side === 'SELL');
     return {
       first: risk(first), repeat: risk(repeat), firstLegs: legAmounts(first), repeatLegs: legAmounts(repeat),
-      firstSell: sellLeg(first) ?? null, repeatSell: sellLeg(repeat) ?? null,
+      ...(includeSellLegs ? { firstSell: sellLeg(first) ?? null, repeatSell: sellLeg(repeat) ?? null } : {}),
       storedWorkPeakCents: stored.work_hwm_nav_cents, storedWorkPeakDate: stored.work_hwm_date,
       persistedStatus: final.circuit_breaker_status, persistedLock: final.locked_until_trade_date,
     };
@@ -308,26 +308,26 @@ test('current signed V3.4.1 baseline: synthetic HWM and projection receipts', as
   assertFixedProjection(gold);
 });
 
-test('current intraday guard: gradual P0 sell may pause, hard L2 cannot (policy review probe)', async t => {
+test('current intraday guard: neither gradual P0 sell nor hard L2 may pause intraday', async t => {
   const build = await loadBuild(REPO_ROOT);
   // The price is below its prior peak but above cost, so the gradual leg is not
   // masked by a simultaneous hard stop. The anchors/quotes below are synthetic.
-  const gradual = riskReplay(build, { closeMilli: 9000, deposit: 0, refCostMilli: 8000 }).firstSell;
-  const breaker = riskReplay(build, { ...SCENARIOS.priceLossControl, refCostMilli: 7500 }).firstSell;
+  const gradual = riskReplay(build, { closeMilli: 9000, deposit: 0, refCostMilli: 8000 }, { includeSellLegs: true }).firstSell;
+  const breaker = riskReplay(build, { ...SCENARIOS.priceLossControl, refCostMilli: 7500 }, { includeSellLegs: true }).firstSell;
   assert.match(gradual.reason, /P0_DRAWDOWN_GRADUAL_CAP/);
   assert.match(breaker.reason, /P0_CIRCUIT_BREAKER_LOCK/);
+  assert.equal(build.executionGuardForLeg(gradual), null);
+  assert.equal(build.executionGuardForLeg(breaker), null);
   const strong = [{ ts_code: '000300.SH', pct_chg: 2.2, midday_volume_pace_ratio: 1.4 }];
   const weak = [{ ...strong[0], pct_chg: 0.5 }];
   const check = (leg, anchors) => build.evaluateSuspendSellGuard({
     livePriceCny: 10.50, ma20Cny: 10, openCny: 10.05, preCloseCny: 10, instrumentPctChg: 5,
     anchors, guard: build.executionGuardForLeg(leg)?.sell ?? null,
   });
-  const paused = check(gradual, strong);
-  assert.equal(paused.status, 'SUSPEND_SELL_ON_THRUST_REVERSAL');
-  assert.match(paused.instruction_zh, /14:45–15:00/);
+  assert.equal(check(gradual, strong).status, 'SELL_CHECK_ORDER');
   assert.equal(check(gradual, weak).status, 'SELL_CHECK_ORDER');
   assert.equal(check(breaker, strong).status, 'SELL_CHECK_ORDER');
-  t.diagnostic('The same coherent thrust pauses a generated gradual-P0 leg, not a hard-L2 leg. This tests current guard advice only; no orders or fills, and no ruling on whether the signed cap permits the timing.');
+  t.diagnostic('The same coherent thrust does not pause either a generated gradual-P0 leg or a hard-L2 leg.');
 });
 
 test('current close and intraday withhold HWM for masked or unsupported releases', async () => {

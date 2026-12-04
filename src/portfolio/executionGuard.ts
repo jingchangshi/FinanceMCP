@@ -121,18 +121,17 @@ export const INSTRUMENT_TREND_EXIT_SELL_REASON_CODES: readonly string[] = Object
 
 /** 组合预算/非目标收敛类：源于静态仓位上限或非目标清退，而非标的自身破位。 */
 export const PORTFOLIO_THRUST_HOLD_SELL_REASON_CODES: readonly string[] = Object.freeze([
-  'P0_DRAWDOWN_GRADUAL_CAP',
   'P3_REGIME_ALIGN_TRIM_OVERWEIGHT',
   'P3_REGIME_ALIGN_CLEAR_NON_TARGET',
 ]);
 
 /**
- * 纪律优先卖出原因码：硬止损与 L2 熔断清零永不因盘中反抽暂停。
+ * 纪律优先卖出原因码：任何 P0 回撤/熔断压降与硬止损永不因盘中反抽暂停。
  * 合并腿只要包含任一此类原因码，整条腿都不得套用暂停护栏。
  */
 export function isDisciplineOnlySellReasonCode(reasonCode: string): boolean {
   return DISCIPLINE_HARD_LINE_SELL_REASON_CODES.includes(reasonCode)
-    || reasonCode.startsWith('P0_CIRCUIT_BREAKER');
+    || reasonCode.startsWith('P0_');
 }
 
 /**

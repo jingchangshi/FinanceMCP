@@ -1,5 +1,4 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { V3_ACTIVE_RELEASE_CONTENT_HASH } from '../contracts/generated/v3ActiveBundle.js';
 import { evaluateMarketRegime } from '../ashare/marketRegime.js';
 import { resolveResearchDate } from '../ashare/researchDate.js';
 import { readSnapshot, valueCents } from './account.js';
@@ -9,7 +8,7 @@ import { resolveInstrument } from './instrument.js';
 import { loadServerQuote } from './quotes.js';
 import { investableNavCents } from './riskValuation.js';
 import { evaluateStrategyRouter, persistRiskAnchor, readRiskAnchor } from './strategyRouter.js';
-import { loadApprovedV3Policy } from './v3Policy.js';
+import { loadApprovedV3Policy, resolveV3RiskBasisPolicy, V3_POLICY_V3_4_1_HASH } from './v3Policy.js';
 
 function riskRestartKey(accountId: string): string {
   return `v341_prospective_risk_restart:${accountId}`;
@@ -40,7 +39,9 @@ export function restartProspectiveRisk(options: {
       throw new Error('只能从交易日历确认的最近已收盘交易日建立前瞻基线');
     }
     const policy = loadApprovedV3Policy({ accountId, asOf: tradeDate });
-    if (policy.version !== 'v3.4.1' || policy.content_hash !== V3_ACTIVE_RELEASE_CONTENT_HASH) throw new Error('签发 V3.4.1 策略版本不匹配');
+    if (policy.version !== 'v3.4.1' || policy.content_hash !== V3_POLICY_V3_4_1_HASH || resolveV3RiskBasisPolicy(policy) !== 'PROVENANCE_V1') {
+      throw new Error('签发 V3.4.1 策略版本不匹配');
+    }
     const old = readRiskAnchor(db, accountId);
     const prior = db.prepare('SELECT value FROM account_meta WHERE key = ?').get(archiveKey) as { value: string } | undefined;
     if (prior) {

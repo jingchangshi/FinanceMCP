@@ -452,11 +452,28 @@ function suspendSellQuotes({ hs300Pct }) {
   return quotes;
 }
 
-test('防御性卖出腿在双锚放量推力反转且收复 20 日线时暂停（SUSPEND_SELL_ON_THRUST_REVERSAL）', async t => {
+test('P0_DRAWDOWN_GRADUAL_CAP 盘中永不暂停，P3_REGIME_ALIGN_CLEAR_NON_TARGET 在双锚放量推力反转且收复 20 日线时暂停', async t => {
   const { marketDb, portfolioDb, briefDir } = setupFixture(t);
-  writeSuspendSellBrief(briefDir, 'P0_DRAWDOWN_GRADUAL_CAP');
   const nowMs = Date.parse('2026-11-26T03:45:00Z');
 
+  // P0 渐进回撤压降属于纪律红线：即使强推力且收复 MA20 也绝不暂停。
+  writeSuspendSellBrief(briefDir, 'P0_DRAWDOWN_GRADUAL_CAP');
+  const p0Strong = await buildIntradayMiddayCheck({
+    portfolioDb,
+    marketDb,
+    accountId: 'acc-midday',
+    briefDir,
+    nowMs,
+    policy: tianTianBaoPolicy(),
+    fetchQuotes: async () => suspendSellQuotes({ hs300Pct: 2.2 }),
+  });
+  const p0Leg = p0Strong.planned_actions_check[0].legs[0];
+  assert.equal(p0Leg.execution_check, 'SELL_CHECK_ORDER');
+  assert.equal(p0Leg.suspend_sell_on_thrust_reversal, false);
+  assert.equal(p0Leg.execution_guard, null);
+
+  // P3 非目标清退/组合收敛在双锚放量推力反转且收复 20 日线时触发暂停。
+  writeSuspendSellBrief(briefDir, 'P3_REGIME_ALIGN_CLEAR_NON_TARGET');
   const thrust = await buildIntradayMiddayCheck({
     portfolioDb,
     marketDb,
@@ -926,20 +943,29 @@ test('anchor freshness and quote completeness for multi-leg actions are independ
   assert.equal(noBuy.extra_watch[0].live_price_cny, null);
 });
 
-test('a non-executable funding or buy leg blocks the whole rotation even with fresh quotes', async t => {
+test('a non-executable funding or buy leg blocks the whole rotation even with fresh quotes, and suspended P3 sell defers paired buy', async t => {
   const fixture = setupFixture(t);
-  const rotation = sellAction('ROTATE', '600001.SH', 'P0_DRAWDOWN_GRADUAL_CAP', { priceMilli: 10000 });
+  const rotation = sellAction('ROTATE', '600001.SH', 'P3_REGIME_ALIGN_CLEAR_NON_TARGET', { priceMilli: 10000 });
   rotation.legs.push(buyAction('BUY', '510300.SH', 1000, 4000).legs[0]);
   const quotes = suspendSellQuotes({ hs300Pct: 2.2 });
   quotes.set('510300.SH', quoteRow({ ts_code: '510300.SH', close: 4.0 }));
-  const run = async legFlags => {
-    const legs = rotation.legs.map((leg, i) => ({ ...leg, executable: legFlags[i] }));
-    writePlanBrief(fixture.briefDir, [{ ...rotation, legs }]);
+  const run = async (legFlags, baseAction = rotation) => {
+    const legs = baseAction.legs.map((leg, i) => ({ ...leg, executable: legFlags[i] }));
+    writePlanBrief(fixture.briefDir, [{ ...baseAction, legs }]);
     return runMidday({ ...fixture, quotes });
   };
   const eligible = await run([true, true]);
   assert.deepEqual(eligible.planned_actions_check[0].legs.map(leg => leg.execution_check),
-    ['SUSPEND_SELL_ON_THRUST_REVERSAL', 'WITHIN_BUY_ZONE']);
+    ['SUSPEND_SELL_ON_THRUST_REVERSAL', 'DEFER_BUY_PENDING_SELL_EXECUTION']);
+  assert.deepEqual(eligible.planned_actions_check[0].legs[1].deferred_by_sell_legs, ['600001.SH']);
+  assert.match(eligible.planned_actions_check[0].legs[1].defer_reason_zh, /600001\.SH/);
+
+  // P0_DRAWDOWN_GRADUAL_CAP 永不暂停，因此配对买入腿照常进入 WITHIN_BUY_ZONE。
+  const p0Rotation = sellAction('ROTATE-P0', '600001.SH', 'P0_DRAWDOWN_GRADUAL_CAP', { priceMilli: 10000 });
+  p0Rotation.legs.push(buyAction('BUY', '510300.SH', 1000, 4000).legs[0]);
+  const p0Eligible = await run([true, true], p0Rotation);
+  assert.deepEqual(p0Eligible.planned_actions_check[0].legs.map(leg => leg.execution_check),
+    ['SELL_CHECK_ORDER', 'WITHIN_BUY_ZONE']);
 
   for (const [flags, checks] of [
     [[false, true], ['LEG_NOT_EXECUTABLE', 'ACTION_NOT_EXECUTABLE']],
@@ -1139,4 +1165,30 @@ test('RC-3: 旧版持久化 execution_guard（无 mode / min_intraday_rebound_pc
   assert.equal(guard.mode, 'PORTFOLIO_THRUST_HOLD_UNTIL_CLOSE');
   assert.equal(guard.min_intraday_rebound_pct, 2.5);
   assert.equal(res.planned_actions_check[0].legs[0].execution_check, 'SUSPEND_SELL_ON_THRUST_REVERSAL');
+});
+
+test('B-04: POST_CLOSE 在 15:00 收盘后短路返回 POST_CLOSE 状态且不抓盘中行情', async t => {
+  const { marketDb, portfolioDb, briefDir } = setupFixture(t);
+  let called = 0;
+  // 2026-11-26 15:05:00 Asia/Shanghai == 2026-11-26T07:05:00Z
+  const nowMs = Date.parse('2026-11-26T07:05:00Z');
+  const res = await buildIntradayMiddayCheck({
+    portfolioDb,
+    marketDb,
+    accountId: 'acc-midday',
+    briefDir,
+    nowMs,
+    fetchQuotes: async () => {
+      called++;
+      return new Map();
+    },
+  });
+  assert.equal(res.status, 'POST_CLOSE');
+  assert.equal(res.read_only, true);
+  assert.equal(res.is_trade_day, true);
+  assert.equal(res.session_phase, 'POST_CLOSE');
+  assert.equal(res.next_trade_day, '20261127');
+  assert.deepEqual(res.planned_actions_check, []);
+  assert.match(res.message_zh, /已收盘/);
+  assert.equal(called, 0);
 });
