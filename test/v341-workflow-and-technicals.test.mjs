@@ -334,7 +334,7 @@ function writeActionableBrief(briefDir, { asOf, next, holdings, cashCents, total
   });
 }
 
-test('completeness-only BLOCKED keeps ACCOUNT_EVIDENCE_BLOCKED execution gate while surfacing monitoring alerts and deferrals', async t => {
+test('completeness-only advisory defaults to assumed-no-new-trades BROKER_UNVERIFIED while surfacing monitoring alerts, deferrals, and light checklist reminder', async t => {
   const dir = mkdtempSync(join(scratch, 'comp-only-'));
   const { marketPath, market, asOf, prevDay, next } = seedFullMarketFixture(dir);
   const { db, holdings, cashCents, totalAssets } = seedPortfolioFixture(dir, marketPath, market, asOf);
@@ -342,7 +342,7 @@ test('completeness-only BLOCKED keeps ACCOUNT_EVIDENCE_BLOCKED execution gate wh
 
   const briefDir = join(dir, 'briefs');
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-30T10:00:00Z') });
-  // Completeness declared only through prevDay -> NOT_CONFIRMED_THROUGH_REPLAY_DATE (completeness-only BLOCKED)
+  // Completeness declared only through prevDay -> NOT_CONFIRMED_THROUGH_REPLAY_DATE (completeness-only advisory -> BROKER_UNVERIFIED)
   setAccountCompleteness(db, ACCOUNT, { as_of: prevDay, reported_events_through: prevDay, unreported_trade_risk: false }, { confirm: true, recordedBy: 'fixture' });
   writeActionableBrief(briefDir, { asOf, next, holdings, cashCents, totalAssets });
 
@@ -368,26 +368,29 @@ test('completeness-only BLOCKED keeps ACCOUNT_EVIDENCE_BLOCKED execution gate wh
   });
 
   const res1 = await runChecks();
-  assert.equal(res1.execution_readiness.state, 'BLOCKED');
+  assert.equal(res1.execution_readiness.state, 'BROKER_UNVERIFIED');
   assert.equal(res1.execution_readiness.can_present_as_executable, false);
   assert.ok(res1.execution_readiness.reasons.includes('NOT_CONFIRMED_THROUGH_REPLAY_DATE'));
+  assert.ok(res1.execution_readiness.reasons.includes('ASSUMED_NO_NEW_TRADES_UNCONFIRMED'));
+  assert.equal(res1.execution_readiness.account_evidence.assumed_no_new_trades, true);
 
   const [sellAct1, buyAct1] = res1.planned_actions_check;
-  assert.equal(sellAct1.legs[0].execution_check, 'ACCOUNT_EVIDENCE_BLOCKED');
-  assert.equal(sellAct1.legs[0].execution_blocked_by, 'ACCOUNT_EVIDENCE_BLOCKED');
+  assert.equal(sellAct1.legs[0].execution_check, 'BROKER_UNVERIFIED');
+  assert.equal(sellAct1.legs[0].execution_blocked_by, 'BROKER_UNVERIFIED');
   assert.equal(sellAct1.legs[0].monitoring_check, 'SUSPEND_SELL_ON_THRUST_REVERSAL');
-  assert.equal(buyAct1.legs[0].execution_check, 'ACCOUNT_EVIDENCE_BLOCKED');
-  assert.equal(buyAct1.legs[0].execution_blocked_by, 'ACCOUNT_EVIDENCE_BLOCKED');
+  assert.equal(buyAct1.legs[0].execution_check, 'BROKER_UNVERIFIED');
+  assert.equal(buyAct1.legs[0].execution_blocked_by, 'BROKER_UNVERIFIED');
   assert.equal(buyAct1.legs[0].monitoring_check, 'DEFER_BUY_PENDING_SELL_EXECUTION');
   assert.deepEqual(buyAct1.legs[0].deferred_by_sell_legs, ['159558.SZ']);
 
-  assert.ok(res1.right_side_inflection_watch?.midday_hint_zh, 'rightSideHintZh must run for completeness-only BLOCKED');
+  assert.ok(res1.right_side_inflection_watch?.midday_hint_zh, 'rightSideHintZh must run for completeness-only advisory');
   const h600001 = res1.holdings_check.find(h => h.ts_code === '600001.SH');
-  assert.equal(h600001.execution_blocked_by, 'ACCOUNT_EVIDENCE_BLOCKED');
+  assert.equal(h600001.execution_blocked_by, 'BROKER_UNVERIFIED');
   assert.ok(h600001.intraday_flags.includes('STOP_BREACHED_INTRADAY_WATCH_CLOSE'));
   assert.ok(h600001.intraday_flags.includes('BELOW_MA20_WATCH_CLOSE'));
 
-  const expectedTag = '（仅盘中监控提示，执行门控：ACCOUNT_EVIDENCE_BLOCKED / 账本完整性待声明，若无新交易可运行 portfolio-confirm-no-trades 一键确认）';
+  const expectedTag = '（仅盘中监控提示，执行门控：BROKER_UNVERIFIED）';
+  assert.ok(res1.afternoon_checklist_zh.some(line => line.includes(`已申报至：${prevDay}`) && line.includes('默认按期间无新交易生成监控') && line.includes('portfolio-confirm-no-trades')));
   assert.ok(res1.afternoon_checklist_zh.some(line => line.includes('SUSPEND') === false && line.includes('触发盘中推力反转暂停') && line.includes(expectedTag)));
   assert.ok(res1.afternoon_checklist_zh.some(line => line.includes('同步顺延') && line.includes(expectedTag)));
   assert.ok(res1.afternoon_checklist_zh.some(line => line.includes('跌破 -8% 硬止损') && line.includes(expectedTag)));
@@ -397,11 +400,15 @@ test('completeness-only BLOCKED keeps ACCOUNT_EVIDENCE_BLOCKED execution gate wh
   t.mock.timers.setTime(Date.parse('2026-11-30T11:00:00Z'));
   setAccountCompleteness(db, ACCOUNT, { as_of: asOf, reported_events_through: asOf, unreported_trade_risk: false }, { confirm: true, recordedBy: 'late-user' });
   const resLate = await runChecks();
-  assert.equal(resLate.execution_readiness.state, 'BLOCKED');
+  assert.equal(resLate.execution_readiness.state, 'BROKER_UNVERIFIED');
   assert.ok(resLate.execution_readiness.reasons.includes('DECLARATION_RECORDED_LATE'));
-  assert.equal(resLate.planned_actions_check[0].legs[0].execution_check, 'ACCOUNT_EVIDENCE_BLOCKED');
+  assert.ok(resLate.execution_readiness.reasons.includes('ASSUMED_NO_NEW_TRADES_UNCONFIRMED'));
+  assert.equal(resLate.execution_readiness.account_evidence.assumed_no_new_trades, true);
+  assert.equal(resLate.planned_actions_check[0].legs[0].execution_check, 'BROKER_UNVERIFIED');
+  assert.equal(resLate.planned_actions_check[0].legs[0].execution_blocked_by, 'BROKER_UNVERIFIED');
   assert.equal(resLate.planned_actions_check[0].legs[0].monitoring_check, 'SUSPEND_SELL_ON_THRUST_REVERSAL');
   assert.equal(resLate.planned_actions_check[1].legs[0].monitoring_check, 'DEFER_BUY_PENDING_SELL_EXECUTION');
+  assert.ok(resLate.afternoon_checklist_zh.some(line => line.includes(`已申报至：${asOf}`) && line.includes('默认按期间无新交易生成监控') && line.includes('portfolio-confirm-no-trades')));
 });
 
 test('hard structural and explicit-risk blocks (UNREPORTED_TRADE_RISK, HOLDINGS_MISMATCH, ACCOUNT_EVENTS_AFTER_BRIEF) still suppress monitoring', async t => {

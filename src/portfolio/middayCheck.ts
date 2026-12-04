@@ -8,7 +8,11 @@ import { fetchTencentQuotes, type TencentQuoteRow } from '../ashare/providers/te
 import { isExchangeFundCode, parseTsCode, roundTo } from '../ashare/providers/types.js';
 import { accountSummary } from './account.js';
 import { resolveAccountId, resolveAccountSnapshot, resolveAccountState } from './accounts.js';
-import { briefNeedsRiskEvidenceRefresh, describeBriefReadiness } from './briefReadiness.js';
+import {
+  briefNeedsRiskEvidenceRefresh,
+  COMPLETENESS_DECLARATION_ADVISORY_REASONS,
+  describeBriefReadiness,
+} from './briefReadiness.js';
 import { dailyBriefDir, readDailyBrief } from './dailyBrief.js';
 import { openPortfolioDb, portfolioDbPath, portfolioEnabled, portfolioTableExists } from './db.js';
 import {
@@ -73,19 +77,6 @@ interface FundNavInfo {
 }
 
 const VALID_TS_CODE = /^\d{6}\.(SH|SZ|BJ)$/;
-
-const NON_BLOCKING_BROKER_REASONS = new Set([
-  'BROKER_BUYING_POWER_AND_SELLABLE_UNVERIFIED',
-  'ACTUAL_FILLS_AND_FUNDING_DEPENDENCIES_UNVERIFIED',
-]);
-
-const COMPLETENESS_DECLARATION_ONLY_REASONS = new Set([
-  'NOT_DECLARED',
-  'NOT_CONFIRMED_THROUGH_REPLAY_DATE',
-  'DECLARATION_AFTER_REPLAY_DATE',
-  'DECLARATION_RECORDED_LATE',
-  'DECLARATION_RECORD_TIMING_UNVERIFIED',
-]);
 
 const ANCHOR_DEFS = [
   { ts_code: '000300.SH', name: '沪深300', role: 'VALUE_ANCHOR' },
@@ -532,15 +523,11 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
     ])],
   } : readiness;
   const blockedByAccountEvidence = brief?.v3_cockpit?.router?.risk_evidence_version === 1 && executionReadiness.state === 'BLOCKED';
-  const brokerUnverified = brief?.v3_cockpit?.router?.risk_evidence_version === 1 && readiness.state === 'BROKER_UNVERIFIED';
-  const blockingReasons = executionReadiness.reasons.filter(r => !NON_BLOCKING_BROKER_REASONS.has(r));
-  const blockedOnlyByCompletenessDeclaration =
-    blockedByAccountEvidence
-    && !blockedByCurrentRiskBasis
-    && !changedSinceBrief
-    && blockingReasons.length > 0
-    && blockingReasons.every(r => COMPLETENESS_DECLARATION_ONLY_REASONS.has(r));
-  const hardAccountEvidenceBlock = blockedByAccountEvidence && !blockedOnlyByCompletenessDeclaration;
+  const brokerUnverified = brief?.v3_cockpit?.router?.risk_evidence_version === 1 && executionReadiness.state === 'BROKER_UNVERIFIED';
+  const assumedNoNewTradesAdvisory = brokerUnverified && (
+    executionReadiness.account_evidence?.assumed_no_new_trades === true
+    || executionReadiness.reasons.some(r => COMPLETENESS_DECLARATION_ADVISORY_REASONS.has(r))
+  );
   const executionBlockedBy = blockedByCurrentRiskBasis
     ? 'RISK_ANCHOR_UNVERIFIED' as const
     : blockedByAccountEvidence
@@ -549,7 +536,7 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
         ? 'BROKER_UNVERIFIED' as const
         : null;
   const rightSideHintZh = rightSideWatch && briefAllowsExecution && heldQuotesComplete && anchorQuotesComplete
-    && !blockedByCurrentRiskBasis && !hardAccountEvidenceBlock
+    && !blockedByCurrentRiskBasis && !blockedByAccountEvidence
     ? rightSideInflectionWatchHintZh(rightSideWatch as any, { middayCoherentThrust: anchorThrust.triggered })
     : null;
 
@@ -680,7 +667,7 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
       // 不得静默吞掉盘中防追高、溢价红灯或推力反转等实时风控监测。
       const monitoringBlockedCheck = !briefAllowsExecution ? 'BRIEF_NOT_ACTIONABLE'
         : blockedByCurrentRiskBasis ? 'RISK_ANCHOR_UNVERIFIED'
-        : hardAccountEvidenceBlock ? 'ACCOUNT_EVIDENCE_BLOCKED'
+        : blockedByAccountEvidence ? 'ACCOUNT_EVIDENCE_BLOCKED'
         : !briefExecutable ? 'LEG_NOT_EXECUTABLE'
         : !actionExecutable ? 'ACTION_NOT_EXECUTABLE'
         : !q ? 'QUOTE_MISSING'
@@ -1004,13 +991,13 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
   } else if (!briefAllowsExecution) {
     checklist.push('上一交易日日报不可执行，计划腿仅供参考。');
   } else if (blockedByCurrentRiskBasis || blockedByAccountEvidence) {
-    checklist.push(
-      blockedOnlyByCompletenessDeclaration
-        ? '账户账本完整性待声明（执行门控：ACCOUNT_EVIDENCE_BLOCKED），盘中监控继续运行；若无新交易可运行 portfolio-confirm-no-trades 一键确认。'
-        : '账户或高水位证据待核验，盘中报价仅供观察。',
-    );
+    checklist.push('账户或高水位证据待核验，盘中报价仅供观察。');
   } else if (brokerUnverified) {
     checklist.push('策略候选已生成，但券商可用资金和可卖数量未核验；当前仅供观察。');
+    if (assumedNoNewTradesAdvisory) {
+      const declaredThrough = executionReadiness.account_evidence?.event_completeness?.reported_events_through ?? '未申报';
+      checklist.push(`账本完整性提示（已申报至：${declaredThrough}）：默认按期间无新交易生成监控；若有真实成交请先补录，或可选运行 portfolio-confirm-no-trades 完成审计确认。`);
+    }
   } else {
     if (plannedQuoteCoverage.missing_codes.length) {
       checklist.push(`部分计划腿缺少今日报价（${plannedQuoteCoverage.missing_codes.join('、')}），相应动作仅供参考。`);
@@ -1038,11 +1025,9 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
         : `接近/触及第一级 ${l1TriggerPct}% 警戒线`;
     checklist.push(`⚠️ 实时${useWorkHwmComparison ? '工作高水位' : '动态高水位'}回撤 ${liveReferenceDrawdownPct}%（${stageText}），暂勿新开个股仓位。`);
   }
-  const monitoringTagZh = blockedOnlyByCompletenessDeclaration
-    ? '（仅盘中监控提示，执行门控：ACCOUNT_EVIDENCE_BLOCKED / 账本完整性待声明，若无新交易可运行 portfolio-confirm-no-trades 一键确认）'
-    : brokerUnverified
-      ? '（仅盘中监控提示，执行门控：BROKER_UNVERIFIED）'
-      : '';
+  const monitoringTagZh = brokerUnverified
+    ? '（仅盘中监控提示，执行门控：BROKER_UNVERIFIED）'
+    : '';
   for (const act of plannedActionsCheck) {
     for (const leg of act.legs) {
       const checkForAlert = leg.monitoring_check ?? leg.execution_check;
@@ -1057,8 +1042,8 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
       }
     }
   }
-  // 单标的有效报价仍保留在 holdings_check；账户估值不完整或硬证据阻塞时不生成持仓操作提示（BROKER_UNVERIFIED 与纯完整性待声明仍提示盘中风控警报）。
-  for (const h of heldQuotesComplete && !blockedByCurrentRiskBasis && !hardAccountEvidenceBlock ? holdingsCheck : []) {
+  // 单标的有效报价仍保留在 holdings_check；账户估值不完整或硬证据阻塞时不生成持仓操作提示（BROKER_UNVERIFIED 仍提示盘中风控警报）。
+  for (const h of heldQuotesComplete && !blockedByCurrentRiskBasis && !blockedByAccountEvidence ? holdingsCheck : []) {
     if (h.intraday_flags.includes('STOP_BREACHED_INTRADAY_WATCH_CLOSE')) {
       checklist.push(`🔎 持仓 ${h.ts_code} 盘中跌破 -8% 硬止损参考位（¥${h.hard_stop_cny}），若 14:45–15:00 未收回按规则执行止损/次日离场${monitoringTagZh}。`);
     }

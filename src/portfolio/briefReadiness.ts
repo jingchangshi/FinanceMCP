@@ -61,6 +61,29 @@ const shanghaiDateFormat = new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
 });
 
+export const COMPLETENESS_DECLARATION_ADVISORY_REASONS = new Set<string>([
+  'NOT_DECLARED',
+  'NOT_CONFIRMED_THROUGH_REPLAY_DATE',
+  'DECLARATION_AFTER_REPLAY_DATE',
+  'DECLARATION_RECORDED_LATE',
+  'DECLARATION_RECORD_TIMING_UNVERIFIED',
+]);
+
+export interface BriefReadinessAccountEvidence {
+  account_id: string;
+  risk_measurement_start_trade_date: string | null;
+  target_trade_date: string | null;
+  replay_as_of_trade_date: string | null;
+  last_replayed_event_date: string | null;
+  cached_holdings_match_replay: boolean | null;
+  event_completeness: ReturnType<typeof describeEventCoverage>;
+  declaration_available_at_report_generation: boolean | null;
+  declaration_record_timing: 'UNKNOWN' | 'RECORDED_AFTER_REPORT_OR_TARGET_DATE' | 'NOT_RECORDED_AFTER_CUTOFF';
+  declaration_recorded_at: string | null;
+  assumed_no_new_trades: boolean;
+  completeness_warnings: string[];
+}
+
 export function briefNeedsRiskEvidenceRefresh(brief: Record<string, unknown>): boolean {
   const cockpit = record(brief.v3_cockpit);
   const router = record(cockpit?.router);
@@ -89,6 +112,7 @@ export function describeBriefReadiness(options: {
 }) {
   const { db, market, accountId, tradeDate, brief } = options;
   const reasons = new Set<string>();
+  const advisoryReasons = new Set<string>();
   const plan = brief ? countPlan(brief) : null;
   const legacyStatus = typeof brief?.status === 'string' ? brief.status : null;
   const actionable = brief?.actionable === true;
@@ -137,9 +161,18 @@ export function describeBriefReadiness(options: {
     : recordedMs > generatedMs || recordedDay > tradeDate ? 'RECORDED_AFTER_REPORT_OR_TARGET_DATE' : 'NOT_RECORDED_AFTER_CUTOFF';
   const availableAtGeneration = recordedMs !== null && generatedMs !== null && recordedMs <= generatedMs;
   const coveredAtGeneration = coverage.retrospectively_declared_through_replay && availableAtGeneration;
-  if (brief && !coveredAtGeneration && coverage.coverage !== 'CONFIRMED_THROUGH_REPLAY_DATE') reasons.add(coverage.coverage);
+  if (brief && !coveredAtGeneration && coverage.coverage !== 'CONFIRMED_THROUGH_REPLAY_DATE') {
+    if (COMPLETENESS_DECLARATION_ADVISORY_REASONS.has(coverage.coverage)) {
+      advisoryReasons.add(coverage.coverage);
+    } else {
+      reasons.add(coverage.coverage);
+    }
+  }
   if (declaration && !availableAtGeneration) {
-    reasons.add(declarationTiming === 'UNKNOWN' ? 'DECLARATION_RECORD_TIMING_UNVERIFIED' : 'DECLARATION_RECORDED_LATE');
+    advisoryReasons.add(declarationTiming === 'UNKNOWN' ? 'DECLARATION_RECORD_TIMING_UNVERIFIED' : 'DECLARATION_RECORDED_LATE');
+  }
+  if (advisoryReasons.size > 0) {
+    advisoryReasons.add('ASSUMED_NO_NEW_TRADES_UNCONFIRMED');
   }
   if (brief && brief.account_status !== 'REAL_ACCOUNT_VERIFIED') reasons.add('BRIEF_ACCOUNT_NOT_CONFIRMED');
   if (legacyStatus === 'DATA_INSUFFICIENT') reasons.add('STRATEGY_DATA_INSUFFICIENT');
@@ -188,6 +221,22 @@ export function describeBriefReadiness(options: {
     reasons.add('BROKER_BUYING_POWER_AND_SELLABLE_UNVERIFIED');
     reasons.add('ACTUAL_FILLS_AND_FUNDING_DEPENDENCIES_UNVERIFIED');
   }
+  for (const reason of advisoryReasons) reasons.add(reason);
+
+  const accountEvidence: BriefReadinessAccountEvidence = {
+    account_id: accountId,
+    risk_measurement_start_trade_date: readRiskRestartDate(db, accountId),
+    target_trade_date: tradeDate,
+    replay_as_of_trade_date: replayDate,
+    last_replayed_event_date: lastEventDate,
+    cached_holdings_match_replay: holdingsMatch,
+    event_completeness: coverage,
+    declaration_available_at_report_generation: declaration ? availableAtGeneration : null,
+    declaration_record_timing: declarationTiming,
+    declaration_recorded_at: declaration?.updated_at ?? null,
+    assumed_no_new_trades: advisoryReasons.size > 0,
+    completeness_warnings: [...advisoryReasons],
+  };
 
   return {
     schema: 'ashare-execution-readiness/1.0',
@@ -204,18 +253,7 @@ export function describeBriefReadiness(options: {
       all_legs_projected_risk_bps: integerOrNull(align?.post_action_risk_equity_bps),
       risk_basis: align === null ? null : 'v3_strategy_risk_bucket_includes_gold',
     },
-    account_evidence: {
-      account_id: accountId,
-      risk_measurement_start_trade_date: readRiskRestartDate(db, accountId),
-      target_trade_date: tradeDate,
-      replay_as_of_trade_date: replayDate,
-      last_replayed_event_date: lastEventDate,
-      cached_holdings_match_replay: holdingsMatch,
-      event_completeness: coverage,
-      declaration_available_at_report_generation: declaration ? availableAtGeneration : null,
-      declaration_record_timing: declarationTiming,
-      declaration_recorded_at: declaration?.updated_at ?? null,
-    },
+    account_evidence: accountEvidence,
     funding: {
       ledger_cash_balance_cents: ledgerCash,
       snapshot_wealth_cents: wealth,

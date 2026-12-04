@@ -209,8 +209,8 @@ test('MCP adds dated execution evidence without editing cached candidates or tre
     },
   };
   try {
-    const declare = (asOf, through) => setAccountCompleteness(p, ACCOUNT, {
-      as_of: asOf, reported_events_through: through, unreported_trade_risk: false,
+    const declare = (asOf, through, unreportedTradeRisk = false) => setAccountCompleteness(p, ACCOUNT, {
+      as_of: asOf, reported_events_through: through, unreported_trade_risk: unreportedTradeRisk,
     }, { confirm: true, recordedBy: 'fixture' });
     const path = dailyBriefPath(DATE);
     writeDailyBrief(path, cached);
@@ -261,20 +261,32 @@ test('MCP adds dated execution evidence without editing cached candidates or tre
     t.mock.timers.setTime(new Date('2026-10-20T12:20:00Z').getTime());
     declare(DATE, DATE);
     const late = brief({ as_of_trade_date: DATE }).execution_readiness;
+    assert.equal(late.state, 'BROKER_UNVERIFIED');
     assert.equal(late.account_evidence.event_completeness.coverage, 'CONFIRMED_THROUGH_REPLAY_DATE');
     assert.equal(late.account_evidence.declaration_record_timing, 'RECORDED_AFTER_REPORT_OR_TARGET_DATE');
     assert.ok(late.reasons.includes('DECLARATION_RECORDED_LATE'));
+    assert.ok(late.reasons.includes('ASSUMED_NO_NEW_TRADES_UNCONFIRMED'));
+    assert.equal(late.account_evidence.assumed_no_new_trades, true);
     declare('20261020', DATE);
-    assert.ok(brief({ as_of_trade_date: DATE }).execution_readiness.reasons.includes('DECLARATION_AFTER_REPLAY_DATE'));
+    const afterReplay = brief({ as_of_trade_date: DATE }).execution_readiness;
+    assert.equal(afterReplay.state, 'BROKER_UNVERIFIED');
+    assert.ok(afterReplay.reasons.includes('DECLARATION_AFTER_REPLAY_DATE'));
+    assert.ok(afterReplay.reasons.includes('ASSUMED_NO_NEW_TRADES_UNCONFIRMED'));
+    assert.equal(afterReplay.account_evidence.assumed_no_new_trades, true);
     writeDailyBrief(path, { ...complete, generated_at: '2026-10-20T12:20:01Z' });
     const regenerated = brief({ as_of_trade_date: DATE }).execution_readiness;
     assert.equal(regenerated.state, 'BROKER_UNVERIFIED');
     assert.equal(regenerated.account_evidence.declaration_record_timing, 'RECORDED_AFTER_REPORT_OR_TARGET_DATE');
     assert.equal(regenerated.account_evidence.declaration_available_at_report_generation, true);
     assert.equal(regenerated.account_evidence.event_completeness.retrospectively_declared_through_replay, true);
+    assert.equal(regenerated.account_evidence.assumed_no_new_trades, false);
     assert.equal(regenerated.can_present_as_executable, false);
     writeDailyBrief(path, complete);
     t.mock.timers.setTime(new Date('2026-10-19T12:20:00Z').getTime());
+    declare(DATE, DATE, true);
+    const unreported = brief({ as_of_trade_date: DATE }).execution_readiness;
+    assert.equal(unreported.state, 'BLOCKED');
+    assert.ok(unreported.reasons.includes('UNREPORTED_TRADE_RISK'));
     declare(DATE, DATE);
 
     const withdrawal = recordEvent(p, {

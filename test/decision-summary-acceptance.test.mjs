@@ -116,12 +116,12 @@ function fixture(t, positionsAndQuantities) {
     confirmRealAccount(db, ACCOUNT, { confirm: true, note: 'synthetic acceptance fixture' });
   } finally { db.close(); }
 
-  function declare(day) {
+  function declare(day, unreportedTradeRisk = false) {
     t.mock.timers.setTime(new Date(`${isoDay(day)}T12:30:00Z`).getTime());
     const writer = openPortfolioDb(portfolioPath, { marketPath });
     try {
       setAccountCompleteness(writer, ACCOUNT, { as_of: day, reported_events_through: day,
-        unreported_trade_risk: false }, { confirm: true, recordedBy: 'test' });
+        unreported_trade_risk: unreportedTradeRisk }, { confirm: true, recordedBy: 'test' });
     } finally { writer.close(); }
   }
   const cachePath = day => join(briefs, `${day}.json`);
@@ -239,14 +239,22 @@ test('ordinary CLI → cache → private MCP and Markdown preserve the same deci
   assert.equal(suppressed.evidence.plan_generated, false);
   assert.equal(suppressed.projection, null);
   f.declare(PREVIOUS);
-  const nowBlocked = f.privateBrief(DATE);
-  assert.equal(nowBlocked.decision_summary.status, 'NO_ACTION', 'live evidence must not rewrite the prior engine stance');
-  assert.equal(nowBlocked.decision_summary.evidence.broker.state, 'BLOCKED');
-  assert.equal(nowBlocked.decision_summary.evidence.account.reported_events_through, DATE);
-  assert.equal(nowBlocked.decision_summary.evidence.account.live.event_completeness.reported_events_through, PREVIOUS);
+  const assumedAdvisory = f.privateBrief(DATE);
+  assert.equal(assumedAdvisory.decision_summary.status, 'NO_ACTION', 'live evidence must not rewrite the prior engine stance');
+  assert.equal(assumedAdvisory.decision_summary.evidence.broker.state, 'NO_LEGS_MARKED_ACTIONABLE');
+  assert.ok(assumedAdvisory.decision_summary.evidence.broker.reasons.includes('NOT_CONFIRMED_THROUGH_REPLAY_DATE'));
+  assert.ok(assumedAdvisory.decision_summary.evidence.broker.reasons.includes('ASSUMED_NO_NEW_TRADES_UNCONFIRMED'));
+  assert.equal(assumedAdvisory.decision_summary.evidence.account.live.assumed_no_new_trades, true);
+  assert.equal(assumedAdvisory.decision_summary.evidence.account.reported_events_through, DATE);
+  assert.equal(assumedAdvisory.decision_summary.evidence.account.live.event_completeness.reported_events_through, PREVIOUS);
   const revised = f.cache(DATE).decision_summary;
   assert.equal(revised.comparison.kind, 'SAME_SESSION_REVISION');
   assert.ok(revised.comparison.changes.includes('account'));
+  f.declare(DATE, true);
+  const explicitBlocked = f.privateBrief(DATE);
+  assert.equal(explicitBlocked.decision_summary.status, 'NO_ACTION');
+  assert.equal(explicitBlocked.decision_summary.evidence.broker.state, 'BLOCKED');
+  assert.ok(explicitBlocked.decision_summary.evidence.broker.reasons.includes('UNREPORTED_TRADE_RISK'));
   f.declare(DATE);
 
   // A signed-risk-aware legacy cache is still readable, but it cannot supply
