@@ -62,6 +62,8 @@ export interface AccountVerificationState {
   as_of: string;
   identity_status: 'REAL_ACCOUNT_VERIFIED' | 'REAL_ACCOUNT_PENDING';
   recorded_late?: boolean;
+  declaration_risk_basis?: 'explicit' | 'undeclared' | 'expired' | null;
+  declaration_blocks_execution?: boolean;
   /** 汇总门控：全部八项 VERIFIED 才是 VERIFIED。 */
   summary_status: 'VERIFIED' | 'DEGRADED' | 'UNAVAILABLE';
   dimensions: {
@@ -221,6 +223,8 @@ export function buildAccountVerification(input: {
     as_of: input.asOf,
     identity_status: identity.verified ? 'REAL_ACCOUNT_VERIFIED' : 'REAL_ACCOUNT_PENDING',
     recorded_late: recordedLate,
+    declaration_risk_basis: evaluation?.declaration?.risk_basis ?? null,
+    declaration_blocks_execution: evaluation?.declaration?.blocks_execution ?? (unreportedRisk.status === 'UNCONFIRMED_RISK'),
     summary_status: summary,
     dimensions,
     narrative: '',
@@ -246,7 +250,13 @@ export function accountNarrative(verification: AccountVerificationState): string
     sentences.push('账户账本无法按目标交易日重建，资产金额仅为快照参考，不能作为可执行依据。');
   }
   if (d.unreported_trade_risk.status === 'UNCONFIRMED_RISK') {
-    sentences.push('仍可能存在尚未录入的成交，本期不提供可直接使用的买卖数量。');
+    if (verification.declaration_blocks_execution !== false) {
+      sentences.push('仍可能存在尚未录入的成交，本期不提供可直接使用的买卖数量。');
+    } else if (verification.recorded_late) {
+      sentences.push('完整性声明系事后补录，存在未即时核对风险；不阻塞执行计划，但净值只作研究参考。');
+    } else {
+      sentences.push('仍可能存在尚未录入的成交风险；若期间有手工成交，请先补录并核对现金与可用份额。');
+    }
   }
   sentences.push(d.fees_verified.status === 'VERIFIED'
     ? '交易费用已按券商实际费率核对。'
@@ -446,7 +456,15 @@ export function buildInvestmentResearchBundle(input: ResearchBundleInput): any {
   const etfNotReady = portfolio?.data_quality?.quotes
     ? [...portfolio.data_quality.quotes.stale, ...portfolio.data_quality.quotes.not_ready, ...portfolio.data_quality.quotes.missing] : [];
   if (etfNotReady.length) gaps.push({ module: 'etf_price', reason: etfNotReady.join(','), affected: ['valuation', 'rotation'] });
-  if (portfolio?.gate?.unreported_trade_risk) gaps.push({ module: 'account_completeness', reason: 'unreported_trade_risk', affected: ['executable_quantities'] });
+  if (portfolio?.gate?.unreported_trade_risk) {
+    gaps.push({
+      module: 'account_completeness',
+      reason: 'unreported_trade_risk',
+      affected: portfolio?.gate?.declaration?.blocks_execution === false
+        ? ['account_completeness', 'nav_performance']
+        : ['executable_quantities'],
+    });
+  }
   const versions = {
     bundle: RESEARCH_BUNDLE_SCHEMA, market: targetReport?.versions ?? null,
     etf_universe: ETF_UNIVERSE_VERSION, benchmark: BENCHMARK_DEFINITION_VERSION,
@@ -658,16 +676,30 @@ export function buildInvestmentResearchBundle(input: ResearchBundleInput): any {
   // 两者均由已算好的 decision_tracks + account_verification + evidence gaps 确定性派生，
   // 绝不由 LLM 打分；不参与 report_id 身份哈希（与 lineage 同样只作披露）。
   const riskTrack = portfolio?.decision_tracks?.risk_track as { gates_satisfied?: boolean; blocked_by?: string[] } | undefined;
-  const accountVerified = verification?.summary_status === 'VERIFIED';
-  const gatesSatisfied = riskTrack?.gates_satisfied === true;
-  const canQuoteQuantity = gatesSatisfied && accountVerified;
+  const gateReasonCodes: string[] = Array.isArray(portfolio?.gate?.reasons)
+    ? portfolio.gate.reasons.map((r: any) => String(r?.code ?? r)).filter(Boolean)
+    : [];
+  const gatesSatisfied = riskTrack
+    ? riskTrack.gates_satisfied === true
+    : (Boolean(coreReady) && portfolio?.gate?.satisfied === true);
+  const declarationBlocks = portfolio?.gate?.declaration?.blocks_execution === true;
+  const coreExecutionVerified = verification !== null
+    && verification.dimensions.account_identity.status === 'VERIFIED'
+    && verification.dimensions.ledger_complete.status === 'VERIFIED'
+    && !declarationBlocks;
+  const canQuoteQuantity = gatesSatisfied && coreExecutionVerified;
   const blockedBy = [...new Set([
-    ...(riskTrack?.blocked_by ?? []),
-    ...(!accountVerified ? [`account_verification_${(verification?.summary_status ?? 'unavailable').toLowerCase()}`] : []),
+    ...(riskTrack?.blocked_by ?? gateReasonCodes),
+    ...(!coreReady ? ['market_data_not_ready'] : []),
+    ...(declarationBlocks ? ['unreported_trade_risk'] : []),
+    ...(!coreExecutionVerified
+      ? [`account_verification_${(verification?.summary_status ?? 'unavailable').toLowerCase()}`]
+      : []),
   ])];
-  // INSUFFICIENT_EVIDENCE：核心数据未就绪，或证据缺口占主导（gaps 达 2 项以上）。
+  // INSUFFICIENT_EVIDENCE：核心数据未就绪，或阻塞性证据缺口占主导（blockingGaps 达 2 项以上）。
   // 其余：ACTIONABLE→相对优势研究；其余一律 HOLD_OBSERVE（本日无足够新证据支持换仓）。
-  const researchStance = !coreReady || gaps.length >= 2
+  const blockingGaps = gaps.filter((gap) => !(gap.module === 'account_completeness' && portfolio?.gate?.declaration?.blocks_execution === false));
+  const researchStance = !coreReady || blockingGaps.length >= 2
     ? 'INSUFFICIENT_EVIDENCE'
     : portfolio?.status === 'ACTIONABLE'
       ? 'RELATIVE_ADVANTAGE'

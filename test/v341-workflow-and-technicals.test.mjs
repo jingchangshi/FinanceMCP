@@ -33,10 +33,12 @@ const { CORE_INDICES } = await import('../build/ashare/ingest.js');
 const { weekdays } = await import('./ashare-fixture.mjs');
 const { openPortfolioDb } = await import('../build/portfolio/db.js');
 const { importSnapshot, markSnapshotCurrent } = await import('../build/portfolio/account.js');
+const { describeBriefReadiness } = await import('../build/portfolio/briefReadiness.js');
 const { buildDailyBrief, DAILY_BRIEF_SCHEMA, dailyBriefPath, readDailyBrief, writeDailyBrief } = await import('../build/portfolio/dailyBrief.js');
 const { buildDailyReport } = await import('../build/portfolio/dailyReport.js');
-const { confirmRealAccount, initBaseline, recordEvent, setAccountCompleteness } = await import('../build/portfolio/ledger.js');
+const { confirmRealAccount, initBaseline, readAccountCompleteness, recordEvent, setAccountCompleteness } = await import('../build/portfolio/ledger.js');
 const { buildIntradayMiddayCheck } = await import('../build/portfolio/middayCheck.js');
+const { buildInvestmentResearchBundle } = await import('../build/portfolio/researchBundle.js');
 const { evaluateStrategyRouter, persistRiskAnchor } = await import('../build/portfolio/strategyRouter.js');
 const { buildInstrumentTechnicalContext, TECHNICAL_ADVISORY_SCHEMA, TECHNICAL_ADVISORY_SUFFIX_ZH } = await import('../build/portfolio/technicalContext.js');
 const { loadApprovedV3Policy } = await import('../build/portfolio/v3Policy.js');
@@ -649,4 +651,130 @@ test('dailyReport, dailyBrief, and middayCheck technical_context + guard_distanc
     assert.ok('headroom_to_etf_premium_limit_pct' in buyLeg.guard_distance);
     assert.ok(buyLeg.technical_context);
   }
+});
+
+test('Regression 1: next-day recordEvent after reported_events_through preserves unreported_trade_risk=false while backdated event triggers BLOCKED', t => {
+  const dir = mkdtempSync(join(scratch, 'reg1-ledger-autolock-'));
+  const { marketPath, market, asOf: d1, prevDay: d0 } = seedFullMarketFixture(dir);
+  const { db } = seedPortfolioFixture(dir, marketPath, market, d0);
+  t.after(() => { db.close(); market.close(); });
+
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-30T08:00:00Z') });
+  setAccountCompleteness(
+    db,
+    ACCOUNT,
+    { as_of: d0, reported_events_through: d0, unreported_trade_risk: false },
+    { confirm: true, recordedBy: 'fixture' },
+  );
+  assert.equal(readAccountCompleteness(db, ACCOUNT)?.unreported_trade_risk, false);
+
+  // Normal next-day event on D1 > D0 must NOT flip unreported_trade_risk = 1
+  recordEvent(db, {
+    event_id: 'evt-next-day-d1',
+    account_id: ACCOUNT,
+    event_type: 'CASH_DEPOSIT',
+    occurred_on: d1,
+    settled_on: d1,
+    cash_delta_cents: 100_000,
+    source: 'synthetic',
+  });
+  assert.equal(readAccountCompleteness(db, ACCOUNT)?.unreported_trade_risk, false);
+
+  const reportD1 = buildDailyReport({
+    portfolioDb: db,
+    marketDb: market,
+    accountId: ACCOUNT,
+    asOfTradeDate: d1,
+    generatedAt: '2026-11-30T15:30:00Z',
+  });
+  assert.ok(['ACTIONABLE', 'NO_ACTION'].includes(reportD1.status), `expected ACTIONABLE or NO_ACTION, got ${reportD1.status}`);
+  assert.notEqual(reportD1.status, 'ILLUSTRATIVE');
+  assert.equal(reportD1.gate.declaration.blocks_execution, false);
+
+  const briefD1 = buildDailyBrief(reportD1);
+  const readinessAfterD1 = describeBriefReadiness({
+    db,
+    market,
+    accountId: ACCOUNT,
+    tradeDate: d1,
+    brief: briefD1,
+  });
+  assert.ok(['BROKER_UNVERIFIED', 'NO_LEGS_MARKED_ACTIONABLE'].includes(readinessAfterD1.state), `expected BROKER_UNVERIFIED or NO_LEGS_MARKED_ACTIONABLE, got ${readinessAfterD1.state}`);
+  assert.notEqual(readinessAfterD1.state, 'BLOCKED');
+  assert.ok(readinessAfterD1.reasons.includes('ASSUMED_NO_NEW_TRADES_UNCONFIRMED'), JSON.stringify(readinessAfterD1.reasons));
+
+  // Backdated event on D0 <= reported_events_through MUST invalidate completeness -> unreported_trade_risk = true
+  recordEvent(db, {
+    event_id: 'evt-backdated-d0',
+    account_id: ACCOUNT,
+    event_type: 'CASH_DEPOSIT',
+    occurred_on: d0,
+    settled_on: d0,
+    cash_delta_cents: 50_000,
+    source: 'synthetic',
+  });
+  assert.equal(readAccountCompleteness(db, ACCOUNT)?.unreported_trade_risk, true);
+
+  const readinessAfterBackdated = describeBriefReadiness({
+    db,
+    market,
+    accountId: ACCOUNT,
+    tradeDate: d1,
+    brief: briefD1,
+  });
+  assert.equal(readinessAfterBackdated.state, 'BLOCKED');
+  assert.ok(readinessAfterBackdated.reasons.includes('UNREPORTED_TRADE_RISK'), JSON.stringify(readinessAfterBackdated.reasons));
+});
+
+test('Regression 2: buildInvestmentResearchBundle decouples non-blocking completeness gaps from execution_eligibility and narrative, while explicit risk blocks', t => {
+  const dir = mkdtempSync(join(scratch, 'reg2-bundle-eligibility-'));
+  const { marketPath, market, asOf, prevDay } = seedFullMarketFixture(dir);
+  const { db } = seedPortfolioFixture(dir, marketPath, market, asOf);
+  t.after(() => { db.close(); market.close(); });
+
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-30T14:00:00Z') });
+  // Stale completeness (through prevDay < asOf, unreported_trade_risk: false) with confirmed account & READY market
+  setAccountCompleteness(
+    db,
+    ACCOUNT,
+    { as_of: prevDay, reported_events_through: prevDay, unreported_trade_risk: false },
+    { confirm: true, recordedBy: 'fixture' },
+  );
+
+  const staleBundle = buildInvestmentResearchBundle({
+    portfolioDb: db,
+    marketDb: market,
+    accountId: ACCOUNT,
+    asOfTradeDate: asOf,
+    now: new Date('2026-11-30T14:00:00Z'),
+  });
+  assert.equal(staleBundle.account_narrative?.includes('不提供可直接使用的买卖数量'), false);
+  assert.equal(staleBundle.execution_eligibility.can_quote_quantity, true);
+  assert.deepEqual(staleBundle.execution_eligibility.blocked_by, []);
+  const compGap = staleBundle.evidence_gaps.find(g => g.module === 'account_completeness' && g.reason === 'unreported_trade_risk');
+  assert.ok(compGap, 'expected account_completeness gap');
+  assert.deepEqual(compGap.affected, ['account_completeness', 'nav_performance']);
+  assert.equal(staleBundle.account_verification.dimensions.nav_performance_eligible.status, 'UNCONFIRMED_RISK');
+  assert.equal(staleBundle.account_verification.declaration_blocks_execution, false);
+  assert.equal(staleBundle.account_verification.declaration_risk_basis, 'expired');
+
+  // Explicit unreported_trade_risk: true must block execution and emit blocking narrative
+  setAccountCompleteness(
+    db,
+    ACCOUNT,
+    { as_of: asOf, reported_events_through: asOf, unreported_trade_risk: true },
+    { confirm: true, recordedBy: 'fixture' },
+  );
+  const explicitBundle = buildInvestmentResearchBundle({
+    portfolioDb: db,
+    marketDb: market,
+    accountId: ACCOUNT,
+    asOfTradeDate: asOf,
+    now: new Date('2026-11-30T14:00:00Z'),
+  });
+  assert.ok(explicitBundle.account_narrative?.includes('不提供可直接使用的买卖数量'));
+  assert.equal(explicitBundle.execution_eligibility.can_quote_quantity, false);
+  assert.ok(explicitBundle.execution_eligibility.blocked_by.includes('unreported_trade_risk'), JSON.stringify(explicitBundle.execution_eligibility.blocked_by));
+  assert.equal(explicitBundle.account_verification.declaration_blocks_execution, true);
+  assert.equal(explicitBundle.account_verification.declaration_risk_basis, 'explicit');
 });

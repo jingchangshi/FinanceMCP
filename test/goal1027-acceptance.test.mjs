@@ -49,8 +49,13 @@ const R = shanghaiToday;                       // 前瞻研究日 = 今天（上
 // （20261031 是周六；旧写法 `assert.ok(DAYS.includes(R) || ...)` 会让整份文件在
 // 每个周末必然失败，与用例自身的回退逻辑相矛盾。）
 const DAYS = (() => {
-  const base = weekdays('20261005', 50);       // 合成日历 20261005 起 50 个工作日（覆盖今天+5 以上交易日；见下方断言）
-  return base.includes(R) ? base : [...base, R].sort();
+  // 合成日历从 20261005 起连续生成工作日，直到同时满足至少 50 个工作日且严格晚于今天（上海）至少 10 个工作日。
+  const list = weekdays('20261005', 50);
+  while (list.filter(d => d > R).length < 10) {
+    const nextWeekday = weekdays(list.at(-1), 2)[1];
+    list.push(...weekdays(nextWeekday, 10));
+  }
+  return list.includes(R) ? list : [...list, R].sort();
 })();
 // 研究日之后至少 horizon 个交易日（不足则把 R 往前挪到日历内且 >= TRUE_FORWARD_START）。
 const TRUE_FORWARD_START = '20261022';

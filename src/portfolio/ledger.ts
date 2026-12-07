@@ -855,9 +855,14 @@ function recordOne(db: DatabaseSync, event: NormalizedEvent): RecordResult {
   if (reversedTarget) {
     db.prepare('UPDATE account_event SET reversed_by = ? WHERE event_id = ?').run(event.event_id, reversedTarget.event_id);
   }
-  // A newly recorded fact invalidates a prior completeness assertion, including same-day additions.
+  // A newly recorded fact invalidates a prior completeness assertion only when it falls inside
+  // the already-attested window (occurred_on <= reported_events_through).
   // Duplicate imports do not reach this branch. The update shares the event transaction/dry-run.
-  if (completenessTablePresent(db)) db.prepare('UPDATE account_completeness SET unreported_trade_risk=1 WHERE account_id=?').run(event.account_id);
+  if (completenessTablePresent(db)) {
+    db.prepare(
+      'UPDATE account_completeness SET unreported_trade_risk = 1 WHERE account_id = ? AND reported_events_through IS NOT NULL AND ? <= reported_events_through',
+    ).run(event.account_id, event.occurred_on);
+  }
 
   return {
     status: 'RECORDED', event_id: event.event_id, event_type: event.event_type,
