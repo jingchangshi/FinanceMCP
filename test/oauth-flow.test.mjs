@@ -32,6 +32,8 @@ const ACCOUNT_TOOLS = [
   'ashare_research_snapshot_get', 'ashare_research_combined_append',
   // V3 盘中执行与风控检查（只读）
   'ashare_intraday_midday_check',
+  // S5 国内 8-ETF Ward HRP 月度再平衡只读报告
+  'ashare_portfolio_s5_report',
 ];
 
 // 合成账户库（演示快照，不是用户真实账户）。

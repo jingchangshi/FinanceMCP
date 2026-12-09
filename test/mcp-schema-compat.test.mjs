@@ -41,6 +41,7 @@ const FROZEN_REQUIRED = {
   ashare_research_snapshot_get: undefined,
   ashare_research_combined_append: ['as_of_trade_date'],
   ashare_intraday_midday_check: [],
+  ashare_portfolio_s5_report: [],
 };
 
 const all = [...ashareToolDefinitions, ...portfolioToolDefinitions];

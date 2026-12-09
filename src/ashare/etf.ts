@@ -866,8 +866,11 @@ export async function syncEtfForDaily(
   }
 
   // 4) 仅为流动性最高的有限动态样本按需补历史，不逐只无界请求全市场。
-  const discovery = discoverEtfUniverse(db, end, ETF_DYNAMIC_SYNC_LIMIT);
-  const dynamicCodes = discovery.declarations.map(row => row.ts_code).filter(code => !ETF_PIPELINE_CODES.includes(code));
+  const discovery = discoverEtfUniverse(db, end, ETF_DYNAMIC_SYNC_LIMIT + ETF_PIPELINE_CODES.length);
+  const dynamicCodes = discovery.declarations
+    .map(row => row.ts_code)
+    .filter(code => !ETF_PIPELINE_CODES.includes(code))
+    .slice(0, ETF_DYNAMIC_SYNC_LIMIT);
   const historyRequested: string[] = [];
   for (const code of dynamicCodes) {
     const key = `${code}:${summary.window.adj_share_start}-${end}`;
