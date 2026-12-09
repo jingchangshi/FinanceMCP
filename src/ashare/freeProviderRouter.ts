@@ -9,7 +9,7 @@ import {
   type EastmoneyFundNavRow,
 } from './providers/eastmoneyClient.js';
 import { fetchSwIndexDailyFree, fetchThsIndexDailyFree } from './providers/hotspotFreeClient.js';
-import { TdxSession, withTdxSession, type TdxQuote, type TdxSecurityItem, type TdxXdxrEvent } from './providers/tdxClient.js';
+import { TdxSession, withTdxSession, type TdxBar, type TdxQuote, type TdxSecurityItem, type TdxXdxrEvent } from './providers/tdxClient.js';
 import { fetchTencentDailyBars, fetchTencentQuotes, type TencentQuoteRow } from './providers/tencentClient.js';
 import {
   backfillDailyBasicDvTtm,
@@ -194,7 +194,17 @@ async function fetchBarsWithXdxrSingle(
       // 除权除息事件与 K 线同一会话取回：TDX 日 K 是不复权原始价，昨收取前一根原始收盘
       // 会在除权日丢失参考价跳空，adj_factor 因而永远不会在除权日跳变。
       const { bars: tdxBars, xdxr, xdxrOk } = await withTdxSession(async s => {
-        const bars = await s.getBars(9, parsed.tdxMarket!, parsed.code, 0, 800, isIndex);
+        const byDate = new Map<string, TdxBar>();
+        for (let offset = 0; offset < 4000; offset += 800) {
+          const page = await s.getBars(9, parsed.tdxMarket!, parsed.code, offset, 800, isIndex);
+          if (!page.length) break;
+          for (const bar of page) {
+            if (!byDate.has(bar.trade_date)) byDate.set(bar.trade_date, bar);
+          }
+          const earliest = page[0]?.trade_date;
+          if (page.length < 800 || (earliest && earliest < start)) break;
+        }
+        const bars = [...byDate.values()].sort((a, b) => a.trade_date.localeCompare(b.trade_date));
         let events: TdxXdxrEvent[] = [];
         let ok = false;
         if (!isIndex) {
@@ -213,7 +223,13 @@ async function fetchBarsWithXdxrSingle(
         return { bars, xdxr: events, xdxrOk: ok };
       });
       if (xdxrOk) capturedXdxr = xdxr;
-      const xdxrByDate = new Map(xdxr.filter(e => e.category === 1).map(e => [e.date, e]));
+      const xdxrByDate = new Map<string, TdxXdxrEvent[]>();
+      for (const ev of xdxr) {
+        if (ev.category !== 1 && ev.category !== 11 && ev.category !== 12) continue;
+        const list = xdxrByDate.get(ev.date);
+        if (list) list.push(ev);
+        else xdxrByDate.set(ev.date, [ev]);
+      }
       const filtered = tdxBars.filter(b => b.trade_date >= start && b.trade_date <= end && b.close > 0);
       if (filtered.length > 0) {
         const allFiltered = tdxBars.filter(b => b.trade_date <= end && b.close > 0);
@@ -222,10 +238,18 @@ async function fetchBarsWithXdxrSingle(
           const cur = allFiltered[i];
           const rawPrev = i > 0 ? allFiltered[i - 1].close : null;
           if (cur.trade_date < start) continue;
-          // 除权日：交易所参考价（昨收）由前收与除权事件推导；无事件或口径未知时保持前收。
-          const adjustedPrev = rawPrev !== null
-            ? (xdxrReferencePreClose(xdxrByDate.get(cur.trade_date), rawPrev) ?? rawPrev)
-            : null;
+          // 除权日：交易所参考价（昨收）由前收与除权事件按顺序推导；无事件或口径未知时保持前收。
+          let adjustedPrev: number | null = rawPrev;
+          if (rawPrev !== null) {
+            const dayEvents = xdxrByDate.get(cur.trade_date);
+            if (dayEvents && dayEvents.length > 0) {
+              let running = rawPrev;
+              for (const ev of dayEvents) {
+                running = xdxrReferencePreClose(ev, running) ?? running;
+              }
+              adjustedPrev = running;
+            }
+          }
           const change = adjustedPrev !== null ? roundTo(cur.close - adjustedPrev, 4) : null;
           const pctChg = adjustedPrev && adjustedPrev > 0 ? roundTo(((cur.close - adjustedPrev) / adjustedPrev) * 100, 4) : null;
           out.push({
@@ -478,24 +502,34 @@ function loadPrevFactorAndClose(
 /**
  * 交易所除权除息参考价（除权价，即除权日的“昨收”）。
  *
- * TDX category 1（除权除息）字段均按每 10 股计：fenhong=现金分红（元）、
- * songzhuangu=送转股（股）、peigu=配股（股）、peigujia=配股价（元/股）：
- *   参考价 = (前收 × 10 − fenhong + peigu × peigujia) / (10 + songzhuangu + peigu)
- *
- * 除 category 1 外的类别（11/12 扩缩股等）字段口径未经真实样本核验，返回 null，
- * 调用方退回原始前收——绝不按猜测的公式编造复权因子。
+ * - TDX category 1（除权除息）字段按每 10 股计：fenhong=现金分红（元）、
+ *   songzhuangu=送转股（股）、peigu=配股（股）、peigujia=配股价（元/股）：
+ *     参考价 = (前收 × 10 − fenhong + peigu × peigujia) / (10 + songzhuangu + peigu)
+ * - TDX category 11 / 12（ETF/股票拆分与缩股折算）：`tdxClient.ts` 将 offset +8
+ *   解码为直接份额折算比例 `suogu = new_shares / old_shares`（已在 11 例真实样本核验）：
+ *     参考价 = 前收 / suogu
  */
-function xdxrReferencePreClose(event: TdxXdxrEvent | undefined, prevClose: number): number | null {
-  if (!event || event.category !== 1 || !(prevClose > 0)) return null;
-  const cash = Number.isFinite(event.fenhong) ? Math.max(0, event.fenhong as number) : 0;
-  const bonus = Number.isFinite(event.songzhuangu) ? Math.max(0, event.songzhuangu as number) : 0;
-  const rights = Number.isFinite(event.peigu) ? Math.max(0, event.peigu as number) : 0;
-  const rightsPrice = Number.isFinite(event.peigujia) ? Math.max(0, event.peigujia as number) : 0;
-  const denom = 10 + bonus + rights;
-  if (!(denom > 0)) return null;
-  const ref = (prevClose * 10 - cash + rights * rightsPrice) / denom;
-  if (!Number.isFinite(ref) || !(ref > 0)) return null;
-  return roundTo(ref, 4);
+export function xdxrReferencePreClose(event: TdxXdxrEvent | undefined, prevClose: number): number | null {
+  if (!event || !(prevClose > 0) || !Number.isFinite(prevClose)) return null;
+  if (event.category === 1) {
+    const cash = Number.isFinite(event.fenhong) ? Math.max(0, event.fenhong as number) : 0;
+    const bonus = Number.isFinite(event.songzhuangu) ? Math.max(0, event.songzhuangu as number) : 0;
+    const rights = Number.isFinite(event.peigu) ? Math.max(0, event.peigu as number) : 0;
+    const rightsPrice = Number.isFinite(event.peigujia) ? Math.max(0, event.peigujia as number) : 0;
+    const denom = 10 + bonus + rights;
+    if (!(denom > 0)) return null;
+    const ref = (prevClose * 10 - cash + rights * rightsPrice) / denom;
+    if (!Number.isFinite(ref) || !(ref > 0)) return null;
+    return roundTo(ref, 4);
+  }
+  if (event.category === 11 || event.category === 12) {
+    const ratio = event.suogu;
+    if (ratio === null || !Number.isFinite(ratio) || !(ratio > 0)) return null;
+    const ref = prevClose / ratio;
+    if (!Number.isFinite(ref) || !(ref > 0)) return null;
+    return roundTo(ref, 4);
+  }
+  return null;
 }
 
 /**

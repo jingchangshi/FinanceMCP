@@ -143,3 +143,20 @@ export const EASTMONEY_SUPER_ETF_CODES: readonly string[] = [
   '159241.SZ', '159278.SZ', '159692.SZ', '589850.SH', '159153.SZ',
   '159994.SZ', '159599.SZ', '159550.SZ',
 ] as const;
+
+/** S5 国内 8-ETF（零 QDII）风险资产宇宙。 */
+export const S5_DOM_HRP_RISK_CODES: readonly string[] = [
+  '510300.SH', '510500.SH', '159915.SZ', '510880.SH',
+  '512890.SH', '518880.SH', '159980.SZ', '159985.SZ',
+] as const;
+
+/** S5 防御性资金蓄水池候选 ETF（国债 ETF 与货币/天天宝代理）。 */
+export const S5_DOM_HRP_DEFENSIVE_CODES: readonly string[] = [
+  '511010.SH', '511880.SH',
+] as const;
+
+/** S5 全量 ETF 同步池（8 只风险 ETF + 2 只防御 ETF）。 */
+export const S5_DOM_HRP_ALL_CODES: readonly string[] = [
+  ...S5_DOM_HRP_RISK_CODES,
+  ...S5_DOM_HRP_DEFENSIVE_CODES,
+] as const;

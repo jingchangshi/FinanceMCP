@@ -19,6 +19,8 @@ import { isPrivateToolExposed, isToolExposed } from './toolProfile.js';
 export const DECISION_TOOL_NAME = 'ashare_portfolio_decision';
 /** 午间/盘中执行与风控检查工具：只在私有端点提供，异步拉取腾讯实时行情且纯只读不落库。 */
 export const MIDDAY_CHECK_TOOL_NAME = 'ashare_intraday_midday_check';
+/** S5 国内 8-ETF Ward HRP 月度调仓报告工具：只在私有端点提供，纯只读。 */
+export const S5_REPORT_TOOL_NAME = 'ashare_portfolio_s5_report';
 
 export const toolList = [
   { name: timestampTool.name, description: timestampTool.description, inputSchema: timestampTool.parameters },
@@ -242,6 +244,10 @@ export async function dispatchPrivateTool(name: string, args: Record<string, any
   if (name === MIDDAY_CHECK_TOOL_NAME) {
     const { runMiddayCheckTool } = await import('./portfolio/middayCheck.js');
     return runMiddayCheckTool(args ?? {});
+  }
+  if (name === S5_REPORT_TOOL_NAME) {
+    const { runS5ReportTool } = await import('./portfolio/s5Tools.js');
+    return runS5ReportTool(args ?? {});
   }
   // V1.0 研究/日报工具（C2/C6/D1）：与账本工具分开实现，同样只读。
   const { RESEARCH_PRIVATE_TOOLS, runPortfolioResearchTool } = await import('./portfolio/researchTools.js');

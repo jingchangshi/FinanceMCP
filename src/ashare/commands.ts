@@ -244,6 +244,18 @@ export async function runCommand(db: DatabaseSync, command: string, h: CliHelper
       h.print(await syncEtf(db, start, end, { refresh: h.flag('refresh') }));
       return true;
     }
+    case 'etf-backfill-s5': {
+      const { backfillS5EtfHistory } = await import('./etf.js');
+      const endDate = h.arg('end') ? h.ymd(h.arg('end'), '--end') : undefined;
+      const startDate = h.arg('start') ? h.ymd(h.arg('start'), '--start') : undefined;
+      const codes = h.arg('codes')?.split(',').map(c => c.trim().toUpperCase()).filter(Boolean);
+      h.print(await backfillS5EtfHistory(db, {
+        ...(startDate ? { startDate } : {}),
+        ...(endDate ? { endDate } : {}),
+        ...(codes?.length ? { codes } : {}),
+      }));
+      return true;
+    }
     case 'etf-status': {
       const { etfStatus } = await import('./etf.js');
       h.print(etfStatus(db, { date: h.arg('date') }));

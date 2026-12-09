@@ -1,0 +1,124 @@
+# S5 国内 8-ETF Ward HRP 策略部署与运维指南
+
+## 1. 策略定位与边界声明
+
+- **策略标识**: `S5_DOM_HRP_CAP35_CASH` (`v1.0.0`)
+- **发布哈希 (`content_hash`)**: `0bf998c73861072fd537b15e5fbeb5e94dfd377e1721cc9e4eeece3603196628`
+- **实现哈希 (`implementation_sha256`)**: `e72ad8e26d15b3bacc8038f1c86da4858a5ce1cdd9f95577dd08409c2ca6aef7`
+- **研究诊断状态**: `FROZEN` / `RETROSPECTIVE_RESEARCH_DIAGNOSTIC_NOT_QUALIFIED_PIT_NOT_PROSPECTIVE_OOS`
+- **默认准入状态**: **Fail-Closed (`SHADOW_ONLY`)**。在 `StrategyAdmissionStore` 未显式签发有效 `GRANT`（或处于 `SUSPEND` / `REVOKE` / 过期状态）前，`can_present_as_executable` 恒为 `false`，仅产出影子观察报告，不得作为实盘委托依据。
+
+### 资产宇宙（零 QDII）
+
+- **8 只国内风险 ETF (`S5_DOM_HRP_RISK_CODES`)**:
+  - 宽基：`510300.SH`（沪深300）、`510500.SH`（中证500）、`159915.SZ`（创业板）
+  - 红利：`510880.SH`（红利）、`512890.SH`（红利低波）
+  - 商品/黄金：`518880.SH`（黄金）、`159980.SZ`（有色金属）、`159985.SZ`（豆粕）
+- **2 只防御蓄水池 (`S5_DOM_HRP_DEFENSIVE_CODES`)**:
+  - `CASH_EQUIVALENT`（默认，小资金适用；可用现金 + 天天宝自动停泊）
+  - `TREASURY_ETF`（`511010.SH` 5年期国债 ETF，可通过 `--defensive-mode TREASURY_ETF` 显式切换）
+  - `511880.SH`（银华日利，日频回测现金代理同步用）
+
+---
+
+## 2. 数据库隔离与目录权限约定
+
+所有运行数据均使用**三个物理互异的 SQLite 文件**（通过 `realpathSync` 强制校验互异）：
+
+1. `ASHARE_DB_PATH`（默认 `data/ashare/ashare.sqlite`）：公开行情缓存（`trade_cal`、`fund_daily`、`fund_adj`、`fund_nav`）。
+2. `ASHARE_RESEARCH_DB_PATH`（默认 `data/ashare/research.sqlite`）：研究与影子观察库（含独立只追加表 `s5_shadow_observations`，与 V3 研究表隔离）。
+3. `ASHARE_PORTFOLIO_DB_PATH`：私有账户账本（基线、成交事件、费率规则）。
+4. `ASHARE_S5_ADMISSION_DB`（或 `ASHARE_STRATEGY_ADMISSION_DB_PATH`）：私有策略准入账本。**父目录必须为 `0700`，数据库文件必须为 `0600`**，且不得为符号链接。
+
+---
+
+## 3. 首次回填与日常同步流程
+
+### 3.1 历史行情、因果复权与净值回填
+
+```bash
+# 1. 确保交易日历覆盖至当月及年末
+node build/cli/ashareCli.js cal-sync
+
+# 2. 回填 S5 8+2 只 ETF 过去约 400 个自然日的 fund_daily、因果 fund_adj 与 fund_nav
+node build/cli/ashareCli.js etf-backfill-s5
+# 可选指定区间与代码子集：
+# node build/cli/ashareCli.js etf-backfill-s5 --start 20250101 --end 20261209
+```
+
+> 说明：`fetchFreeDataset` 已支持 TDX 日线自动翻页（`offset 0..3200`，上限 4000 根）以及除权除息 `category=1` 与拆分/缩股 `category=11/12` 连续因果复权链。日常 `finance-ashare daily` 亦已将 `S5_DOM_HRP_ALL_CODES` 纳入 `ETF_PIPELINE_CODES`。
+
+---
+
+## 4. 影子观察与月度调仓报告
+
+### 4.1 生成只读月度/日频诊断报告
+
+```bash
+# JSON 结构化报告（默认使用 CASH_EQUIVALENT 防御模式）
+node build/cli/ashareCli.js portfolio-s5-report --account real-main --date 20261130 --format json
+
+# 中文 Markdown 报告
+node build/cli/ashareCli.js portfolio-s5-report --account real-main --date 20261130 --format markdown
+
+# 显式切换为国债 ETF 防御蓄水池模式
+node build/cli/ashareCli.js portfolio-s5-report --account real-main --date 20261130 --defensive-mode TREASURY_ETF
+```
+
+### 4.2 幂等记录影子观察（推荐每日/每月末收盘后运行）
+
+```bash
+node build/cli/ashareCli.js portfolio-s5-shadow-observe --account real-main --date 20261130
+```
+
+- 写入 `research.sqlite` 中的 `s5_shadow_observations` 表（按 `(account_id, as_of, strategy_id, strategy_version, content_hash)` 唯一约束）。
+- 同日同内容重复运行自动返回 `duplicate: true`，不覆写历史记录；若同日内容哈希冲突则报错拒绝覆写。
+
+---
+
+## 5. 实盘准入生命周期管理 (`portfolio-s5-admit`)
+
+在完成 6–12 个月前瞻影子观察与人工审批之前，请保持默认的 `SHADOW_ONLY` 状态。确认审批通过后，按以下受控指令管理准入：
+
+```bash
+# 查看当前准入状态（不会新建库文件）
+node build/cli/ashareCli.js portfolio-s5-admit status --account real-main
+
+# 签发实盘准入（自动确保 0700 目录与 0600 文件权限）
+node build/cli/ashareCli.js portfolio-s5-admit grant \
+  --account real-main \
+  --valid-from 2027-01-01T00:00:00.000Z \
+  --valid-until 2028-01-01T00:00:00.000Z \
+  --operator ops-lead \
+  --note "6-month shadow observation approved"
+
+# 紧急暂停（立刻恢复 SHADOW_ONLY，can_present_as_executable=false）
+node build/cli/ashareCli.js portfolio-s5-admit suspend --account real-main --note "risk review pause"
+
+# 恢复准入
+node build/cli/ashareCli.js portfolio-s5-admit resume --account real-main --note "risk review cleared"
+
+# 永久撤销（不可恢复，须新签发版本）
+node build/cli/ashareCli.js portfolio-s5-admit revoke --account real-main --note "strategy retired"
+```
+
+---
+
+## 6. 私有 MCP 工具接口 (`/private/mcp`)
+
+- **工具名**: `ashare_portfolio_s5_report`（`readOnlyHint: true`，要求 OAuth scope `portfolio:read`）。
+- **端点隔离**: 仅在已认证的 `/private/mcp` 暴露；公网 `/mcp` 调用会立即被 `private_endpoint_required` 拒绝。
+- **可选入参**:
+  - `account_id`: 账户标识（省略时解析唯一已确认真实账户）
+  - `as_of`: `YYYYMMDD`（省略时取最近已收盘交易日）
+  - `defensive_mode`: `CASH_EQUIVALENT` 或 `TREASURY_ETF`
+  - `format`: `json`（默认）或 `markdown`
+
+---
+
+## 7. 核心风控规则核对表
+
+1. **严格因果窗口**: 仅使用 `trade_date <= as_of` 的 `fund_daily` × `fund_adj`，严禁零填充或前向填充缺失 K 线；任一标的在 `as_of` 缺失行情或复权因子，或对齐样本不足 60 个交易日 / 少于 4 只有效资产，引擎立即 fail-closed（`NOT_READY` / `DEGRADED`，零委托腿）。
+2. **月度节律与 L1 死区**: 仅在月末最后一个交易日触发常规再平衡（存在非 S5 存量持仓清退或初始建仓需求时例外），且 L1 权重偏离须 `>= 500 bps`。
+3. **单资产 35% 上限**: Ward HRP（`optimal_leaf_ordering=true`）原始权重超过 `35%` 的部分直接溢出至防御蓄水池，不在其他风险 ETF 间二次摊分。
+4. **执行约束**: 100 份整手、非清退单腿最小成交额 `>= ¥1,000`、`T+1` 可卖份额校验、买入限追价 `+200 bps`、`fund_nav` 滞后 `> 3` 交易日或溢价 `> +250 bps` 拦截买入，并区分 `CASH_READY` 与 `FUNDING_DEPENDENT_ON_SELLS`。

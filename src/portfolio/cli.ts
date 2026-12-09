@@ -1,7 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { existsSync, readFileSync } from 'node:fs';
-import { ashareDbPath } from '../ashare/db.js';
-import { previousTradeDay } from '../ashare/ingest.js';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { ashareDbPath, ashareResearchDbPath, openResearchDb } from '../ashare/db.js';
+import { latestTradeDay, previousTradeDay, shanghaiToday } from '../ashare/ingest.js';
+import type { AdmissionAction } from '../ashare/strategyAdmission.js';
 import {
   DEMO_SNAPSHOT, DEMO_SNAPSHOT_ID, accountSummary, importDemoSnapshot, importSnapshot,
   latestSnapshot, markSnapshotCurrent, readSnapshot, reconcile,
@@ -47,6 +48,8 @@ import {
   EVIDENCE_STATUSES, ensureEvidenceSchema, readEvidenceStatusHistory, recordResearchEvidence,
   revokeResearchEvidence, type EvidenceStatus,
 } from './evidence.js';
+import { buildS5DomHrpReport, recordS5ShadowObservation, renderS5DomHrpMarkdown } from './s5DomHrpEngine.js';
+import { loadS5DomHrpPolicy, recordS5AdmissionAction, type S5DefensiveReservoirMode } from './s5Policy.js';
 import type { PortfolioCliHelpers } from './cliTypes.js';
 
 export type { PortfolioCliHelpers } from './cliTypes.js';
@@ -150,6 +153,15 @@ ${RISK_POLICY_USAGE}
         [--limit N] [--market-db PATH]                 适格 ETF 动态候选筛选（数据缺失显式 DEGRADED）
   portfolio-benchmarks [--start YYYYMMDD] [--end YYYYMMDD] [--market-db PATH]
                                                        事先固定的对照基准比较
+  portfolio-s5-report [--account ID] [--date YYYYMMDD] [--defensive-mode CASH_EQUIVALENT|TREASURY_ETF]
+        [--format json|markdown] [--db PATH] [--market-db PATH] [--admission-db PATH]
+                                                       S5 国内 8-ETF Ward HRP 月度调仓报告（只读）
+  portfolio-s5-admit <grant|suspend|resume|revoke|status> --account ID [--note TEXT]
+        [--valid-from ISO --valid-until ISO] [--operator WHO] [--admission-db PATH]
+                                                       S5 实盘准入账本操作（默认 fail-closed SHADOW_ONLY）
+  portfolio-s5-shadow-observe [--account ID] [--date YYYYMMDD] [--defensive-mode CASH_EQUIVALENT|TREASURY_ETF]
+        [--db PATH] [--market-db PATH] [--research-db PATH] [--admission-db PATH]
+                                                       生成 S5 报告并幂等追加写入 research.sqlite 影子观察表
 `;
 
 /** 严格整数参数：拒绝小数、空串与超出安全整数范围的输入。 */
@@ -1197,6 +1209,167 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
           market?.close();
         }
       } finally {
+        db.close();
+      }
+      return true;
+    }
+    case 'portfolio-s5-report': {
+      const marketPath = h.arg('market-db') ?? ashareDbPath();
+      const dbPath = h.arg('db') ?? portfolioDbPath();
+      const db = openReadOnly(dbPath, marketPath);
+      const market = openMarketCache(marketPath);
+      if (!market) {
+        db.close();
+        throw new Error(`市场缓存不存在（${marketPath}）`);
+      }
+      try {
+        const asOf = h.arg('date')
+          ? h.ymd(h.arg('date'), '--date')
+          : (latestTradeDay(market, shanghaiToday()) ?? shanghaiToday());
+        const rawMode = h.arg('defensive-mode')?.trim().toUpperCase();
+        let defensiveModeOverride: S5DefensiveReservoirMode | undefined;
+        if (rawMode !== undefined) {
+          if (rawMode !== 'CASH_EQUIVALENT' && rawMode !== 'TREASURY_ETF') {
+            throw new Error('--defensive-mode 需要 CASH_EQUIVALENT 或 TREASURY_ETF');
+          }
+          defensiveModeOverride = rawMode;
+        }
+        const format = (h.arg('format') ?? 'json').trim().toLowerCase();
+        if (format !== 'json' && format !== 'markdown') {
+          throw new Error('--format 需要 json 或 markdown');
+        }
+        const report = buildS5DomHrpReport({
+          portfolioDb: db,
+          ashareDb: market,
+          accountId: h.arg('account'),
+          asOf,
+          admissionDbPath: h.arg('admission-db'),
+          defensiveModeOverride,
+        });
+        if (format === 'markdown') {
+          process.stdout.write(renderS5DomHrpMarkdown(report) + '\n');
+        } else {
+          h.print(report);
+        }
+      } finally {
+        market.close();
+        db.close();
+      }
+      return true;
+    }
+    case 'portfolio-s5-admit': {
+      const sub = (h.arg('action') ?? process.argv[3] ?? '').trim().toLowerCase();
+      const accountId = requireArg(h, 'account');
+      const admissionDbPath = h.arg('admission-db');
+      if (sub === 'status') {
+        const asOf = h.arg('date') ? h.ymd(h.arg('date'), '--date') : undefined;
+        const policy = loadS5DomHrpPolicy({ accountId, asOf, admissionDbPath });
+        h.print({
+          account_id: accountId,
+          strategy_id: policy.strategyId,
+          version: policy.version,
+          content_hash: policy.contentHash,
+          admission_status: policy.admissionStatus,
+          can_execute_live: policy.canExecuteLive,
+          admission_reason: policy.admissionReason,
+          latest_action: policy.latestAdmissionAction,
+          valid_from: policy.latestAdmissionValidFrom,
+          valid_until: policy.latestAdmissionValidUntil,
+          admission_db_path: policy.admissionDbPath,
+        });
+        return true;
+      }
+      const actionMap: Record<string, AdmissionAction> = {
+        grant: 'GRANT',
+        suspend: 'SUSPEND',
+        pause: 'SUSPEND',
+        resume: 'RESUME',
+        revoke: 'REVOKE',
+      };
+      const action = actionMap[sub];
+      if (!action) {
+        throw new Error('用法: portfolio-s5-admit <grant|suspend|resume|revoke|status> --account ID ...');
+      }
+      const reason = requireArg(h, 'note');
+      const res = recordS5AdmissionAction({
+        action,
+        accountId,
+        reason,
+        operator: h.arg('operator'),
+        validFrom: h.arg('valid-from'),
+        validUntil: h.arg('valid-until'),
+        admissionDbPath,
+      });
+      h.print({
+        recorded: res.recorded,
+        account_id: res.account_id,
+        strategy_id: res.strategy_id,
+        version: res.version,
+        content_hash: res.content_hash,
+        admission_status: res.policy.admissionStatus,
+        can_execute_live: res.policy.canExecuteLive,
+        admission_db_path: res.admission_db_path,
+      });
+      return true;
+    }
+    case 'portfolio-s5-shadow-observe': {
+      const marketPath = h.arg('market-db') ?? ashareDbPath();
+      const researchPath = h.arg('research-db') ?? ashareResearchDbPath();
+      const portfolioPath = h.arg('db') ?? portfolioDbPath();
+      const realPaths = new Map<string, string>();
+      for (const [role, p] of [['ashare', marketPath], ['research', researchPath], ['portfolio', portfolioPath]] as const) {
+        let key = p;
+        try { key = realpathSync(p); } catch { /* file may not exist yet */ }
+        const prev = realPaths.get(key);
+        if (prev) throw new Error(`S5 影子观察拒绝共享库路径: ${role} 与 ${prev} 指向同一文件 (${key})`);
+        realPaths.set(key, role);
+      }
+      const db = openReadOnly(portfolioPath, marketPath);
+      const market = openMarketCache(marketPath);
+      if (!market) {
+        db.close();
+        throw new Error(`市场缓存不存在（${marketPath}）`);
+      }
+      const researchDb = openResearchDb(researchPath, marketPath);
+      try {
+        const asOf = h.arg('date')
+          ? h.ymd(h.arg('date'), '--date')
+          : (latestTradeDay(market, shanghaiToday()) ?? shanghaiToday());
+        const rawMode = h.arg('defensive-mode')?.trim().toUpperCase();
+        let defensiveModeOverride: S5DefensiveReservoirMode | undefined;
+        if (rawMode !== undefined) {
+          if (rawMode !== 'CASH_EQUIVALENT' && rawMode !== 'TREASURY_ETF') {
+            throw new Error('--defensive-mode 需要 CASH_EQUIVALENT 或 TREASURY_ETF');
+          }
+          defensiveModeOverride = rawMode;
+        }
+        const report = buildS5DomHrpReport({
+          portfolioDb: db,
+          ashareDb: market,
+          researchDb,
+          accountId: h.arg('account'),
+          asOf,
+          admissionDbPath: h.arg('admission-db'),
+          defensiveModeOverride,
+        });
+        const observation = recordS5ShadowObservation(researchDb, report);
+        h.print({
+          observation,
+          report_summary: {
+            as_of: report.as_of,
+            account_id: report.account_id,
+            status: report.status,
+            admission_status: report.admission_status,
+            can_present_as_executable: report.can_present_as_executable,
+            rebalance_decision: report.cadence.rebalance_decision,
+            l1_distance: report.allocation.l1_distance,
+            legs_count: report.legs.length,
+          },
+          research_db: researchPath,
+        });
+      } finally {
+        researchDb.close();
+        market.close();
         db.close();
       }
       return true;

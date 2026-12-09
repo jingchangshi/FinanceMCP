@@ -3,7 +3,7 @@ import { callWithRetry, fetchAll, withSyncDb } from './fetch.js';
 import { upsertRows } from './db.js';
 import { addDays, isTradeDay, latestTradeDay, previousTradeDay, shanghaiToday, syncTradeCal, tradeDaysBetween } from './ingest.js';
 import { adjustmentRatio, AdjustMode, DataQueryError, parseYmd } from './data.js';
-import { ETF_CANDIDATE_DECLARATIONS, ETF_UNIVERSE } from './etfDeclarations.js';
+import { ETF_CANDIDATE_DECLARATIONS, ETF_UNIVERSE, S5_DOM_HRP_ALL_CODES } from './etfDeclarations.js';
 import { BASKET_CODES } from '../contracts/benchmarkDefinitions.js';
 import { discoverEtfUniverse, ETF_DYNAMIC_SYNC_LIMIT } from './etfResearch.js';
 
@@ -616,7 +616,7 @@ export const ETF_CANDIDATE_CODES: readonly string[] = ETF_CANDIDATE_DECLARATIONS
  * 日频流水线需要的全部代码：五只真实持仓在前（优先保障），其后是已声明的候选池。
  * 去重后持仓仍然排在第一位，逐代码兜底时先补持仓。
  */
-export const ETF_PIPELINE_CODES: readonly string[] = [...new Set([...ETF_UNIVERSE, ...ETF_CANDIDATE_CODES])];
+export const ETF_PIPELINE_CODES: readonly string[] = [...new Set([...ETF_UNIVERSE, ...ETF_CANDIDATE_CODES, ...S5_DOM_HRP_ALL_CODES])];
 
 /** 候选池日线回看窗口（自然日）：60 根评分窗口 + 流动性 20 根，留足节假日余量。 */
 export const ETF_CANDIDATE_HISTORY_DAYS = 120;
@@ -1540,4 +1540,119 @@ export function etfStatus(db: DatabaseSync, q: { date?: unknown } = {}): EtfStat
     : base.codes.every(c => c.status === 'READY') && !base.quality.reasons.length ? 'READY' : 'DEGRADED';
   base.last_sync = db.prepare('SELECT dataset, key, rows, status, synced_at FROM fund_sync_log ORDER BY synced_at DESC LIMIT 10').all() as any[];
   return base;
+}
+
+export type S5BackfillRouter = (
+  api: string,
+  params: Record<string, any>,
+  db: DatabaseSync | null,
+) => Promise<Record<string, any>[]>;
+
+export interface S5BackfillOptions {
+  startDate?: string;
+  endDate?: string;
+  codes?: readonly string[];
+}
+
+export interface S5BackfillSummary {
+  start_date: string;
+  end_date: string;
+  codes: string[];
+  fund_daily_rows: Record<string, number>;
+  fund_adj_rows: Record<string, number>;
+  fund_nav_rows: Record<string, number>;
+  errors: string[];
+}
+
+/**
+ * Backfill `fund_daily`, causal `fund_adj`, and `fund_nav` for the S5 domestic
+ * 8+2 ETF universe (defaulting to ~400 calendar days before `endDate`).
+ */
+export async function backfillS5EtfHistory(
+  db: DatabaseSync,
+  routerOrOptions?: S5BackfillRouter | S5BackfillOptions,
+  maybeOptions?: S5BackfillOptions,
+): Promise<S5BackfillSummary> {
+  const customRouter = typeof routerOrOptions === 'function' ? routerOrOptions : null;
+  const options = (typeof routerOrOptions === 'function' ? maybeOptions : routerOrOptions) ?? {};
+
+  return withSyncDb(db, async () => {
+    assertEtfSchema(db);
+    ensureFundNavTable(db);
+    const endDate = options.endDate ?? latestTradeDay(db, shanghaiToday()) ?? shanghaiToday();
+    const startDate = options.startDate ?? addDays(endDate, -400);
+    const codes = [...new Set(options.codes ?? S5_DOM_HRP_ALL_CODES)];
+    const router: S5BackfillRouter = customRouter ?? ((api, params) => fetchAll(api, params));
+
+    const fund_daily_rows: Record<string, number> = {};
+    const fund_adj_rows: Record<string, number> = {};
+    const fund_nav_rows: Record<string, number> = {};
+    const errors: string[] = [];
+
+    for (const code of codes) {
+      try {
+        const rawBars = await router('fund_daily', { ts_code: code, start_date: startDate, end_date: endDate }, db);
+        const validBars = rawBars.filter(
+          r => r.trade_date >= startDate && r.trade_date <= endDate && validateFundBar(r).valid,
+        ).map(r => ({
+          ts_code: r.ts_code || code,
+          trade_date: r.trade_date,
+          open: r.open,
+          high: r.high,
+          low: r.low,
+          close: r.close,
+          pre_close: r.pre_close ?? null,
+          change: r.change ?? null,
+          pct_chg: r.pct_chg ?? null,
+          vol: r.vol ?? null,
+          amount: r.amount ?? null,
+        }));
+        const dailyWritten = upsertRows(db, 'fund_daily', FUND_DAILY_BAR_COLS, validBars);
+        fund_daily_rows[code] = dailyWritten;
+        logFundSync(db, 'fund_daily_s5', `${code}:${startDate}-${endDate}`, dailyWritten, dailyWritten ? 'ok' : 'empty');
+      } catch (e: any) {
+        const msg = String(e?.message ?? e);
+        fund_daily_rows[code] = 0;
+        errors.push(`fund_daily ${code}: ${msg}`);
+        logFundSync(db, 'fund_daily_s5', `${code}:${startDate}-${endDate}`, 0, 'failed', msg);
+      }
+
+      try {
+        const adjRows = (await router('fund_adj', { ts_code: code, start_date: startDate, end_date: endDate }, db))
+          .filter(r => r.trade_date && r.adj_factor != null && Number(r.adj_factor) > 0)
+          .map(r => ({ ts_code: r.ts_code || code, trade_date: r.trade_date, adj_factor: Number(r.adj_factor) }));
+        const adjWritten = upsertRows(db, 'fund_adj', FUND_ADJ_COLS, adjRows);
+        fund_adj_rows[code] = adjWritten;
+        logFundSync(db, 'fund_adj_s5', `${code}:${startDate}-${endDate}`, adjWritten, adjWritten ? 'ok' : 'empty');
+      } catch (e: any) {
+        const msg = String(e?.message ?? e);
+        fund_adj_rows[code] = 0;
+        errors.push(`fund_adj ${code}: ${msg}`);
+        logFundSync(db, 'fund_adj_s5', `${code}:${startDate}-${endDate}`, 0, 'failed', msg);
+      }
+
+      try {
+        const navRows = (await router('fund_nav', { ts_code: code, end_date: endDate, limit: 30 }, db))
+          .filter(r => r.nav_date && r.nav_date <= endDate && r.unit_nav != null && Number(r.unit_nav) > 0)
+          .map(r => ({
+            ts_code: r.ts_code || code,
+            ann_date: r.ann_date ?? null,
+            nav_date: r.nav_date,
+            unit_nav: Number(r.unit_nav),
+            accum_nav: r.accum_nav != null ? Number(r.accum_nav) : null,
+            adj_nav: r.adj_nav != null ? Number(r.adj_nav) : null,
+          }));
+        const navWritten = upsertRows(db, 'fund_nav', FUND_NAV_COLS, navRows);
+        fund_nav_rows[code] = navWritten;
+        logFundSync(db, 'fund_nav_s5', `${code}:${endDate}`, navWritten, navWritten ? 'ok' : 'empty');
+      } catch (e: any) {
+        const msg = String(e?.message ?? e);
+        fund_nav_rows[code] = 0;
+        errors.push(`fund_nav ${code}: ${msg}`);
+        logFundSync(db, 'fund_nav_s5', `${code}:${endDate}`, 0, 'failed', msg);
+      }
+    }
+
+    return { start_date: startDate, end_date: endDate, codes, fund_daily_rows, fund_adj_rows, fund_nav_rows, errors };
+  });
 }

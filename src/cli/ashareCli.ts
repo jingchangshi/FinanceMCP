@@ -14,6 +14,8 @@ const USAGE = `用法: finance-ashare <command> [options]
   pool-eval --start YYYYMMDD --end YYYYMMDD [--horizon 5] [--research]  股票池历史实际表现（截至 end，研究记录）
   status [--date YYYYMMDD]                                       数据完整性状态
   etf-sync --start YYYYMMDD [--end YYYYMMDD] [--refresh]         同步五只 ETF 的基础信息/日线/复权/份额（独立 fund_* 表）
+  etf-backfill-s5 [--start YYYYMMDD] [--end YYYYMMDD] [--codes a,b]
+                                                                 回填 S5 国内 8+2 ETF 的日线/因果复权/单位净值（默认约 400 自然日）
   etf-status [--date YYYYMMDD]                                   ETF 数据状态（最新日线、逐只就绪度、份额可得性）
   etf-quotes [--codes a,b] [--start YYYYMMDD] [--end YYYYMMDD] [--adjust none|qfq|hfq]   ETF 行情快照（含单位换算、复权、份额、质量标记与 fee 基金费率块）
   acceptance [--days 3] [--end YYYYMMDD] [--strict-ready] [--allow-degraded]
@@ -52,6 +54,12 @@ const USAGE = `用法: finance-ashare <command> [options]
   portfolio-news-evidence <import|list>                          本地可核验消息/公告证据
   portfolio-confirm-no-trades --recorded-by WHO --confirm [--account ID] [--date YYYYMMDD]
                                                                  一键确认无新交易并自动刷新日报简报缓存
+  portfolio-s5-report [--account ID] [--date YYYYMMDD] [--defensive-mode CASH_EQUIVALENT|TREASURY_ETF] [--format json|markdown]
+                                                                 S5 国内 8-ETF Ward HRP 月度调仓报告（只读）
+  portfolio-s5-admit <grant|suspend|resume|revoke|status> --account ID [--note TEXT] [--valid-from ISO --valid-until ISO]
+                                                                 S5 实盘准入账本管理（默认 fail-closed SHADOW_ONLY）
+  portfolio-s5-shadow-observe [--account ID] [--date YYYYMMDD] [--defensive-mode CASH_EQUIVALENT|TREASURY_ETF]
+                                                                 S5 影子观察幂等写入 research.sqlite
   oauth-client-create --name NAME --redirect-uri URI[,URI...] [--auth-method client_secret_post|client_secret_basic|none] [--db PATH]
                                                                  创建 OAuth 2.1 客户端（供 Gemini/ChatGPT 自定义 MCP 连接）
   oauth-client-list [--db PATH]                                  列出已注册的 OAuth 客户端`;

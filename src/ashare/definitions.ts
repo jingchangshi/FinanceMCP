@@ -503,6 +503,23 @@ export const portfolioToolDefinitions: { name: string; description: string; inpu
     annotations: READ_ONLY,
     securitySchemes: PRIVATE_READ_SCHEMES,
   },
+  {
+    name: 'ashare_portfolio_s5_report',
+    description: `S5 国内 8-ETF Ward HRP（单资产 35% 上限 + 现金/国债防御溢出）月度再平衡只读报告。严格使用截止 as_of 的因果复权收益（零 QDII、零前视偏差），检查月末交易日门控、L1 500bps 死区、100 份整手与 >=1000 元最小腿、东财白名单费率、基金净值滞后（<=3 交易日）与溢价红灯（<=250bps），以及 StrategyAdmissionStore 实盘准入状态（未准入一律 SHADOW_ONLY，can_present_as_executable=false）。${PORTFOLIO_NOTE} 只在 /private/mcp 提供。`,
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        account_id: { type: 'string', description: '账户标识；省略使用本部署唯一真实账户' },
+        as_of: { type: 'string', description: '目标交易日 YYYYMMDD；缺省取最近已收盘交易日' },
+        defensive_mode: { type: 'string', enum: ['CASH_EQUIVALENT', 'TREASURY_ETF'], description: '可选：覆盖防御蓄水池模式（CASH_EQUIVALENT 或 TREASURY_ETF）' },
+        format: { type: 'string', enum: ['json', 'markdown'], description: '输出格式，默认 json；markdown 返回可读中文报告' },
+      },
+      required: [],
+    },
+    annotations: READ_ONLY,
+    securitySchemes: PRIVATE_READ_SCHEMES,
+  },
 ];
 
 export const PORTFOLIO_TOOL_NAMES = new Set(portfolioToolDefinitions.map(t => t.name));
