@@ -24,12 +24,22 @@ after(() => {
   rmSync(tempRoot, { recursive: true, force: true });
 });
 
-function createHarness(name, { envContent = 'ASHARE_PRIMARY_STRATEGY=s5\n' } = {}) {
+const DEFAULT_MOCK_REPORT_JSON = `{
+  "as_of": "20261209",
+  "status": "OK",
+  "admission_status": "APPROVED_LIVE",
+  "can_present_as_executable": true,
+  "cadence": { "rebalance_decision": "HOLD_OFF_CADENCE" },
+  "legs": []
+}`;
+
+function createHarness(name, { envContent = 'ASHARE_PRIMARY_STRATEGY=s5\n', reportJson = DEFAULT_MOCK_REPORT_JSON } = {}) {
   const root = join(tempRoot, name);
   const binDir = join(root, 'bin');
   const systemdDir = join(root, 'systemd-user');
   const logFile = join(root, 'invocations.log');
   const envFile = join(root, '.env');
+  const reportFixture = join(root, 'mock-report.json');
   const mockUpgrade = join(root, 'mock-upgrade.sh');
   const mockShadow = join(root, 'mock-shadow.sh');
 
@@ -37,22 +47,14 @@ function createHarness(name, { envContent = 'ASHARE_PRIMARY_STRATEGY=s5\n' } = {
   mkdirSync(systemdDir, { recursive: true });
   writeFileSync(logFile, '', 'utf8');
   writeFileSync(envFile, envContent, 'utf8');
+  writeFileSync(reportFixture, reportJson, 'utf8');
 
   const dockerBin = join(binDir, 'docker');
   writeFileSync(dockerBin, `#!/usr/bin/env bash
 set -euo pipefail
 printf 'docker %s\\n' "$*" >> "$MOCK_LOG"
 if printf '%s ' "$*" | grep -q 'portfolio-s5-report'; then
-  cat <<'JSON'
-{
-  "as_of": "20261209",
-  "status": "OK",
-  "admission_status": "APPROVED_LIVE",
-  "can_present_as_executable": true,
-  "cadence": { "rebalance_decision": "HOLD_OFF_CADENCE" },
-  "legs": []
-}
-JSON
+  cat "$MOCK_REPORT_JSON"
 fi
 `, 'utf8');
   chmodSync(dockerBin, 0o755);
@@ -84,6 +86,7 @@ printf 'shadow account=%s container=%s %s\\n' "\${ASHARE_ACCOUNT_ID:-}" "\${ASHA
         ...process.env,
         PATH: `${binDir}:${process.env.PATH ?? '/usr/bin:/bin'}`,
         MOCK_LOG: logFile,
+        MOCK_REPORT_JSON: reportFixture,
         ASHARE_UPGRADE_SCRIPT: mockUpgrade,
         ASHARE_S5_SHADOW_SCRIPT: mockShadow,
         ASHARE_ENV_FILE: envFile,
@@ -152,10 +155,16 @@ test('Case 2: full mocked run writes systemd drop-in, reloads daemon, backfills,
   const iso000Z = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.000Z$/;
   assert.match(grantMatch[1], iso000Z);
   assert.match(grantMatch[2], iso000Z);
-  assert.equal(
-    Date.parse(grantMatch[2]) - Date.parse(grantMatch[1]),
-    365 * 86400000,
-    'valid_until - valid_from must equal valid_days * 86400s',
+  assert.match(grantMatch[1], /T00:00:00\.000Z$/);
+  const todayYmdFormatted = new Date().toISOString().slice(0, 10);
+  assert.ok(
+    grantMatch[1] <= `${todayYmdFormatted}T07:00:00.000Z`,
+    `--valid-from (${grantMatch[1]}) must be <= ${todayYmdFormatted}T07:00:00.000Z for post-15:00 CST cutovers`,
+  );
+  const spanMs = Date.parse(grantMatch[2]) - Date.parse(grantMatch[1]);
+  assert.ok(
+    spanMs >= (365 + 4) * 86400000 && spanMs < (365 + 5) * 86400000,
+    `valid_until - valid_from must cover 4d lookback + valid_days (got ${spanMs}ms)`,
   );
 
   assert.match(calls[5], /^shadow account=acct-s5 container=mock-ashare-container/);
@@ -183,4 +192,26 @@ test('Case 3: refuses with non-zero exit when .env sets ASHARE_PRIMARY_STRATEGY=
   assert.match(res.stderr, /ASHARE_PRIMARY_STRATEGY=v3/);
   assert.equal(calls.length, 0, 'must abort before invoking upgrade/systemd/docker');
   assert.equal(readdirSync(systemdDir).length, 0);
+});
+
+test('Case 4: Step 8/8 diagnostic output prints reasons=["missing_asof_bar"] when report status is DEGRADED', () => {
+  const { run } = createHarness('case4-degraded-reasons', {
+    reportJson: JSON.stringify({
+      as_of: '20261209',
+      status: 'DEGRADED',
+      reasons: ['missing_asof_bar'],
+      admission_status: 'APPROVED_LIVE',
+      can_present_as_executable: false,
+      cadence: { rebalance_decision: 'HOLD_OFF_CADENCE' },
+      legs: [],
+    }),
+  });
+  const { res } = run(['--account', 'acct-s5', '--skip-backfill', '--skip-grant']);
+
+  assert.equal(res.status, 0, `stderr:\n${res.stderr}\nstdout:\n${res.stdout}`);
+  assert.match(res.stdout, /status=DEGRADED/);
+  assert.ok(
+    res.stdout.includes('reasons=["missing_asof_bar"]'),
+    `expected reasons=["missing_asof_bar"] in stdout:\n${res.stdout}`,
+  );
 });

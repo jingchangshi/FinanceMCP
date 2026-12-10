@@ -183,7 +183,7 @@ else
   read -r VALID_FROM VALID_UNTIL <<<"$(node -e '
     const days = Number(process.argv[1]);
     const now = new Date();
-    const from = now.toISOString().replace(/\.\d{3}Z$/, ".000Z");
+    const from = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 4)).toISOString();
     const until = new Date(now.getTime() + days * 86400000).toISOString().replace(/\.\d{3}Z$/, ".000Z");
     process.stdout.write(`${from} ${until}\n`);
   ' "$VALID_DAYS")"
@@ -224,6 +224,9 @@ else
     console.log(`can_present_as_executable=${r.can_present_as_executable ?? "null"}`);
     console.log(`rebalance_decision=${rebalanceDecision ?? "null"}`);
     console.log(`legs.length=${legsLen}`);
+    if (r.status !== "OK") {
+      console.log(`reasons=${JSON.stringify(r.reasons ?? [])}`);
+    }
   '
   echo "Reminder: paste docs/chatgpt-private-s5-prompt.md into ChatGPT Web and refresh the FinanceMCP Private connector if needed."
 fi

@@ -27,6 +27,7 @@ process.env.ASHARE_PRIVATE_PORTFOLIO_TOKEN = 'test-s5-private-token';
 process.env.ASHARE_PORTFOLIO_ENABLED = '1';
 
 const { openAshareDb, openResearchDb, upsertRows } = await import('../build/ashare/db.js');
+const { backfillS5EtfHistory } = await import('../build/ashare/etf.js');
 const { xdxrReferencePreClose } = await import('../build/ashare/freeProviderRouter.js');
 const { S5_DOM_HRP_RISK_CODES, S5_DOM_HRP_DEFENSIVE_CODES } = await import('../build/ashare/etfDeclarations.js');
 const { loadCausalEtfAdjustedReturns } = await import('../build/ashare/etfReturns.js');
@@ -786,6 +787,172 @@ test('Partial-overlap transition: holding 518880.SH + legacy 516080.SH exits 516
   } finally {
     pPortfolioDb.close();
     pAshareDb.close();
+  }
+});
+
+test('recordS5ShadowObservation revisions & strict conflict guard', () => {
+  const revResearchPath = join(dir, 'research-revisions.sqlite');
+  const revAshareStubPath = join(dir, 'ashare-revisions-stub.sqlite');
+  const rdb = openResearchDb(revResearchPath, revAshareStubPath);
+
+  const makeReport = ({
+    accountId = 'real-main',
+    asOf = '20261210',
+    status = 'OK',
+    admissionStatus = 'SHADOW_ONLY',
+    totalAssetsCents = 6_905_200,
+    l1Distance = 0.25,
+    generatedAt = '2026-12-10T07:30:00.000Z',
+  } = {}) => ({
+    account_id: accountId,
+    as_of: asOf,
+    generated_at: generatedAt,
+    status,
+    admission_status: admissionStatus,
+    strategy: {
+      id: 'S5_DOM_HRP_CAP35_CASH',
+      version: '1.0.0',
+      content_hash: S5_DOM_HRP_CONTENT_HASH,
+    },
+    cadence: { rebalance_decision: 'REBALANCE' },
+    allocation: {
+      rebalance_triggered: true,
+      l1_distance: l1Distance,
+      defensive_overflow_weight: 0.1,
+      target_weights: { '518880.SH': 0.35, '510300.SH': 0.55 },
+    },
+    account: { total_assets_cents: totalAssetsCents },
+    config: { defensive_reservoir_mode: 'CASH' },
+    legs: [],
+  });
+
+  try {
+    // 1) Prior SHADOW_ONLY -> subsequent APPROVED_LIVE appends to revisions and leaves base row unchanged
+    const shadowBase = makeReport({ asOf: '20261210', status: 'OK', admissionStatus: 'SHADOW_ONLY' });
+    const baseObs = recordS5ShadowObservation(rdb, shadowBase);
+    assert.equal(baseObs.inserted, true);
+    assert.equal(baseObs.superseded, false);
+
+    const liveRevised = makeReport({ asOf: '20261210', status: 'OK', admissionStatus: 'APPROVED_LIVE' });
+    const rev1 = recordS5ShadowObservation(rdb, liveRevised);
+    assert.equal(rev1.superseded, true);
+    assert.equal(rev1.inserted, true);
+    assert.equal(rev1.supersede_reason, 'admission_status_changed');
+    assert.equal(rev1.parent_observation_id, baseObs.observation_id);
+
+    const baseCount = rdb.prepare('SELECT COUNT(*) n FROM s5_shadow_observations WHERE as_of = ?').get('20261210').n;
+    assert.equal(baseCount, 1);
+    const baseRow = rdb.prepare('SELECT observation_id, admission_status, report_sha256 FROM s5_shadow_observations WHERE as_of = ?').get('20261210');
+    assert.equal(baseRow.observation_id, baseObs.observation_id);
+    assert.equal(baseRow.admission_status, 'SHADOW_ONLY');
+    assert.equal(baseRow.report_sha256, baseObs.report_sha256);
+
+    // Repeating identical revised report returns duplicate === true, superseded === true, same revision_id
+    const rev1Dup = recordS5ShadowObservation(rdb, {
+      ...liveRevised,
+      generated_at: '2026-12-10T08:00:00.000Z',
+    });
+    assert.equal(rev1Dup.duplicate, true);
+    assert.equal(rev1Dup.inserted, false);
+    assert.equal(rev1Dup.superseded, true);
+    assert.equal(rev1Dup.observation_id, rev1.observation_id);
+
+    // 2) Prior NOT_READY (with APPROVED_LIVE) -> subsequent OK (with APPROVED_LIVE) -> prior_observation_not_ok
+    const notReadyBase = makeReport({ asOf: '20261211', status: 'NOT_READY', admissionStatus: 'APPROVED_LIVE' });
+    const nrObs = recordS5ShadowObservation(rdb, notReadyBase);
+    assert.equal(nrObs.inserted, true);
+
+    const okRevised = makeReport({ asOf: '20261211', status: 'OK', admissionStatus: 'APPROVED_LIVE' });
+    const nrRev = recordS5ShadowObservation(rdb, okRevised);
+    assert.equal(nrRev.superseded, true);
+    assert.equal(nrRev.inserted, true);
+    assert.equal(nrRev.supersede_reason, 'prior_observation_not_ok');
+    assert.equal(nrRev.parent_observation_id, nrObs.observation_id);
+
+    // 3) Conflicting OK report with identical admission_status and allowSupersede unset/false throws conflict
+    const conflictBase = makeReport({ asOf: '20261212', status: 'OK', admissionStatus: 'APPROVED_LIVE', totalAssetsCents: 6_905_200 });
+    recordS5ShadowObservation(rdb, conflictBase);
+
+    const conflictingOk = makeReport({ asOf: '20261212', status: 'OK', admissionStatus: 'APPROVED_LIVE', totalAssetsCents: 7_000_000 });
+    assert.throws(
+      () => recordS5ShadowObservation(rdb, conflictingOk),
+      /s5_shadow_observation_conflict/,
+    );
+    assert.throws(
+      () => recordS5ShadowObservation(rdb, conflictingOk, { allowSupersede: false }),
+      /s5_shadow_observation_conflict/,
+    );
+
+    // 4) Same conflicting OK report with { allowSupersede: true } appends cleanly with explicit_supersede
+    const explicitRev = recordS5ShadowObservation(rdb, conflictingOk, { allowSupersede: true });
+    assert.equal(explicitRev.superseded, true);
+    assert.equal(explicitRev.inserted, true);
+    assert.equal(explicitRev.supersede_reason, 'explicit_supersede');
+  } finally {
+    rdb.close();
+  }
+});
+
+test('backfillS5EtfHistory enforces pre-close vs post-close cutoff using deterministic nowMs', async () => {
+  const bfDbPath = join(dir, 'ashare-backfill-nowms.sqlite');
+  const bfDb = openAshareDb(bfDbPath);
+  const testCode = '518880.SH';
+
+  try {
+    const { calRows } = buildFullMonthCalendar('20261201', 10);
+    upsertRows(bfDb, 'trade_cal', ['cal_date', 'is_open', 'pretrade_date'], calRows);
+
+    const mockRouter = async (api) => {
+      if (api === 'fund_daily') {
+        return [
+          { ts_code: testCode, trade_date: '20261209', open: 6.1, high: 6.15, low: 6.08, close: 6.12, pre_close: 6.09, change: 0.03, pct_chg: 0.49, vol: 10000, amount: 6120 },
+          { ts_code: testCode, trade_date: '20261210', open: 6.13, high: 6.2, low: 6.11, close: 6.18, pre_close: 6.12, change: 0.06, pct_chg: 0.98, vol: 12000, amount: 7416 },
+        ];
+      }
+      if (api === 'fund_adj') {
+        return [
+          { ts_code: testCode, trade_date: '20261209', adj_factor: 1.0 },
+          { ts_code: testCode, trade_date: '20261210', adj_factor: 1.0 },
+        ];
+      }
+      if (api === 'fund_nav') {
+        return [
+          { ts_code: testCode, ann_date: '20261209', nav_date: '20261209', unit_nav: 6.11, accum_nav: 6.11, adj_nav: 6.11 },
+          { ts_code: testCode, ann_date: '20261210', nav_date: '20261210', unit_nav: 6.17, accum_nav: 6.17, adj_nav: 6.17 },
+        ];
+      }
+      return [];
+    };
+
+    // Pre-close: 2026-12-10 13:50:00+08:00 (before 15:05 CST close)
+    const preCloseMs = Date.parse('2026-12-10T13:50:00+08:00');
+    const preSummary = await backfillS5EtfHistory(bfDb, mockRouter, {
+      codes: [testCode],
+      nowMs: preCloseMs,
+    });
+    assert.equal(preSummary.end_date, '20261209');
+    const preDailyDates = bfDb.prepare('SELECT trade_date FROM fund_daily WHERE ts_code = ? ORDER BY trade_date').all(testCode).map(r => r.trade_date);
+    const preAdjDates = bfDb.prepare('SELECT trade_date FROM fund_adj WHERE ts_code = ? ORDER BY trade_date').all(testCode).map(r => r.trade_date);
+    assert.deepEqual(preDailyDates, ['20261209']);
+    assert.deepEqual(preAdjDates, ['20261209']);
+    assert.ok(preDailyDates.every(d => d <= '20261209'));
+    assert.ok(preAdjDates.every(d => d <= '20261209'));
+
+    // Post-close: 2026-12-10 15:10:00+08:00 (after 15:05 CST close)
+    const postCloseMs = Date.parse('2026-12-10T15:10:00+08:00');
+    const postSummary = await backfillS5EtfHistory(bfDb, mockRouter, {
+      codes: [testCode],
+      nowMs: postCloseMs,
+    });
+    assert.equal(postSummary.end_date, '20261210');
+    const postDailyDates = bfDb.prepare('SELECT trade_date FROM fund_daily WHERE ts_code = ? ORDER BY trade_date').all(testCode).map(r => r.trade_date);
+    const postAdjDates = bfDb.prepare('SELECT trade_date FROM fund_adj WHERE ts_code = ? ORDER BY trade_date').all(testCode).map(r => r.trade_date);
+    const postNavDates = bfDb.prepare('SELECT nav_date FROM fund_nav WHERE ts_code = ? ORDER BY nav_date').all(testCode).map(r => r.nav_date);
+    assert.deepEqual(postDailyDates, ['20261209', '20261210']);
+    assert.deepEqual(postAdjDates, ['20261209', '20261210']);
+    assert.deepEqual(postNavDates, ['20261209', '20261210']);
+  } finally {
+    bfDb.close();
   }
 });
 

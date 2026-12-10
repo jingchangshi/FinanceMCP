@@ -1,7 +1,9 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { ashareDbPath, ashareResearchDbPath, openResearchDb } from '../ashare/db.js';
-import { latestTradeDay, previousTradeDay, shanghaiToday } from '../ashare/ingest.js';
+import { isFinalAshareClose } from '../ashare/freeProviderRouter.js';
+import { addDays, latestTradeDay, previousTradeDay, shanghaiToday } from '../ashare/ingest.js';
+import { resolveResearchDate } from '../ashare/researchDate.js';
 import type { AdmissionAction } from '../ashare/strategyAdmission.js';
 import {
   DEMO_SNAPSHOT, DEMO_SNAPSHOT_ID, accountSummary, importDemoSnapshot, importSnapshot,
@@ -160,7 +162,7 @@ ${RISK_POLICY_USAGE}
         [--valid-from ISO --valid-until ISO] [--operator WHO] [--admission-db PATH]
                                                        S5 实盘准入账本操作（默认 fail-closed SHADOW_ONLY）
   portfolio-s5-shadow-observe [--account ID] [--date YYYYMMDD] [--defensive-mode CASH_EQUIVALENT|TREASURY_ETF]
-        [--db PATH] [--market-db PATH] [--research-db PATH] [--admission-db PATH]
+        [--db PATH] [--market-db PATH] [--research-db PATH] [--admission-db PATH] [--allow-supersede]
                                                        生成 S5 报告并幂等追加写入 research.sqlite 影子观察表
 `;
 
@@ -178,6 +180,15 @@ function requireArg(h: PortfolioCliHelpers, name: string): string {
   const value = h.arg(name);
   if (value === undefined || value.trim() === '') throw new Error(`需要 --${name}`);
   return value.trim();
+}
+
+function defaultClosedS5Date(market: DatabaseSync): string {
+  const candidate =
+    resolveResearchDate(market).latest_closed_trade_date
+    ?? latestTradeDay(market, shanghaiToday())
+    ?? shanghaiToday();
+  if (isFinalAshareClose(candidate)) return candidate;
+  return latestTradeDay(market, addDays(candidate, -1)) ?? addDays(candidate, -1);
 }
 
 /**
@@ -1225,7 +1236,7 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
       try {
         const asOf = h.arg('date')
           ? h.ymd(h.arg('date'), '--date')
-          : (latestTradeDay(market, shanghaiToday()) ?? shanghaiToday());
+          : defaultClosedS5Date(market);
         const rawMode = h.arg('defensive-mode')?.trim().toUpperCase();
         let defensiveModeOverride: S5DefensiveReservoirMode | undefined;
         if (rawMode !== undefined) {
@@ -1348,7 +1359,8 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
       try {
         const asOf = h.arg('date')
           ? h.ymd(h.arg('date'), '--date')
-          : (latestTradeDay(market, shanghaiToday()) ?? shanghaiToday());
+          : defaultClosedS5Date(market);
+        const allowSupersede = Boolean(h.flag('allow-supersede'));
         const rawMode = h.arg('defensive-mode')?.trim().toUpperCase();
         let defensiveModeOverride: S5DefensiveReservoirMode | undefined;
         if (rawMode !== undefined) {
@@ -1366,7 +1378,7 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
           admissionDbPath: h.arg('admission-db'),
           defensiveModeOverride,
         });
-        const observation = recordS5ShadowObservation(researchDb, report);
+        const observation = recordS5ShadowObservation(researchDb, report, { allowSupersede });
         h.print({
           observation,
           report_summary: {

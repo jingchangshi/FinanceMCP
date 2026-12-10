@@ -966,11 +966,19 @@ export function renderS5DomHrpMarkdown(report: S5DomHrpReport): string {
   return lines.join('\n');
 }
 
+export type S5ShadowSupersedeReason =
+  | 'prior_observation_not_ok'
+  | 'admission_status_changed'
+  | 'explicit_supersede';
+
 export interface S5ShadowObservationRecord {
   observation_id: string;
   inserted: boolean;
   duplicate: boolean;
   conflict: boolean;
+  superseded: boolean;
+  parent_observation_id?: string;
+  supersede_reason?: S5ShadowSupersedeReason;
   account_id: string;
   as_of: string;
   strategy_id: string;
@@ -1000,11 +1008,34 @@ CREATE TABLE IF NOT EXISTS s5_shadow_observations (
   recorded_at TEXT NOT NULL,
   UNIQUE (account_id, as_of, strategy_id, strategy_version, content_hash)
 );
+
+CREATE TABLE IF NOT EXISTS s5_shadow_observation_revisions (
+  revision_id TEXT PRIMARY KEY,
+  parent_observation_id TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  as_of TEXT NOT NULL,
+  strategy_id TEXT NOT NULL,
+  strategy_version TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  admission_status TEXT NOT NULL,
+  status TEXT NOT NULL,
+  rebalance_decision TEXT NOT NULL,
+  l1_distance REAL,
+  nav_cents INTEGER,
+  target_weights_json TEXT NOT NULL,
+  planned_legs_json TEXT NOT NULL,
+  report_json TEXT NOT NULL,
+  report_sha256 TEXT NOT NULL,
+  supersede_reason TEXT NOT NULL,
+  recorded_at TEXT NOT NULL,
+  UNIQUE (account_id, as_of, strategy_id, strategy_version, content_hash, report_sha256)
+);
 `;
 
 export function recordS5ShadowObservation(
   researchDb: DatabaseSync,
   report: S5DomHrpReport,
+  options?: { allowSupersede?: boolean },
 ): S5ShadowObservationRecord {
   if (!report.account_id) {
     throw new Error('recordS5ShadowObservation: report.account_id is required');
@@ -1017,7 +1048,7 @@ export function recordS5ShadowObservation(
     .digest('hex');
 
   const existing = researchDb.prepare(
-    `SELECT observation_id, report_sha256, recorded_at
+    `SELECT observation_id, report_sha256, status, admission_status, recorded_at
      FROM s5_shadow_observations
      WHERE account_id = ? AND as_of = ? AND strategy_id = ? AND strategy_version = ? AND content_hash = ?`,
   ).get(
@@ -1026,7 +1057,13 @@ export function recordS5ShadowObservation(
     report.strategy.id,
     report.strategy.version,
     report.strategy.content_hash,
-  ) as { observation_id: string; report_sha256: string; recorded_at: string } | undefined;
+  ) as {
+    observation_id: string;
+    report_sha256: string;
+    status: S5ReportStatus;
+    admission_status: S5AdmissionStatus;
+    recorded_at: string;
+  } | undefined;
 
   if (existing) {
     if (existing.report_sha256 === reportSha256) {
@@ -1035,6 +1072,7 @@ export function recordS5ShadowObservation(
         inserted: false,
         duplicate: true,
         conflict: false,
+        superseded: false,
         account_id: report.account_id,
         as_of: report.as_of,
         strategy_id: report.strategy.id,
@@ -1044,9 +1082,103 @@ export function recordS5ShadowObservation(
         recorded_at: existing.recorded_at,
       };
     }
-    throw new Error(
-      `s5_shadow_observation_conflict: existing=${existing.report_sha256} new=${reportSha256}`,
+
+    const existingRev = researchDb.prepare(
+      `SELECT revision_id, supersede_reason, recorded_at
+       FROM s5_shadow_observation_revisions
+       WHERE account_id = ? AND as_of = ? AND strategy_id = ? AND strategy_version = ? AND content_hash = ? AND report_sha256 = ?`,
+    ).get(
+      report.account_id,
+      report.as_of,
+      report.strategy.id,
+      report.strategy.version,
+      report.strategy.content_hash,
+      reportSha256,
+    ) as {
+      revision_id: string;
+      supersede_reason: S5ShadowSupersedeReason;
+      recorded_at: string;
+    } | undefined;
+
+    if (existingRev) {
+      return {
+        observation_id: existingRev.revision_id,
+        parent_observation_id: existing.observation_id,
+        supersede_reason: existingRev.supersede_reason,
+        inserted: false,
+        duplicate: true,
+        conflict: false,
+        superseded: true,
+        account_id: report.account_id,
+        as_of: report.as_of,
+        strategy_id: report.strategy.id,
+        strategy_version: report.strategy.version,
+        content_hash: report.strategy.content_hash,
+        report_sha256: reportSha256,
+        recorded_at: existingRev.recorded_at,
+      };
+    }
+
+    const supersedeReason: S5ShadowSupersedeReason | null =
+      existing.status !== 'OK'
+        ? 'prior_observation_not_ok'
+        : existing.admission_status !== report.admission_status
+          ? 'admission_status_changed'
+          : options?.allowSupersede === true
+            ? 'explicit_supersede'
+            : null;
+
+    if (!supersedeReason) {
+      throw new Error(
+        `s5_shadow_observation_conflict: existing=${existing.report_sha256} new=${reportSha256}`,
+      );
+    }
+
+    const revisionId = `S5REV-${report.account_id}-${report.as_of}-${reportSha256.slice(0, 12)}`;
+    const recordedAt = new Date().toISOString();
+    researchDb.prepare(
+      `INSERT INTO s5_shadow_observation_revisions (
+         revision_id, parent_observation_id, account_id, as_of, strategy_id, strategy_version, content_hash,
+         admission_status, status, rebalance_decision, l1_distance, nav_cents,
+         target_weights_json, planned_legs_json, report_json, report_sha256, supersede_reason, recorded_at
+       ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    ).run(
+      revisionId,
+      existing.observation_id,
+      report.account_id,
+      report.as_of,
+      report.strategy.id,
+      report.strategy.version,
+      report.strategy.content_hash,
+      report.admission_status,
+      report.status,
+      report.cadence.rebalance_decision,
+      report.allocation.l1_distance,
+      report.account.total_assets_cents,
+      JSON.stringify(report.allocation.target_weights),
+      JSON.stringify(report.legs),
+      reportJson,
+      reportSha256,
+      supersedeReason,
+      recordedAt,
     );
+
+    return {
+      observation_id: revisionId,
+      parent_observation_id: existing.observation_id,
+      supersede_reason: supersedeReason,
+      inserted: true,
+      duplicate: false,
+      conflict: false,
+      superseded: true,
+      account_id: report.account_id,
+      as_of: report.as_of,
+      strategy_id: report.strategy.id,
+      strategy_version: report.strategy.version,
+      content_hash: report.strategy.content_hash,
+      report_sha256: reportSha256,
+      recorded_at: recordedAt,
+    };
   }
 
   const observationId = `S5OBS-${report.account_id}-${report.as_of}-${reportSha256.slice(0, 12)}`;
@@ -1081,6 +1213,7 @@ export function recordS5ShadowObservation(
     inserted: true,
     duplicate: false,
     conflict: false,
+    superseded: false,
     account_id: report.account_id,
     as_of: report.as_of,
     strategy_id: report.strategy.id,

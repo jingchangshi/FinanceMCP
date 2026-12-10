@@ -2,6 +2,9 @@ import type { DatabaseSync } from 'node:sqlite';
 import { callWithRetry, fetchAll, withSyncDb } from './fetch.js';
 import { upsertRows } from './db.js';
 import { addDays, isTradeDay, latestTradeDay, previousTradeDay, shanghaiToday, syncTradeCal, tradeDaysBetween } from './ingest.js';
+import { isFinalAshareClose } from './freeProviderRouter.js';
+import { shanghaiTodayYmd } from './providers/types.js';
+import { resolveResearchDate } from './researchDate.js';
 import { adjustmentRatio, AdjustMode, DataQueryError, parseYmd } from './data.js';
 import { ETF_CANDIDATE_DECLARATIONS, ETF_UNIVERSE, S5_DOM_HRP_ALL_CODES } from './etfDeclarations.js';
 import { BASKET_CODES } from '../contracts/benchmarkDefinitions.js';
@@ -1555,6 +1558,7 @@ export interface S5BackfillOptions {
   startDate?: string;
   endDate?: string;
   codes?: readonly string[];
+  nowMs?: number;
 }
 
 export interface S5BackfillSummary {
@@ -1582,8 +1586,22 @@ export async function backfillS5EtfHistory(
   return withSyncDb(db, async () => {
     assertEtfSchema(db);
     ensureFundNavTable(db);
-    const endDate = options.endDate ?? latestTradeDay(db, shanghaiToday()) ?? shanghaiToday();
+    const nowMs = options.nowMs ?? Date.now();
+    const defaultClosedEndDate = () => {
+      const todayYmd = shanghaiTodayYmd(nowMs);
+      const candidate =
+        resolveResearchDate(db, undefined, new Date(nowMs)).latest_closed_trade_date
+        ?? latestTradeDay(db, todayYmd)
+        ?? todayYmd;
+      return isFinalAshareClose(candidate, nowMs)
+        ? candidate
+        : (latestTradeDay(db, addDays(candidate, -1)) ?? addDays(candidate, -1));
+    };
+    const endDate = options.endDate ?? defaultClosedEndDate();
     const startDate = options.startDate ?? addDays(endDate, -400);
+    const closedAdjEndDate = isFinalAshareClose(endDate, nowMs)
+      ? endDate
+      : (latestTradeDay(db, addDays(endDate, -1)) ?? addDays(endDate, -1));
     const codes = [...new Set(options.codes ?? S5_DOM_HRP_ALL_CODES)];
     const router: S5BackfillRouter = customRouter ?? ((api, params) => fetchAll(api, params));
 
@@ -1596,7 +1614,10 @@ export async function backfillS5EtfHistory(
       try {
         const rawBars = await router('fund_daily', { ts_code: code, start_date: startDate, end_date: endDate }, db);
         const validBars = rawBars.filter(
-          r => r.trade_date >= startDate && r.trade_date <= endDate && validateFundBar(r).valid,
+          r => r.trade_date >= startDate
+            && r.trade_date <= endDate
+            && isFinalAshareClose(r.trade_date, nowMs)
+            && validateFundBar(r).valid,
         ).map(r => ({
           ts_code: r.ts_code || code,
           trade_date: r.trade_date,
@@ -1621,17 +1642,24 @@ export async function backfillS5EtfHistory(
       }
 
       try {
-        const adjRows = (await router('fund_adj', { ts_code: code, start_date: startDate, end_date: endDate }, db))
-          .filter(r => r.trade_date && r.adj_factor != null && Number(r.adj_factor) > 0)
+        const adjRows = (await router('fund_adj', { ts_code: code, start_date: startDate, end_date: closedAdjEndDate }, db))
+          .filter(
+            r => r.trade_date
+              && r.trade_date >= startDate
+              && r.trade_date <= closedAdjEndDate
+              && isFinalAshareClose(r.trade_date, nowMs)
+              && r.adj_factor != null
+              && Number(r.adj_factor) > 0,
+          )
           .map(r => ({ ts_code: r.ts_code || code, trade_date: r.trade_date, adj_factor: Number(r.adj_factor) }));
         const adjWritten = upsertRows(db, 'fund_adj', FUND_ADJ_COLS, adjRows);
         fund_adj_rows[code] = adjWritten;
-        logFundSync(db, 'fund_adj_s5', `${code}:${startDate}-${endDate}`, adjWritten, adjWritten ? 'ok' : 'empty');
+        logFundSync(db, 'fund_adj_s5', `${code}:${startDate}-${closedAdjEndDate}`, adjWritten, adjWritten ? 'ok' : 'empty');
       } catch (e: any) {
         const msg = String(e?.message ?? e);
         fund_adj_rows[code] = 0;
         errors.push(`fund_adj ${code}: ${msg}`);
-        logFundSync(db, 'fund_adj_s5', `${code}:${startDate}-${endDate}`, 0, 'failed', msg);
+        logFundSync(db, 'fund_adj_s5', `${code}:${startDate}-${closedAdjEndDate}`, 0, 'failed', msg);
       }
 
       try {
