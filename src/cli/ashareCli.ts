@@ -54,7 +54,7 @@ const USAGE = `用法: finance-ashare <command> [options]
   portfolio-news-evidence <import|list>                          本地可核验消息/公告证据
   portfolio-confirm-no-trades --recorded-by WHO --confirm [--account ID] [--date YYYYMMDD]
                                                                  一键确认无新交易并自动刷新日报简报缓存
-  portfolio-s5-report [--account ID] [--date YYYYMMDD] [--defensive-mode CASH_EQUIVALENT|TREASURY_ETF] [--format json|markdown]
+  portfolio-s5-report [--account ID] [--date YYYYMMDD] [--defensive-mode CASH_EQUIVALENT|TREASURY_ETF] [--format json|markdown] [--output PATH]
                                                                  S5 国内 8-ETF Ward HRP 月度调仓报告（只读）
   portfolio-s5-admit <grant|suspend|resume|revoke|status> --account ID [--note TEXT] [--valid-from ISO --valid-until ISO]
                                                                  S5 实盘准入账本管理（默认 fail-closed SHADOW_ONLY）

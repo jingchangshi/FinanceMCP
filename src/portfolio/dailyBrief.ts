@@ -116,14 +116,19 @@ export function readPriorDecisionSummary(paths: readonly { path: string; tradeDa
   return null;
 }
 
-/** 原子写入：同目录临时文件 + rename，权限 0600；绝不写半截 JSON。 */
-export function writeDailyBrief(path: string, brief: Record<string, any>): void {
+/** 原子写入私有文件：确保 0700 目录、同目录临时文件 + rename，最终权限 0600。 */
+export function writeAtomicPrivateFile(path: string, content: string): void {
   const dir = dirname(path);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const tmp = `${path}.tmp-${process.pid}`;
-  writeFileSync(tmp, `${JSON.stringify(brief, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600 });
   renameSync(tmp, path);
   chmodSync(path, 0o600);
+}
+
+/** 原子写入：同目录临时文件 + rename，权限 0600；绝不写半截 JSON。 */
+export function writeDailyBrief(path: string, brief: Record<string, any>): void {
+  writeAtomicPrivateFile(path, `${JSON.stringify(brief, null, 2)}\n`);
 }
 
 export function readDailyBrief(path: string): Record<string, any> | null {

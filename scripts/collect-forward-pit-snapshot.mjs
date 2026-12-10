@@ -41,6 +41,8 @@ const V341_CORE_GOLD_BOND_CASH_ETFS = [
 
 const OBSERVATION_ETFS = ['560390.SH', '159326.SZ'];
 
+const S5_COMMODITY_ETFS = ['159980.SZ', '159985.SZ'];
+
 const BENCHMARK_INDICES = [
   '000300.SH', '000905.SH', '000852.SH', '000001.SH', '399006.SZ',
 ];
@@ -117,6 +119,10 @@ function buildUniverse() {
 
   for (const code of OBSERVATION_ETFS) {
     upsert(code, { instrument_type: 'ETF', groups: ['observation_etfs'] });
+  }
+
+  for (const code of S5_COMMODITY_ETFS) {
+    upsert(code, { instrument_type: 'ETF', groups: ['s5_commodity_etfs'] });
   }
 
   for (const code of BENCHMARK_INDICES) {

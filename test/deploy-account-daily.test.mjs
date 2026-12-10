@@ -37,7 +37,7 @@ test('target-date readiness rejects stale, missing and unready upstream snapshot
 function run(recordCode, reviewCode, extraEnv = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'account-daily-test-'));
   const calls = join(dir, 'calls');
-  writeFileSync(join(dir, 'docker'), `#!/bin/sh\nif [ "$1" = info ]; then exit 0; fi\nprintf '%s\\n' "$*" >> "$CALLS"\ncase "$*" in\n  *investment-research-record*) [ -n "\${RECORD_JSON:-}" ] && printf '%s\\n' "$RECORD_JSON"; exit ${recordCode} ;;\n  *portfolio-daily-report*) exit \${BRIEF_CODE:-0} ;;\n  *portfolio-journal-review*) exit ${reviewCode} ;;\nesac\nexit 99\n`);
+  writeFileSync(join(dir, 'docker'), `#!/bin/sh\nif [ "$1" = info ]; then exit 0; fi\nprintf '%s\\n' "$*" >> "$CALLS"\ncase "$*" in\n  *investment-research-record*) [ -n "\${RECORD_JSON:-}" ] && printf '%s\\n' "$RECORD_JSON"; exit ${recordCode} ;;\n  *portfolio-daily-report*) exit \${BRIEF_CODE:-0} ;;\n  *portfolio-s5-shadow-observe*|*portfolio-s5-report*) if [ "\${MOCK_S5_ENABLED:-0}" = "1" ]; then exit "\${MOCK_S5_FAIL:-0}"; fi ;;\n  *portfolio-journal-review*) exit ${reviewCode} ;;\nesac\nexit 99\n`);
   chmodSync(join(dir, 'docker'), 0o755);
   const result = spawnSync('/bin/sh', [join(process.cwd(), 'deploy/ashare/run-account-daily.sh')], {
     encoding: 'utf8', env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, CALLS: calls, ASHARE_PRIVATE_HOST_DIR: dir, ASHARE_SG_REEXEC: '1', ...extraEnv },
@@ -79,5 +79,45 @@ test('a failed daily brief is disclosed but does not fail account-daily or the r
   assert.equal(result.status, 0);
   assert.equal(calls.length, 3);
   assert.match(result.stderr, /daily brief FAILED \(exit 1\)/);
+  assert.match(result.stdout, /^RC=0$/m);
+});
+
+test('S5 shadow hook stays off by default and when ASHARE_S5_SHADOW_ENABLED=0', () => {
+  const { result, calls } = run(0, 0, {
+    ASHARE_EXPECTED_TRADE_DATE: '20261113',
+    ASHARE_S5_SHADOW_ENABLED: '0',
+  });
+  assert.equal(result.status, 0);
+  assert.equal(calls.length, 3);
+  assert.equal(calls.some(c => c.includes('portfolio-s5-')), false);
+});
+
+test('S5 shadow hook runs observe and report when ASHARE_S5_SHADOW_ENABLED=1', () => {
+  const { result, calls } = run(0, 0, {
+    ASHARE_EXPECTED_TRADE_DATE: '20261113',
+    ASHARE_S5_SHADOW_ENABLED: '1',
+    MOCK_S5_ENABLED: '1',
+  });
+  assert.equal(result.status, 0);
+  assert.equal(calls.length, 5);
+  assert.match(calls[2], /portfolio-s5-shadow-observe --account real-main --date 20261113/);
+  assert.match(calls[3], /portfolio-s5-report --account real-main --date 20261113 --format json --output \/private\/daily-briefs\/s5-20261113\.json/);
+  assert.match(calls[4], /portfolio-journal-review --record --confirm/);
+  assert.match(result.stdout, /s5 shadow observe ok \(date 20261113/);
+  assert.match(result.stdout, /s5 shadow report ok \(date 20261113/);
+  assert.match(result.stdout, /^RC=0$/m);
+});
+
+test('S5 shadow failures under ASHARE_S5_SHADOW_ENABLED=1 are logged and remain non-fatal', () => {
+  const { result, calls } = run(0, 0, {
+    ASHARE_EXPECTED_TRADE_DATE: '20261113',
+    ASHARE_S5_SHADOW_ENABLED: '1',
+    MOCK_S5_ENABLED: '1',
+    MOCK_S5_FAIL: '1',
+  });
+  assert.equal(result.status, 0);
+  assert.equal(calls.length, 5);
+  assert.match(result.stderr, /s5 shadow observe FAILED \(exit 1\)/);
+  assert.match(result.stderr, /s5 shadow report FAILED \(exit 1\)/);
   assert.match(result.stdout, /^RC=0$/m);
 });

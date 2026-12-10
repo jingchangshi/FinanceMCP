@@ -1,10 +1,14 @@
 # S5 国内 8-ETF Ward HRP 策略部署与运维指南
 
-## 1. 策略定位与边界声明
+## 1. 策略定位、契约溯源与边界声明
 
 - **策略标识**: `S5_DOM_HRP_CAP35_CASH` (`v1.0.0`)
-- **发布哈希 (`content_hash`)**: `0bf998c73861072fd537b15e5fbeb5e94dfd377e1721cc9e4eeece3603196628`
-- **实现哈希 (`implementation_sha256`)**: `e72ad8e26d15b3bacc8038f1c86da4858a5ce1cdd9f95577dd08409c2ca6aef7`
+- **上游子模块基线**: `submodules/TactiCore` (`TactiCore/main` @ `4ce7225`)
+- **签名发布件**: `submodules/TactiCore/research/ashare/releases/s5_dom_hrp_cap35_release_v1.0.0.json`
+  - **Release 文件 SHA-256**: `e1d5f628bc7655d1eb22f1993661effde4c78f2f4482ae1ec60036c2829ebb55`
+  - **发布内容哈希 (`content_hash`)**: `0bf998c73861072fd537b15e5fbeb5e94dfd377e1721cc9e4eeece3603196628`
+  - **实现哈希 (`implementation_sha256`)**: `e72ad8e26d15b3bacc8038f1c86da4858a5ce1cdd9f95577dd08409c2ca6aef7`
+- **Bottom-Up 契约同步**: 由 `node scripts/sync_tacticore_contracts.mjs --check` 校验生成契约 [s5ActiveBundle.ts](file:///src/contracts/generated/s5ActiveBundle.ts) 与签名发布件严格一致。
 - **研究诊断状态**: `FROZEN` / `RETROSPECTIVE_RESEARCH_DIAGNOSTIC_NOT_QUALIFIED_PIT_NOT_PROSPECTIVE_OOS`
 - **默认准入状态**: **Fail-Closed (`SHADOW_ONLY`)**。在 `StrategyAdmissionStore` 未显式签发有效 `GRANT`（或处于 `SUSPEND` / `REVOKE` / 过期状态）前，`can_present_as_executable` 恒为 `false`，仅产出影子观察报告，不得作为实盘委托依据。
 
@@ -32,40 +36,66 @@
 
 ---
 
-## 3. 首次回填与日常同步流程
+## 3. 容器升级、首次回填与日常同步流程
 
-### 3.1 历史行情、因果复权与净值回填
+### 3.1 生产容器受控升级 (`upgrade.sh`)
+
+```bash
+# 先校验工作树干净、生成契约与门禁通过后，按目标提交哈希执行原地升级
+node scripts/sync_tacticore_contracts.mjs --check
+./deploy/ashare/upgrade.sh --revision <full-git-sha> --branch main --dry-run
+./deploy/ashare/upgrade.sh --revision <full-git-sha> --branch main
+```
+
+> 说明：`upgrade.sh` 通过 `ops-lock.sh` 与每日/账户定时任务互斥，升级前自动执行 `VACUUM INTO` 备份与恢复校验，并保留可回滚镜像标签。
+
+### 3.2 历史行情、因果复权与净值回填 (`etf-backfill-s5`)
 
 ```bash
 # 1. 确保交易日历覆盖至当月及年末
-node build/cli/ashareCli.js cal-sync
+docker exec finance-mcp-ashare node build/cli/ashareCli.js cal-sync
 
 # 2. 回填 S5 8+2 只 ETF 过去约 400 个自然日的 fund_daily、因果 fund_adj 与 fund_nav
-node build/cli/ashareCli.js etf-backfill-s5
+docker exec finance-mcp-ashare node build/cli/ashareCli.js etf-backfill-s5
 # 可选指定区间与代码子集：
-# node build/cli/ashareCli.js etf-backfill-s5 --start 20250101 --end 20261209
+# docker exec finance-mcp-ashare node build/cli/ashareCli.js etf-backfill-s5 --start 20250101 --end 20261209
 ```
 
 > 说明：`fetchFreeDataset` 已支持 TDX 日线自动翻页（`offset 0..3200`，上限 4000 根）以及除权除息 `category=1` 与拆分/缩股 `category=11/12` 连续因果复权链。日常 `finance-ashare daily` 亦已将 `S5_DOM_HRP_ALL_CODES` 纳入 `ETF_PIPELINE_CODES`。
 
----
+### 3.3 前瞻逐日 PIT 快照归档 (`collect-forward-pit-snapshot.mjs`)
 
-## 4. 影子观察与月度调仓报告
-
-### 4.1 生成只读月度/日频诊断报告
+`scripts/collect-forward-pit-snapshot.mjs` 中的 `S5_COMMODITY_ETFS`（`159980.SZ`、`159985.SZ`）与 `V341_CORE_GOLD_BOND_CASH_ETFS` 已覆盖 S5 全部 **10 只 ETF**（`510300.SH`, `510500.SH`, `159915.SZ`, `510880.SH`, `512890.SH`, `518880.SH`, `159980.SZ`, `159985.SZ`, `511010.SH`, `511880.SH`）。每日盘后执行：
 
 ```bash
-# JSON 结构化报告（默认使用 CASH_EQUIVALENT 防御模式）
+node scripts/collect-forward-pit-snapshot.mjs
+```
+
+快照将按不可变修订目录写入 `data/pit-vintages/<YYYYMMDD>/<revision_id>/` 并追加索引到 `data/pit-vintages/vintages_index.jsonl`，为后续 6–12 个月前瞻影子样本提供可审计的 Point-in-Time 原始报价留痕。
+
+---
+
+## 4. 影子观察、缓存输出与每日自动化钩子
+
+### 4.1 生成只读月度/日频诊断报告（支持原子 `--output`）
+
+```bash
+# JSON 结构化报告（stdout 输出，默认使用 CASH_EQUIVALENT 防御模式）
 node build/cli/ashareCli.js portfolio-s5-report --account real-main --date 20261130 --format json
 
 # 中文 Markdown 报告
 node build/cli/ashareCli.js portfolio-s5-report --account real-main --date 20261130 --format markdown
 
+# 原子写入私有缓存（确保 0700 父目录与 0600 文件权限，stdout 仅输出精简元数据）
+node build/cli/ashareCli.js portfolio-s5-report \
+  --account real-main --date 20261130 --format json \
+  --output /private/daily-briefs/s5-20261130.json
+
 # 显式切换为国债 ETF 防御蓄水池模式
 node build/cli/ashareCli.js portfolio-s5-report --account real-main --date 20261130 --defensive-mode TREASURY_ETF
 ```
 
-### 4.2 幂等记录影子观察（推荐每日/每月末收盘后运行）
+### 4.2 幂等记录影子观察
 
 ```bash
 node build/cli/ashareCli.js portfolio-s5-shadow-observe --account real-main --date 20261130
@@ -73,6 +103,20 @@ node build/cli/ashareCli.js portfolio-s5-shadow-observe --account real-main --da
 
 - 写入 `research.sqlite` 中的 `s5_shadow_observations` 表（按 `(account_id, as_of, strategy_id, strategy_version, content_hash)` 唯一约束）。
 - 同日同内容重复运行自动返回 `duplicate: true`，不覆写历史记录；若同日内容哈希冲突则报错拒绝覆写。
+
+### 4.3 每日自动化运维脚本
+
+1. **独立手动/定时执行脚本 (`deploy/ashare/run-s5-shadow-daily.sh`)**:
+   ```bash
+   # 自动解析最新交易日（或通过 --date YYYYMMDD / ASHARE_EXPECTED_TRADE_DATE 指定）
+   ./deploy/ashare/run-s5-shadow-daily.sh
+   ./deploy/ashare/run-s5-shadow-daily.sh --date 20261130
+   ```
+   脚本依次在容器内运行 `portfolio-s5-shadow-observe` 与 `portfolio-s5-report --format json --output "/private/daily-briefs/s5-<date>.json"`，并遵守 `ops-lock.sh` 与 `umask 077`。
+
+2. **账户流水线 Opt-In 钩子 (`deploy/ashare/run-account-daily.sh`)**:
+   - 默认保持关闭（`ASHARE_S5_SHADOW_ENABLED=0`），不改变原有每日账户记录与简报行为。
+   - 在运行环境设置 `ASHARE_S5_SHADOW_ENABLED=1` 后，`run-account-daily.sh` 会在日常简报步骤之后以**非致命（non-fatal）**方式自动调用 `portfolio-s5-shadow-observe` 与 `portfolio-s5-report --output "/private/daily-briefs/s5-$brief_date.json"`；任何 S5 影子步骤失败仅记录至 stderr 与私有日志，绝不阻塞主账本记录或 `portfolio-journal-review`。
 
 ---
 
@@ -82,10 +126,10 @@ node build/cli/ashareCli.js portfolio-s5-shadow-observe --account real-main --da
 
 ```bash
 # 查看当前准入状态（不会新建库文件）
-node build/cli/ashareCli.js portfolio-s5-admit status --account real-main
+docker exec finance-mcp-ashare node build/cli/ashareCli.js portfolio-s5-admit status --account real-main
 
 # 签发实盘准入（自动确保 0700 目录与 0600 文件权限）
-node build/cli/ashareCli.js portfolio-s5-admit grant \
+docker exec finance-mcp-ashare node build/cli/ashareCli.js portfolio-s5-admit grant \
   --account real-main \
   --valid-from 2027-01-01T00:00:00.000Z \
   --valid-until 2028-01-01T00:00:00.000Z \
@@ -93,13 +137,13 @@ node build/cli/ashareCli.js portfolio-s5-admit grant \
   --note "6-month shadow observation approved"
 
 # 紧急暂停（立刻恢复 SHADOW_ONLY，can_present_as_executable=false）
-node build/cli/ashareCli.js portfolio-s5-admit suspend --account real-main --note "risk review pause"
+docker exec finance-mcp-ashare node build/cli/ashareCli.js portfolio-s5-admit suspend --account real-main --note "risk review pause"
 
 # 恢复准入
-node build/cli/ashareCli.js portfolio-s5-admit resume --account real-main --note "risk review cleared"
+docker exec finance-mcp-ashare node build/cli/ashareCli.js portfolio-s5-admit resume --account real-main --note "risk review cleared"
 
 # 永久撤销（不可恢复，须新签发版本）
-node build/cli/ashareCli.js portfolio-s5-admit revoke --account real-main --note "strategy retired"
+docker exec finance-mcp-ashare node build/cli/ashareCli.js portfolio-s5-admit revoke --account real-main --note "strategy retired"
 ```
 
 ---

@@ -25,7 +25,7 @@ import { evaluateAccountStatus } from './decision.js';
 import { buildDailyReport } from './dailyReport.js';
 import {
   buildDailyBrief, DAILY_BRIEF_SCHEMA, dailyBriefPath, latestDailyBriefDate,
-  readDailyBrief, readPriorDecisionSummary, writeDailyBrief,
+  readDailyBrief, readPriorDecisionSummary, writeAtomicPrivateFile, writeDailyBrief,
 } from './dailyBrief.js';
 import { describeBriefReadiness } from './briefReadiness.js';
 import { renderDailyReport } from './reportRenderer.js';
@@ -154,7 +154,7 @@ ${RISK_POLICY_USAGE}
   portfolio-benchmarks [--start YYYYMMDD] [--end YYYYMMDD] [--market-db PATH]
                                                        事先固定的对照基准比较
   portfolio-s5-report [--account ID] [--date YYYYMMDD] [--defensive-mode CASH_EQUIVALENT|TREASURY_ETF]
-        [--format json|markdown] [--db PATH] [--market-db PATH] [--admission-db PATH]
+        [--format json|markdown] [--output PATH] [--db PATH] [--market-db PATH] [--admission-db PATH]
                                                        S5 国内 8-ETF Ward HRP 月度调仓报告（只读）
   portfolio-s5-admit <grant|suspend|resume|revoke|status> --account ID [--note TEXT]
         [--valid-from ISO --valid-until ISO] [--operator WHO] [--admission-db PATH]
@@ -1246,7 +1246,21 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
           admissionDbPath: h.arg('admission-db'),
           defensiveModeOverride,
         });
-        if (format === 'markdown') {
+        const output = h.arg('output');
+        if (output) {
+          const content = format === 'markdown'
+            ? renderS5DomHrpMarkdown(report) + '\n'
+            : `${JSON.stringify(report, null, 2)}\n`;
+          writeAtomicPrivateFile(output, content);
+          h.print({
+            ok: true,
+            output,
+            as_of: report.as_of,
+            account_id: report.account_id,
+            admission_status: report.admission_status,
+            rebalance_decision: report.cadence.rebalance_decision,
+          });
+        } else if (format === 'markdown') {
           process.stdout.write(renderS5DomHrpMarkdown(report) + '\n');
         } else {
           h.print(report);

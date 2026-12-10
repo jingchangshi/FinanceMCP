@@ -68,6 +68,27 @@ if [ "$record_code" -eq 0 ]; then
       printf 'finance-ashare daily brief FAILED (exit %s); see %s\n' "$brief_code" "$BRIEF_LOG" >&2
     fi
   fi
+  if [ "${ASHARE_S5_SHADOW_ENABLED:-0}" = "1" ] && [ -n "$brief_date" ]; then
+    s5_obs_code=0
+    docker exec "$CONTAINER" timeout -s KILL 300 node build/cli/ashareCli.js portfolio-s5-shadow-observe \
+      --account "${ASHARE_ACCOUNT_ID:-real-main}" --date "$brief_date" \
+      >"$LOG_DIR/s5-shadow-observe-$STAMP.json" 2>"$LOG_DIR/s5-shadow-observe-$STAMP.log" || s5_obs_code=$?
+    if [ "$s5_obs_code" -eq 0 ]; then
+      printf 'finance-ashare s5 shadow observe ok (date %s, private log: %s)\n' "$brief_date" "$LOG_DIR/s5-shadow-observe-$STAMP.json"
+    else
+      printf 'finance-ashare s5 shadow observe FAILED (exit %s); see %s\n' "$s5_obs_code" "$LOG_DIR/s5-shadow-observe-$STAMP.log" >&2
+    fi
+    s5_report_code=0
+    docker exec "$CONTAINER" timeout -s KILL 300 node build/cli/ashareCli.js portfolio-s5-report \
+      --account "${ASHARE_ACCOUNT_ID:-real-main}" --date "$brief_date" --format json \
+      --output "/private/daily-briefs/s5-$brief_date.json" \
+      >"$LOG_DIR/s5-report-$STAMP.out" 2>"$LOG_DIR/s5-report-$STAMP.log" || s5_report_code=$?
+    if [ "$s5_report_code" -eq 0 ]; then
+      printf 'finance-ashare s5 shadow report ok (date %s, private /private/daily-briefs/s5-%s.json)\n' "$brief_date" "$brief_date"
+    else
+      printf 'finance-ashare s5 shadow report FAILED (exit %s); see %s\n' "$s5_report_code" "$LOG_DIR/s5-report-$STAMP.log" >&2
+    fi
+  fi
 fi
 review_code=0
 if docker exec "$CONTAINER" node build/cli/ashareCli.js portfolio-journal-review --record --confirm >"$REVIEW_OUT" 2>"$REVIEW_ERR"; then

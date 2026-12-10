@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, mkdirSync, realpathSync, statSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { chmodSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { after } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 const dir = mkdtempSync(join(tmpdir(), 'ashare-s5-engine-'));
 const asharePath = join(dir, 'ashare.sqlite');
@@ -43,6 +48,12 @@ const {
   getPrivateToolList,
   isToolAvailable,
 } = await import('../build/dispatch.js');
+const {
+  S5_DOM_HRP_RELEASE,
+  S5_DOM_HRP_RELEASE_SHA256,
+  S5_DOM_HRP_CONTENT_HASH,
+  S5_DOM_HRP_IMPLEMENTATION_SHA256,
+} = await import('../build/contracts/generated/s5ActiveBundle.js');
 const { weekdays } = await import('./ashare-fixture.mjs');
 
 function buildFullMonthCalendar(startYmd, count) {
@@ -446,11 +457,96 @@ test('E2E S5 engine on ¥69,052 portfolio: Scheme B, legacy exit, T+1 lock, +3.0
 
     const mcpMdRes = await dispatchPrivateTool(S5_REPORT_TOOL_NAME, { account_id: 'real-main', as_of: asOf, format: 'markdown' });
     assert.ok(mcpMdRes.content[0].text.includes('S5 国内 8-ETF Ward HRP'));
+
+    // CLI E2E: portfolio-s5-report --output writes JSON and Markdown atomically (0700 dir, 0600 file)
+    const cliOutDir = join(dir, 'cli-s5-briefs');
+    const jsonOutPath = join(cliOutDir, `s5-${asOf}.json`);
+    const mdOutPath = join(cliOutDir, `s5-${asOf}.md`);
+    const cliEntry = join(REPO_ROOT, 'build', 'cli', 'ashareCli.js');
+
+    const jsonCli = spawnSync(process.execPath, [
+      cliEntry,
+      'portfolio-s5-report',
+      '--account', 'real-main',
+      '--date', asOf,
+      '--db', portfolioPath,
+      '--market-db', asharePath,
+      '--admission-db', admissionPath,
+      '--format', 'json',
+      '--output', jsonOutPath,
+    ], { encoding: 'utf8' });
+    assert.equal(jsonCli.status, 0, `JSON CLI failed: ${jsonCli.stderr}`);
+    const jsonMeta = JSON.parse(jsonCli.stdout);
+    assert.deepEqual(jsonMeta, {
+      ok: true,
+      output: jsonOutPath,
+      as_of: asOf,
+      account_id: 'real-main',
+      admission_status: 'APPROVED_LIVE',
+      rebalance_decision: 'REBALANCE',
+    });
+    assert.equal(statSync(cliOutDir).mode & 0o777, 0o700);
+    assert.equal(statSync(jsonOutPath).mode & 0o777, 0o600);
+    const writtenJson = JSON.parse(readFileSync(jsonOutPath, 'utf8'));
+    assert.equal(writtenJson.schema, 's5-dom-hrp-report/1.0');
+    assert.equal(writtenJson.as_of, asOf);
+    assert.equal(writtenJson.account_id, 'real-main');
+
+    const mdCli = spawnSync(process.execPath, [
+      cliEntry,
+      'portfolio-s5-report',
+      '--account', 'real-main',
+      '--date', asOf,
+      '--db', portfolioPath,
+      '--market-db', asharePath,
+      '--admission-db', admissionPath,
+      '--format', 'markdown',
+      '--output', mdOutPath,
+    ], { encoding: 'utf8' });
+    assert.equal(mdCli.status, 0, `Markdown CLI failed: ${mdCli.stderr}`);
+    const mdMeta = JSON.parse(mdCli.stdout);
+    assert.deepEqual(mdMeta, {
+      ok: true,
+      output: mdOutPath,
+      as_of: asOf,
+      account_id: 'real-main',
+      admission_status: 'APPROVED_LIVE',
+      rebalance_decision: 'REBALANCE',
+    });
+    assert.equal(statSync(mdOutPath).mode & 0o777, 0o600);
+    const writtenMd = readFileSync(mdOutPath, 'utf8');
+    assert.ok(writtenMd.includes('S5_DOM_HRP_CAP35_CASH'));
+    assert.ok(writtenMd.includes('S5 国内 8-ETF Ward HRP'));
+    assert.deepEqual(
+      readdirSync(cliOutDir).filter(name => name.includes('.tmp-')),
+      [],
+      'atomic output must not leave temp files behind',
+    );
   } finally {
     researchDb.close();
     portfolioDb.close();
     ashareDb.close();
   }
+});
+
+test('Generated s5ActiveBundle contract matches signed TactiCore S5 v1.0.0 release JSON', () => {
+  const releasePath = join(
+    REPO_ROOT,
+    'submodules',
+    'TactiCore',
+    'research',
+    'ashare',
+    'releases',
+    's5_dom_hrp_cap35_release_v1.0.0.json',
+  );
+  const rawBytes = readFileSync(releasePath);
+  const fileSha256 = createHash('sha256').update(rawBytes).digest('hex');
+  const releaseJson = JSON.parse(rawBytes.toString('utf8'));
+
+  assert.equal(S5_DOM_HRP_RELEASE_SHA256, fileSha256);
+  assert.deepEqual(S5_DOM_HRP_RELEASE, releaseJson);
+  assert.equal(S5_DOM_HRP_CONTENT_HASH, releaseJson.content_hash);
+  assert.equal(S5_DOM_HRP_IMPLEMENTATION_SHA256, releaseJson.strategy.implementation_sha256);
 });
 
 after(() => {
