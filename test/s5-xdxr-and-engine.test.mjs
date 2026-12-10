@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { after } from 'node:test';
@@ -35,6 +35,7 @@ const { openPortfolioDb } = await import('../build/portfolio/db.js');
 const { importSnapshot } = await import('../build/portfolio/account.js');
 const { confirmRealAccount, initBaseline, recordEvent } = await import('../build/portfolio/ledger.js');
 const { defaultS5AdmissionDbPath, loadS5DomHrpPolicy, recordS5AdmissionAction } = await import('../build/portfolio/s5Policy.js');
+const { StrategyAdmissionStore } = await import('../build/ashare/strategyAdmission.js');
 const {
   buildS5DomHrpReport,
   recordS5ShadowObservation,
@@ -226,6 +227,49 @@ test('StrategyAdmissionStore fail-closed lifecycle and permissions', () => {
   });
   assert.equal(revoked.policy.admissionStatus, 'SHADOW_ONLY');
   assert.equal(revoked.policy.canExecuteLive, false);
+});
+
+test('recordS5AdmissionAction normalizes ISO timestamps, rejects bad dates before DB creation, and resolves omitted operator', () => {
+  const badDbPath = join(admissionDir, 'never-created-bad-date.sqlite');
+  assert.throws(
+    () => recordS5AdmissionAction({
+      action: 'GRANT',
+      accountId: 'real-main',
+      reason: 'bad date guard',
+      validFrom: 'not-a-date',
+      validUntil: '2027-12-31T00:00:00Z',
+      admissionDbPath: badDbPath,
+    }),
+    /invalid_admission_time/,
+  );
+  assert.equal(existsSync(badDbPath), false, 'invalid date must fail before creating admission DB file');
+
+  const normDbPath = join(admissionDir, 'normalized-s5-admit.sqlite');
+  const granted = recordS5AdmissionAction({
+    action: 'GRANT',
+    accountId: 'real-main',
+    reason: 'iso normalization and default operator',
+    validFrom: '2026-12-10T00:00:00Z',
+    validUntil: '2027-12-31T00:00:00Z',
+    admissionDbPath: normDbPath,
+  });
+  assert.equal(granted.recorded, 'GRANT');
+  assert.equal(granted.policy.admissionStatus, 'APPROVED_LIVE');
+  assert.equal(granted.policy.canExecuteLive, true);
+  assert.equal(granted.policy.latestAdmissionValidFrom, '2026-12-10T00:00:00.000Z');
+  assert.equal(granted.policy.latestAdmissionValidUntil, '2027-12-31T00:00:00.000Z');
+
+  const store = new StrategyAdmissionStore(normDbPath, { readOnly: true });
+  try {
+    const events = store.history();
+    assert.equal(events.length, 1);
+    assert.equal(events[0].valid_from, '2026-12-10T00:00:00.000Z');
+    assert.equal(events[0].valid_until, '2027-12-31T00:00:00.000Z');
+    assert.equal(typeof events[0].operator, 'string');
+    assert.ok(events[0].operator.trim().length > 0, 'omitted operator should resolve to non-empty operator');
+  } finally {
+    store.close();
+  }
 });
 
 test('E2E S5 engine on ¥69,052 portfolio: Scheme B, legacy exit, T+1 lock, +3.0% NAV guard, shadow idempotency & MCP dispatch', async () => {

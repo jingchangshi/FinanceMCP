@@ -1,5 +1,5 @@
 import { chmodSync, existsSync, mkdirSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
   S5_DOM_HRP_CONTENT_HASH,
@@ -188,6 +188,25 @@ export function loadS5DomHrpPolicy(options: {
   };
 }
 
+export function resolveSafeOperator(explicit?: string): string {
+  const trimmed = explicit?.trim();
+  if (trimmed) return trimmed;
+  try {
+    const u = userInfo().username?.trim();
+    if (u) return u;
+  } catch {
+    // Alpine/distroless containers without /etc/passwd entry for current UID throw ENOENT.
+  }
+  return process.env.USER?.trim() || (typeof process.getuid === 'function' ? `uid-${process.getuid()}` : 'operator');
+}
+
+export function normalizeAdmissionIso(value?: string): string | undefined {
+  if (value === undefined || value.trim() === '') return undefined;
+  const ms = Date.parse(value.trim());
+  if (!Number.isFinite(ms)) throw new Error('invalid_admission_time');
+  return new Date(ms).toISOString();
+}
+
 export function recordS5AdmissionAction(input: {
   action: AdmissionAction;
   accountId: string;
@@ -205,6 +224,30 @@ export function recordS5AdmissionAction(input: {
   admission_db_path: string;
   policy: S5DomHrpPolicy;
 } {
+  const reason = input.reason.trim();
+  if (reason.length === 0) throw new Error('admission_reason_required');
+  if (reason.toUpperCase() === 'UNKNOWN') throw new Error('invalid_admission_input');
+
+  const accountId = input.accountId.trim();
+  if (!accountId || accountId.toUpperCase() === 'UNKNOWN') throw new Error('invalid_admission_input');
+
+  if (!['GRANT', 'SUSPEND', 'RESUME', 'REVOKE'].includes(input.action)) {
+    throw new Error('invalid_admission_action');
+  }
+
+  const validFrom = normalizeAdmissionIso(input.validFrom);
+  const validUntil = normalizeAdmissionIso(input.validUntil);
+  if (input.action === 'GRANT') {
+    if (!validFrom || !validUntil) throw new Error('invalid_admission_time');
+    if (validFrom >= validUntil) throw new Error('invalid_admission_window');
+    if (validUntil <= new Date().toISOString()) throw new Error('admission_window_expired');
+  } else if (validFrom && validUntil && validFrom >= validUntil) {
+    throw new Error('invalid_admission_window');
+  }
+
+  const operator = resolveSafeOperator(input.operator);
+  if (operator.toUpperCase() === 'UNKNOWN') throw new Error('invalid_admission_input');
+
   const dbPath = input.admissionDbPath?.trim() || defaultS5AdmissionDbPath();
   const dir = dirname(dbPath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -214,7 +257,7 @@ export function recordS5AdmissionAction(input: {
   if (!isCreate) chmodSync(dbPath, 0o600);
 
   const scope: AdmissionScope = {
-    account: input.accountId,
+    account: accountId,
     market: S5_DOM_HRP_RELEASE.applicability.market,
     environment: S5_DOM_HRP_RELEASE.applicability.environment,
   };
@@ -222,10 +265,10 @@ export function recordS5AdmissionAction(input: {
   const store = new StrategyAdmissionStore(dbPath, { create: isCreate });
   try {
     store.record(input.action, S5_DOM_HRP_RELEASE, scope, {
-      reason: input.reason,
-      operator: input.operator,
-      validFrom: input.validFrom,
-      validUntil: input.validUntil,
+      reason,
+      operator,
+      validFrom,
+      validUntil,
     });
   } finally {
     store.close();
@@ -235,11 +278,11 @@ export function recordS5AdmissionAction(input: {
 
   return {
     recorded: input.action,
-    account_id: input.accountId,
+    account_id: accountId,
     strategy_id: S5_DOM_HRP_RELEASE.strategy.id,
     version: S5_DOM_HRP_RELEASE.strategy.version,
     content_hash: S5_DOM_HRP_CONTENT_HASH,
     admission_db_path: dbPath,
-    policy: loadS5DomHrpPolicy({ accountId: input.accountId, admissionDbPath: dbPath }),
+    policy: loadS5DomHrpPolicy({ accountId, admissionDbPath: dbPath }),
   };
 }

@@ -1302,7 +1302,7 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
       };
       const action = actionMap[sub];
       if (!action) {
-        throw new Error('用法: portfolio-s5-admit <grant|suspend|resume|revoke|status> --account ID ...');
+        throw new Error('用法: portfolio-s5-admit <grant|suspend|resume|revoke|status> --account ID [--note TEXT] [--valid-from ISO --valid-until ISO] [--operator WHO]');
       }
       const reason = requireArg(h, 'note');
       const res = recordS5AdmissionAction({

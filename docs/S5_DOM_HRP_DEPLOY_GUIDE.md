@@ -4,7 +4,26 @@
 
 本节提供在生产宿主机上从 V3/双轨直接切换为**单轨 S5 (`S5_DOM_HRP_CAP35_CASH v1.0.0`)** 的受控步骤，以及对应的快速回滚方式。
 
-### 宿主机 4 步切换
+### 一键切换脚本 (`deploy/ashare/cutover-s5.sh`)
+
+```bash
+# 1. 先演练校验（不修改宿主文件、systemd、容器或数据库）
+./deploy/ashare/cutover-s5.sh --dry-run
+
+# 2. 执行一键单轨切换（升级容器 -> 安装 systemd drop-in -> 日历与回填 -> 签发 S5 准入 -> 影子观察缓存 -> 实盘就绪核验）
+./deploy/ashare/cutover-s5.sh
+```
+
+常用可选参数：
+- `--account <ID>`：指定目标实盘账户（默认 `${ASHARE_ACCOUNT_ID:-real-main}`）。
+- `--valid-days <N>`：设置准入许可有效天数，正整数（默认 `365`）。
+- `--skip-backfill`：跳过容器内 `cal-sync` 与 `etf-backfill-s5`（已提前完成 400 天回填时使用）。
+- `--skip-grant`：跳过 `portfolio-s5-admit grant`，保持默认 fail-closed `SHADOW_ONLY` 影子观察模式。
+- `--operator <WHO>`：覆盖记录在准入账本中的操作人标识（默认 `${USER:-owner}`）。
+
+> 说明：切换前若 `deploy/ashare/.env` 仍存在 `ASHARE_PRIMARY_STRATEGY=v3`，脚本会在第一步直接报错退出（exit `2`），请先移除或改为 `s5`。
+
+### 手动分步拆解参考（宿主机 4 步切换）
 
 1. **升级生产容器镜像**：
    ```bash
