@@ -2,7 +2,7 @@
 # One-command controlled cutover to single-track S5 (S5_DOM_HRP_CAP35_CASH) on host.
 #
 # Usage:
-#   cutover-s5.sh [--dry-run] [--account ID] [--valid-days N] [--skip-backfill] [--skip-grant] [--operator WHO] [--branch NAME] [--help]
+#   cutover-s5.sh [--dry-run] [--account ID] [--valid-days N] [--skip-backfill] [--grant-live] [--skip-grant] [--operator WHO] [--branch NAME] [--help]
 set -euo pipefail
 umask 077
 
@@ -19,7 +19,7 @@ DRY_RUN=0
 ACCOUNT_ID="${ASHARE_ACCOUNT_ID:-real-main}"
 VALID_DAYS="365"
 SKIP_BACKFILL=0
-SKIP_GRANT=0
+SKIP_GRANT=1
 OPERATOR="${USER:-owner}"
 BRANCH_OVERRIDE=""
 
@@ -34,7 +34,8 @@ Options:
   --account <ID>        Target portfolio account ID (default: ${ASHARE_ACCOUNT_ID:-real-main})
   --valid-days <N>      Admission grant validity in days, positive integer (default: 365)
   --skip-backfill       Skip cal-sync and etf-backfill-s5 inside container
-  --skip-grant          Keep SHADOW_ONLY (skip portfolio-s5-admit grant)
+  --grant-live          Grant live execution admission (checks status first; skips if already APPROVED_LIVE)
+  --skip-grant          No-op alias: keep SHADOW_ONLY (default)
   --operator <WHO>      Operator recorded on admission grant (default: ${USER:-owner})
   --branch <NAME>       Override target git branch passed to upgrade.sh
   -h, --help            Print this usage message and exit 0
@@ -68,6 +69,10 @@ while [ $# -gt 0 ]; do
       ;;
     --skip-backfill)
       SKIP_BACKFILL=1
+      shift
+      ;;
+    --grant-live)
+      SKIP_GRANT=0
       shift
       ;;
     --skip-grant)
@@ -178,7 +183,7 @@ fi
 
 echo "== 6/8. grant S5 live admission =="
 if [ "$SKIP_GRANT" -eq 1 ]; then
-  echo "skipped (--skip-grant; keeping SHADOW_ONLY)"
+  echo "skipped (keeping SHADOW_ONLY; pass --grant-live to admit live execution)"
 else
   read -r VALID_FROM VALID_UNTIL <<<"$(node -e '
     const days = Number(process.argv[1]);
@@ -188,14 +193,29 @@ else
     process.stdout.write(`${from} ${until}\n`);
   ' "$VALID_DAYS")"
   if [ "$DRY_RUN" -eq 1 ]; then
-    echo "[DRY-RUN] would run: docker exec $CONTAINER node build/cli/ashareCli.js portfolio-s5-admit grant --account $ACCOUNT_ID --valid-from $VALID_FROM --valid-until $VALID_UNTIL --operator $OPERATOR --note \"single-track cutover to s5\""
+    echo "[DRY-RUN] would check: docker exec $CONTAINER node build/cli/ashareCli.js portfolio-s5-admit status --account $ACCOUNT_ID"
+    echo "[DRY-RUN] would run (if not APPROVED_LIVE): docker exec $CONTAINER node build/cli/ashareCli.js portfolio-s5-admit grant --account $ACCOUNT_ID --valid-from $VALID_FROM --valid-until $VALID_UNTIL --operator $OPERATOR --note \"single-track cutover to s5\""
   else
-    docker exec "$CONTAINER" node build/cli/ashareCli.js portfolio-s5-admit grant \
-      --account "$ACCOUNT_ID" \
-      --valid-from "$VALID_FROM" \
-      --valid-until "$VALID_UNTIL" \
-      --operator "$OPERATOR" \
-      --note "single-track cutover to s5"
+    ADMIT_STATUS_JSON="$(docker exec "$CONTAINER" node build/cli/ashareCli.js portfolio-s5-admit status --account "$ACCOUNT_ID" || true)"
+    IS_ALREADY_LIVE="$(printf '%s' "$ADMIT_STATUS_JSON" | node -e '
+      const fs = require("node:fs");
+      try {
+        const d = JSON.parse(fs.readFileSync(0, "utf8"));
+        process.stdout.write(d && d.admission_status === "APPROVED_LIVE" ? "1" : "0");
+      } catch {
+        process.stdout.write("0");
+      }
+    ')"
+    if [ "$IS_ALREADY_LIVE" = "1" ]; then
+      echo "already APPROVED_LIVE for $ACCOUNT_ID; skipping grant"
+    else
+      docker exec "$CONTAINER" node build/cli/ashareCli.js portfolio-s5-admit grant \
+        --account "$ACCOUNT_ID" \
+        --valid-from "$VALID_FROM" \
+        --valid-until "$VALID_UNTIL" \
+        --operator "$OPERATOR" \
+        --note "single-track cutover to s5"
+    fi
   fi
 fi
 

@@ -1,8 +1,9 @@
-import type { DatabaseSync } from 'node:sqlite';
-import { existsSync, readFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { S5_DOM_HRP_CONTENT_HASH } from '../contracts/s5DomHrpRelease.js';
-import { ashareDbPath, getAshareDb } from '../ashare/db.js';
+import { S5_EXECUTION_SUBSTITUTES } from '../contracts/s5ExecutionOverlay.js';
+import { ashareDbPath, ashareResearchDbPath, getAshareDb } from '../ashare/db.js';
 import { S5_DOM_HRP_RISK_CODES } from '../ashare/etfDeclarations.js';
 import { previousTradeDay } from '../ashare/ingest.js';
 import { rightSideInflectionWatchHintZh } from '../ashare/marketRegime.js';
@@ -10,6 +11,8 @@ import { fetchTencentQuotes, type TencentQuoteRow } from '../ashare/providers/te
 import { isExchangeFundCode, parseTsCode, roundTo } from '../ashare/providers/types.js';
 import { accountSummary, valueCents } from './account.js';
 import { resolveAccountId, resolveAccountSnapshot, resolveAccountState } from './accounts.js';
+import { evaluateAccountStatus } from './decision.js';
+import { replayAccount, settlementCalendarFromDb } from './ledger.js';
 import {
   briefNeedsRiskEvidenceRefresh,
   COMPLETENESS_DECLARATION_ADVISORY_REASONS,
@@ -34,7 +37,11 @@ import {
   lifelineNavCents as computeLifelineNavCents,
   resolveGradualDrawdownStage,
 } from './riskValuation.js';
-import { buildS5DomHrpReport, type S5DomHrpReport } from './s5DomHrpEngine.js';
+import {
+  buildS5DomHrpReport,
+  computeS5AccountStateHash,
+  type S5DomHrpReport,
+} from './s5DomHrpEngine.js';
 import { loadS5DomHrpPolicy } from './s5Policy.js';
 import { readRiskAnchor, resolveIntradayHwm } from './strategyRouter.js';
 import { buildInstrumentTechnicalContext } from './technicalContext.js';
@@ -60,6 +67,7 @@ export type SessionPhase =
 export interface MiddayCheckOptions {
   portfolioDb: DatabaseSync;
   marketDb: DatabaseSync | null;
+  researchDb?: DatabaseSync | null;
   accountId?: string;
   extraCodes?: string[];
   briefDir?: string;
@@ -288,6 +296,21 @@ function resolveMiddayStrategy(opts: MiddayCheckOptions): 's5' | 'v3' {
   return (process.env.ASHARE_PRIMARY_STRATEGY ?? '').trim().toLowerCase() === 's5' ? 's5' : 'v3';
 }
 
+function readOnlyDistinctResearchDb(): { db: DatabaseSync | null; owned: boolean } {
+  const researchPath = ashareResearchDbPath();
+  if (!existsSync(researchPath)) return { db: null, owned: false };
+  try {
+    const rReal = realpathSync(researchPath);
+    if (existsSync(ashareDbPath()) && rReal === realpathSync(ashareDbPath())) return { db: null, owned: false };
+    if (existsSync(portfolioDbPath()) && rReal === realpathSync(portfolioDbPath())) return { db: null, owned: false };
+    const db = new DatabaseSync(researchPath, { readOnly: true });
+    db.exec('PRAGMA busy_timeout = 15000;');
+    return { db, owned: true };
+  } catch {
+    return { db: null, owned: false };
+  }
+}
+
 function readPriorS5Brief(
   previousOpenDate: string | null,
   tradeDate: string,
@@ -303,7 +326,7 @@ function readPriorS5Brief(
     if (parsed.schema !== 's5-dom-hrp-report/1.0') return null;
     if (parsed.as_of !== previousOpenDate || parsed.account_id !== accountId) return null;
     if (parsed.expected_next_trade_date != null && parsed.expected_next_trade_date !== tradeDate) return null;
-    if (parsed.strategy?.content_hash && parsed.strategy.content_hash !== S5_DOM_HRP_CONTENT_HASH) return null;
+    if (parsed.strategy?.content_hash !== S5_DOM_HRP_CONTENT_HASH) return null;
     return parsed as S5DomHrpReport;
   } catch {
     return null;
@@ -311,6 +334,18 @@ function readPriorS5Brief(
 }
 
 export async function buildS5IntradayMiddayCheck(opts: MiddayCheckOptions): Promise<Record<string, any>> {
+  const ownedResearch = opts.researchDb === undefined ? readOnlyDistinctResearchDb() : { db: opts.researchDb, owned: false };
+  try {
+    return await buildS5IntradayMiddayCheckInner(opts, ownedResearch.db);
+  } finally {
+    if (ownedResearch.owned) ownedResearch.db?.close();
+  }
+}
+
+async function buildS5IntradayMiddayCheckInner(
+  opts: MiddayCheckOptions,
+  researchDb: DatabaseSync | null,
+): Promise<Record<string, any>> {
   const clock = shanghaiClock(opts.nowMs ?? Date.now());
   const sessionPhase = classifySessionPhase(clock.hhmm);
   const cal = readTradeDayStatus(opts.marketDb, clock.date_ymd);
@@ -357,9 +392,11 @@ export async function buildS5IntradayMiddayCheck(opts: MiddayCheckOptions): Prom
     };
   }
 
+  const calendar = opts.marketDb ? settlementCalendarFromDb(opts.marketDb) : undefined;
   const account = resolveAccountId(opts.portfolioDb, opts.accountId);
   const resolved = resolveAccountSnapshot(opts.portfolioDb, account.account_id);
-  const state = resolveAccountState(opts.portfolioDb, account.account_id, clock.date_ymd, resolved.snapshot_id);
+  const state = resolveAccountState(opts.portfolioDb, account.account_id, clock.date_ymd, resolved.snapshot_id, { calendar });
+  const liveReplay = replayAccount(opts.portfolioDb, account.account_id, { asOf: clock.date_ymd, calendar });
   const summary = accountSummary(state.snapshot);
   const liveS5Policy = loadS5DomHrpPolicy({ accountId: account.account_id, asOf: clock.date_ymd });
 
@@ -367,12 +404,35 @@ export async function buildS5IntradayMiddayCheck(opts: MiddayCheckOptions): Prom
     ? (previousTradeDay(opts.marketDb, clock.date_ymd) ?? null)
     : null;
 
+  let priorAccountStateHash: string | null = null;
+  if (previousOpenDate) {
+    try {
+      const priorReplay = replayAccount(opts.portfolioDb, account.account_id, { asOf: previousOpenDate, calendar });
+      const priorEval = evaluateAccountStatus(opts.portfolioDb, resolved.snapshot, account.account_id, previousOpenDate, { calendar });
+      priorAccountStateHash = computeS5AccountStateHash({
+        account_id: account.account_id,
+        reported_events_through: priorEval.reported_events_through,
+        holdings: priorReplay.positions,
+        cash_cents: priorReplay.cash.balance_cents,
+        wealth_cents: resolved.snapshot.totals.wealth_cents ?? 0,
+      });
+    } catch {
+      priorAccountStateHash = null;
+    }
+  }
+
   let s5Report = readPriorS5Brief(previousOpenDate, clock.date_ymd, account.account_id, opts.briefDir);
+  let briefStaleInvalidated = false;
+  if (s5Report && (!s5Report.account?.account_state_hash || !priorAccountStateHash || s5Report.account.account_state_hash !== priorAccountStateHash)) {
+    s5Report = null;
+    briefStaleInvalidated = true;
+  }
   let briefSource: 'cached' | 'recomputed' | 'not_ready' = s5Report ? 'cached' : 'not_ready';
   if (!s5Report && opts.marketDb && previousOpenDate) {
     s5Report = buildS5DomHrpReport({
       portfolioDb: opts.portfolioDb,
       ashareDb: opts.marketDb,
+      researchDb,
       accountId: account.account_id,
       asOf: previousOpenDate,
     });
@@ -471,20 +531,50 @@ export async function buildS5IntradayMiddayCheck(opts: MiddayCheckOptions): Prom
     max_nav_lag_trade_days: liveS5Policy.etfNavMaxLagTradeDays,
   });
 
+  const remainingExecutedByPair = new Map<string, number>();
+  if (portfolioTableExists(opts.portfolioDb, 'account_event')) {
+    const fillRows = opts.portfolioDb.prepare(
+      `SELECT ts_code, event_type, SUM(quantity) AS qty
+       FROM account_event
+       WHERE account_id = ? AND occurred_on = ? AND reversed_by IS NULL
+         AND event_type IN ('TRADE_BUY', 'TRADE_SELL') AND ts_code IS NOT NULL AND quantity > 0
+       GROUP BY ts_code, event_type`,
+    ).all(account.account_id, clock.date_ymd) as Array<{ ts_code: string; event_type: string; qty: number }>;
+    for (const row of fillRows) {
+      const side = row.event_type === 'TRADE_BUY' ? 'BUY' : 'SELL';
+      remainingExecutedByPair.set(`${row.ts_code}:${side}`, Number(row.qty) || 0);
+    }
+  }
+
   const plannedLegsCheck = plannedLegs.map(leg => {
+    const pairKey = `${leg.ts_code}:${leg.side}`;
+    const availExec = remainingExecutedByPair.get(pairKey) ?? 0;
+    const executedTodayShares = Math.min(leg.shares, availExec);
+    remainingExecutedByPair.set(pairKey, availExec - executedTodayShares);
+    const remainingShares = Math.max(0, leg.shares - executedTodayShares);
+
     const q = quoteMap.get(leg.ts_code);
     const livePrice = q?.close ?? null;
     const priceMilli = livePrice !== null ? Math.round(livePrice * 1000) : null;
-    const liveGrossCents = priceMilli !== null ? valueCents(leg.shares, priceMilli) : null;
+    const liveGrossCents = priceMilli !== null ? valueCents(remainingShares, priceMilli) : null;
     const pctChg = q?.pct_chg ?? pctDiff(livePrice, q?.pre_close ?? leg.ref_price_cny);
     const gapFromRefPct = pctDiff(livePrice, leg.ref_price_cny);
 
     if (leg.side === 'SELL') {
-      const verdict: 'SELL_READY' | 'QUOTE_MISSING' | 'BLOCKED_NOT_ADMITTED' = !q
-        ? 'QUOTE_MISSING'
-        : admissionBlocked || brokerBlocked
-          ? 'BLOCKED_NOT_ADMITTED'
-          : 'SELL_READY';
+      const verdict:
+        | 'SELL_READY'
+        | 'QUOTE_MISSING'
+        | 'BLOCKED_NOT_ADMITTED'
+        | 'ALREADY_EXECUTED'
+        | 'PARTIAL_EXECUTED' = remainingShares === 0
+        ? 'ALREADY_EXECUTED'
+        : !q
+          ? 'QUOTE_MISSING'
+          : admissionBlocked || brokerBlocked
+            ? 'BLOCKED_NOT_ADMITTED'
+            : executedTodayShares > 0
+              ? 'PARTIAL_EXECUTED'
+              : 'SELL_READY';
       return {
         action: leg.action,
         side: leg.side,
@@ -492,6 +582,9 @@ export async function buildS5IntradayMiddayCheck(opts: MiddayCheckOptions): Prom
         name: q?.name || leg.ts_code,
         shares: leg.shares,
         lots: leg.lots,
+        executed_today_shares: executedTodayShares,
+        remaining_shares: remainingShares,
+        remaining_lots: Math.ceil(remainingShares / 100),
         ref_price_cny: leg.ref_price_cny,
         live_price_cny: livePrice,
         pct_chg: pctChg,
@@ -499,6 +592,7 @@ export async function buildS5IntradayMiddayCheck(opts: MiddayCheckOptions): Prom
         ref_gross_cents: leg.gross_cents,
         live_gross_cents: liveGrossCents,
         funding_status: leg.funding_status,
+        execution_window: leg.execution_window ?? null,
         verdict,
       };
     }
@@ -511,11 +605,17 @@ export async function buildS5IntradayMiddayCheck(opts: MiddayCheckOptions): Prom
       nav: nav ? { unit_nav: nav.unit_nav, lag_trade_days: nav.lag_trade_days } : null,
       guard: buyGuard,
     });
-    const verdict = buyEval.status === 'QUOTE_MISSING'
-      ? 'QUOTE_MISSING'
-      : admissionBlocked || brokerBlocked
-        ? 'BLOCKED_NOT_ADMITTED'
-        : buyEval.status;
+    const verdict = remainingShares === 0
+      ? 'ALREADY_EXECUTED'
+      : buyEval.status === 'QUOTE_MISSING'
+        ? 'QUOTE_MISSING'
+        : admissionBlocked || brokerBlocked
+          ? 'BLOCKED_NOT_ADMITTED'
+          : (buyEval.status === 'SKIP_CHASE_ABOVE_2PCT' || buyEval.status === 'BLOCKED_ETF_PREMIUM_OR_STALE_NAV')
+            ? buyEval.status
+            : executedTodayShares > 0
+              ? 'PARTIAL_EXECUTED'
+              : buyEval.status;
 
     return {
       action: leg.action,
@@ -524,6 +624,9 @@ export async function buildS5IntradayMiddayCheck(opts: MiddayCheckOptions): Prom
       name: q?.name || leg.ts_code,
       shares: leg.shares,
       lots: leg.lots,
+      executed_today_shares: executedTodayShares,
+      remaining_shares: remainingShares,
+      remaining_lots: Math.ceil(remainingShares / 100),
       ref_price_cny: leg.ref_price_cny,
       max_buy_price_cny: leg.max_buy_price_cny,
       live_price_cny: livePrice,
@@ -537,32 +640,50 @@ export async function buildS5IntradayMiddayCheck(opts: MiddayCheckOptions): Prom
       live_premium_pct: buyEval.live_premium_pct,
       premium_blocked: buyEval.premium_blocked,
       funding_status: leg.funding_status,
+      execution_window: leg.execution_window ?? null,
       guard_status: buyEval.status,
       verdict,
     };
   });
 
   const s5RiskSet = new Set<string>(S5_DOM_HRP_RISK_CODES);
+  const s5SubSet = new Set<string>(Object.values(S5_EXECUTION_SUBSTITUTES));
+  const liveSellableByCode = new Map(liveReplay.positions.map(p => [p.ts_code, p.sellable_quantity]));
   const s5HoldingByCode = new Map((s5Report?.holdings ?? []).map(h => [h.ts_code, h]));
   const holdingsLive = holdingValuation.map(({ pos, q, livePrice, mvCents }) => {
     const s5Pos = s5HoldingByCode.get(pos.ts_code);
     const nav = isEtfOrFundCode(pos.ts_code) ? readLatestFundNav(opts.marketDb, pos.ts_code, clock.date_ymd) : null;
     const isS5Risk = s5RiskSet.has(pos.ts_code);
+    const isS5Sub = s5SubSet.has(pos.ts_code);
     const isDefTreasury = liveS5Policy.defensiveReservoirMode === 'TREASURY_ETF'
       && pos.ts_code === liveS5Policy.defensiveTreasuryEtf;
+    const role = s5Pos?.is_unmanaged
+      ? 'UNMANAGED'
+      : s5Pos?.is_transition_proxy
+        ? 'TRANSITION_PROXY'
+        : isS5Risk
+          ? 'S5_RISK'
+          : isS5Sub
+            ? 'S5_SUBSTITUTE'
+            : isDefTreasury
+              ? 'DEFENSIVE_TREASURY'
+              : s5Pos?.is_deferred_legacy
+                ? 'DEFERRED_LEGACY'
+                : 'LEGACY';
+    const targetWeight = s5Pos?.target_weight ?? s5Report?.allocation.target_weights[pos.ts_code] ?? 0;
     return {
       ts_code: pos.ts_code,
       name: q?.name || pos.name,
       quantity: pos.quantity,
-      sellable_quantity: s5Pos?.sellable_quantity ?? pos.quantity,
+      sellable_quantity: liveSellableByCode.get(pos.ts_code) ?? 0,
       live_price_cny: livePrice,
       pct_chg: q?.pct_chg ?? pctDiff(livePrice, q?.pre_close ?? null),
       live_market_value_cents: mvCents,
       live_weight: liveNavCents !== null && liveNavCents > 0 && mvCents !== null
         ? roundTo(mvCents / liveNavCents, 4)
         : null,
-      target_weight: s5Report?.allocation.target_weights[pos.ts_code] ?? 0,
-      role: isS5Risk ? 'S5_RISK' : isDefTreasury ? 'DEFENSIVE_TREASURY' : 'LEGACY',
+      target_weight: targetWeight,
+      role,
       unit_nav: nav?.unit_nav ?? null,
       nav_date: nav?.nav_date ?? null,
       live_premium_pct: nav ? pctDiff(livePrice, nav.unit_nav) : null,
@@ -582,6 +703,9 @@ export async function buildS5IntradayMiddayCheck(opts: MiddayCheckOptions): Prom
   const canExecute = status === 'OK' && liveS5Policy.admissionStatus === 'APPROVED_LIVE' && !brokerBlocked;
 
   const warnings: string[] = [];
+  if (briefStaleInvalidated) {
+    warnings.push('cached_brief_state_mismatch_recomputed');
+  }
   if (s5Report) {
     warnings.push(...s5Report.warnings);
     for (const r of s5Report.reasons) warnings.push(`s5_report:${r}`);
@@ -607,10 +731,13 @@ export async function buildS5IntradayMiddayCheck(opts: MiddayCheckOptions): Prom
     warnings.push(`missing_planned_leg_quotes:${plannedQuoteCoverage.missing_codes.join(',')}`);
   }
   for (const leg of plannedLegsCheck) {
+    if (leg.remaining_shares <= 0) continue;
     if (leg.side === 'BUY' && leg.guard_status === 'SKIP_CHASE_ABOVE_2PCT') {
       warnings.push(`buy_chase_blocked:${leg.ts_code}:gap=${leg.gap_from_ref_pct}%`);
     } else if (leg.side === 'BUY' && leg.guard_status === 'BLOCKED_ETF_PREMIUM_OR_STALE_NAV') {
       warnings.push(`buy_nav_premium_blocked:${leg.ts_code}:premium=${leg.live_premium_pct ?? 'N/A'}%,lag=${leg.nav_lag_trade_days ?? 'N/A'}d`);
+    } else if (leg.side === 'BUY' && leg.funding_status === 'FUNDING_DEPENDENT_ON_REDEMPTION') {
+      warnings.push(`buy_funding_dependent_on_redemption:${leg.ts_code}`);
     } else if (leg.side === 'BUY' && leg.funding_status === 'FUNDING_DEPENDENT_ON_SELLS') {
       warnings.push(`buy_funding_dependent_on_sells:${leg.ts_code}`);
     }
@@ -625,8 +752,13 @@ export async function buildS5IntradayMiddayCheck(opts: MiddayCheckOptions): Prom
     summaryVerdict = `BLOCKED_BY_ACCOUNT: 账户证据或状态阻断，不可执行`;
   } else if (status === 'DEGRADED') {
     summaryVerdict = `DEGRADED: 盘中报价或信号不完整，暂不可执行`;
-  } else if (rebalanceDecision !== 'REBALANCE' || plannedLegsCheck.length === 0) {
+  } else if (
+    (rebalanceDecision !== 'REBALANCE' && rebalanceDecision !== 'EXIT_LEGACY_ONLY')
+    || plannedLegsCheck.length === 0
+  ) {
     summaryVerdict = `${rebalanceDecision}: 今日无 S5 调仓委托腿`;
+  } else if (plannedLegsCheck.every(l => l.verdict === 'ALREADY_EXECUTED')) {
+    summaryVerdict = `ALREADY_EXECUTED: 今日 ${plannedLegsCheck.length} 腿计划调仓已全部成交执行`;
   } else {
     const blockedCount = plannedLegsCheck.filter(l =>
       l.verdict === 'SKIP_CHASE_ABOVE_2PCT'

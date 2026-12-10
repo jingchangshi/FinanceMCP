@@ -38,6 +38,7 @@ from sections_from_bundle import (  # noqa: E402
     _S5_ADMISSION_ZH,
     _S5_DECISION_ZH,
     _S5_DEFENSIVE_MODE_ZH,
+    _S5_EXECUTION_WINDOW_ZH,
     _S5_FUNDING_ZH,
     _S5_LEG_ACTION_ZH,
     humanize_text,
@@ -229,8 +230,10 @@ def _build_s5_notification_markdown(
             px_txt = f"参考价 {_fmt_price(px)} 元" if isinstance(px, (int, float)) and px > 0 else "参考价待补充"
             max_txt = f"，限追买价 {_fmt_price(max_px)} 元" if isinstance(max_px, (int, float)) and max_px > 0 else ""
             funding_zh = _S5_FUNDING_ZH.get(str(leg.get("funding_status") or ""), "账户资金")
+            win_zh = _S5_EXECUTION_WINDOW_ZH.get(str(leg.get("execution_window") or ""), "")
+            win_txt = f"，{win_zh}" if win_zh else ""
             lines.append(
-                f"- **{action_zh}（{side_zh}）**：{s5_asset_label(code)} {shares_txt} 份（{px_txt}{max_txt}，{funding_zh}）"
+                f"- **{action_zh}（{side_zh}）**：{s5_asset_label(code)} {shares_txt} 份（{px_txt}{max_txt}，{funding_zh}{win_txt}）"
             )
     elif rebalance_decision == "FAIL_CLOSED":
         lines.append("- 触发安全熔断闭锁，暂不出具调仓指令，请先核对上游行情与账本状态。")

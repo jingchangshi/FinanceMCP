@@ -60,6 +60,8 @@ const USAGE = `用法: finance-ashare <command> [options]
                                                                  S5 实盘准入账本管理（默认 fail-closed SHADOW_ONLY）
   portfolio-s5-shadow-observe [--account ID] [--date YYYYMMDD] [--defensive-mode CASH_EQUIVALENT|TREASURY_ETF]
                                                                  S5 影子观察幂等写入 research.sqlite
+  portfolio-s5-glide <start|status|advance|accelerate|abort> --account ID [--tranches 3] [--dates YYYYMMDD,YYYYMMDD,YYYYMMDD] --note TEXT
+                                                                 S5 3 批过渡期分批滑道管理（写入 research.sqlite）
   oauth-client-create --name NAME --redirect-uri URI[,URI...] [--auth-method client_secret_post|client_secret_basic|none] [--db PATH]
                                                                  创建 OAuth 2.1 客户端（供 Gemini/ChatGPT 自定义 MCP 连接）
   oauth-client-list [--db PATH]                                  列出已注册的 OAuth 客户端`;

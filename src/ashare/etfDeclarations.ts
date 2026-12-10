@@ -8,6 +8,8 @@
  * 这里的内容仍然是**声明**，不是上游事实：真实名称只取 `fund_basic.name`。
  */
 
+import { S5_OVERLAY_EXTRA_CODES } from '../contracts/s5ExecutionOverlay.js';
+
 /** R0 冻结的五只持仓 ETF（零依赖常量，避免循环导入）。 */
 export const ETF_UNIVERSE = ['159241.SZ', '159278.SZ', '159558.SZ', '516080.SH', '560390.SH'] as const;
 
@@ -155,8 +157,11 @@ export const S5_DOM_HRP_DEFENSIVE_CODES: readonly string[] = [
   '511010.SH', '511880.SH',
 ] as const;
 
-/** S5 全量 ETF 同步池（8 只风险 ETF + 2 只防御 ETF）。 */
+/** S5 全量 ETF 同步池（8 只风险 ETF + 2 只防御 ETF + 执行/过渡替代池）。 */
 export const S5_DOM_HRP_ALL_CODES: readonly string[] = [
-  ...S5_DOM_HRP_RISK_CODES,
-  ...S5_DOM_HRP_DEFENSIVE_CODES,
+  ...new Set([
+    ...S5_DOM_HRP_RISK_CODES,
+    ...S5_DOM_HRP_DEFENSIVE_CODES,
+    ...S5_OVERLAY_EXTRA_CODES,
+  ]),
 ] as const;

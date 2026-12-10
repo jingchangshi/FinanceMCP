@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from 'node:sqlite';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { ashareDbPath, ashareResearchDbPath, openResearchDb } from '../ashare/db.js';
 import { isFinalAshareClose } from '../ashare/freeProviderRouter.js';
@@ -7,7 +7,7 @@ import { resolveResearchDate } from '../ashare/researchDate.js';
 import type { AdmissionAction } from '../ashare/strategyAdmission.js';
 import {
   DEMO_SNAPSHOT, DEMO_SNAPSHOT_ID, accountSummary, importDemoSnapshot, importSnapshot,
-  latestSnapshot, markSnapshotCurrent, readSnapshot, reconcile,
+  latestSnapshot, markSnapshotCurrent, readSnapshot, reconcile, valueCents,
   type AccountSnapshot,
 } from './account.js';
 import { openPortfolioDb, portfolioDbPath } from './db.js';
@@ -52,6 +52,13 @@ import {
 } from './evidence.js';
 import { buildS5DomHrpReport, recordS5ShadowObservation, renderS5DomHrpMarkdown } from './s5DomHrpEngine.js';
 import { loadS5DomHrpPolicy, recordS5AdmissionAction, type S5DefensiveReservoirMode } from './s5Policy.js';
+import {
+  abortS5Transition,
+  accelerateS5Transition,
+  advanceS5Transition,
+  evaluateActiveS5Transition,
+  startS5Transition,
+} from './s5TransitionGlide.js';
 import type { PortfolioCliHelpers } from './cliTypes.js';
 
 export type { PortfolioCliHelpers } from './cliTypes.js';
@@ -164,6 +171,9 @@ ${RISK_POLICY_USAGE}
   portfolio-s5-shadow-observe [--account ID] [--date YYYYMMDD] [--defensive-mode CASH_EQUIVALENT|TREASURY_ETF]
         [--db PATH] [--market-db PATH] [--research-db PATH] [--admission-db PATH] [--allow-supersede]
                                                        生成 S5 报告并幂等追加写入 research.sqlite 影子观察表
+  portfolio-s5-glide <start|status|advance|accelerate|abort> --account ID [--tranches 3]
+        [--dates YYYYMMDD,YYYYMMDD,YYYYMMDD] --note TEXT [--db PATH] [--market-db PATH] [--research-db PATH]
+                                                       S5 3 批过渡期分批滑道状态机管理（追加写入 research.sqlite）
 `;
 
 /** 严格整数参数：拒绝小数、空串与超出安全整数范围的输入。 */
@@ -1227,11 +1237,26 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
     case 'portfolio-s5-report': {
       const marketPath = h.arg('market-db') ?? ashareDbPath();
       const dbPath = h.arg('db') ?? portfolioDbPath();
+      const researchPath = h.arg('research-db') ?? ashareResearchDbPath();
       const db = openReadOnly(dbPath, marketPath);
       const market = openMarketCache(marketPath);
       if (!market) {
         db.close();
         throw new Error(`市场缓存不存在（${marketPath}）`);
+      }
+      let researchDb: DatabaseSync | null = null;
+      if (existsSync(researchPath)) {
+        try {
+          const rReal = realpathSync(researchPath);
+          const mReal = existsSync(marketPath) ? realpathSync(marketPath) : marketPath;
+          const pReal = existsSync(dbPath) ? realpathSync(dbPath) : dbPath;
+          if (rReal !== mReal && rReal !== pReal) {
+            researchDb = new DatabaseSync(researchPath, { readOnly: true });
+            researchDb.exec('PRAGMA busy_timeout = 15000;');
+          }
+        } catch {
+          researchDb = null;
+        }
       }
       try {
         const asOf = h.arg('date')
@@ -1252,6 +1277,7 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
         const report = buildS5DomHrpReport({
           portfolioDb: db,
           ashareDb: market,
+          researchDb,
           accountId: h.arg('account'),
           asOf,
           admissionDbPath: h.arg('admission-db'),
@@ -1277,6 +1303,7 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
           h.print(report);
         }
       } finally {
+        researchDb?.close();
         market.close();
         db.close();
       }
@@ -1399,6 +1426,144 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
         db.close();
       }
       return true;
+    }
+    case 'portfolio-s5-glide': {
+      const sub = (h.arg('action') ?? process.argv[3] ?? '').trim().toLowerCase();
+      if (!['start', 'status', 'advance', 'accelerate', 'abort'].includes(sub)) {
+        throw new Error(
+          '用法: portfolio-s5-glide <start|status|advance|accelerate|abort> --account ID [--tranches 3] [--dates YYYYMMDD,YYYYMMDD,YYYYMMDD] --note TEXT [--db PATH] [--market-db PATH] [--research-db PATH]',
+        );
+      }
+      const accountId = requireArg(h, 'account');
+      const marketPath = h.arg('market-db') ?? ashareDbPath();
+      const researchPath = h.arg('research-db') ?? ashareResearchDbPath();
+      const portfolioPath = h.arg('db') ?? portfolioDbPath();
+      const realPaths = new Map<string, string>();
+      for (const [role, p] of [['ashare', marketPath], ['research', researchPath], ['portfolio', portfolioPath]] as const) {
+        let key = p;
+        try { key = realpathSync(p); } catch { /* file may not exist yet */ }
+        const prev = realPaths.get(key);
+        if (prev) throw new Error(`S5 过渡滑道拒绝共享库路径: ${role} 与 ${prev} 指向同一文件 (${key})`);
+        realPaths.set(key, role);
+      }
+
+      const market = existsSync(marketPath) ? openMarketCache(marketPath) : null;
+      try {
+        const asOf = h.arg('date')
+          ? h.ymd(h.arg('date'), '--date')
+          : market
+            ? defaultClosedS5Date(market)
+            : shanghaiToday();
+
+        if (sub === 'status') {
+          let rdb: DatabaseSync | null = null;
+          if (existsSync(researchPath)) {
+            rdb = new DatabaseSync(researchPath, { readOnly: true });
+            rdb.exec('PRAGMA busy_timeout = 15000;');
+          }
+          try {
+            const transition = evaluateActiveS5Transition(rdb, accountId, asOf);
+            h.print({
+              account_id: accountId,
+              as_of: asOf,
+              research_db: researchPath,
+              transition,
+            });
+          } finally {
+            rdb?.close();
+          }
+          return true;
+        }
+
+        const note = requireArg(h, 'note');
+        const researchDb = openResearchDb(researchPath, marketPath);
+        try {
+          if (sub === 'start') {
+            const tranches = intArg(h.arg('tranches'), '--tranches') ?? 3;
+            const datesRaw = requireArg(h, 'dates');
+            const dates = datesRaw.split(',').map(s => h.ymd(s.trim(), '--dates')).filter(Boolean);
+            const unmanagedCodes = h.arg('unmanaged-codes')
+              ? h.arg('unmanaged-codes')!.split(',').map(s => s.trim().toUpperCase()).filter(Boolean)
+              : undefined;
+
+            const legacyPositions: Array<{ ts_code: string; market_value_cents: number }> = [];
+            if (existsSync(portfolioPath)) {
+              const pDb = openReadOnly(portfolioPath, marketPath);
+              try {
+                const resolvedAcc = resolveAccountId(pDb, accountId).account_id;
+                const resolvedSnap = resolveAccountSnapshot(pDb, resolvedAcc);
+                const calendar = market ? settlementCalendarFromDb(market) : undefined;
+                const replay = replayAccount(pDb, resolvedAcc, { asOf, calendar });
+                const snapPriceByCode = new Map(resolvedSnap.snapshot.positions.map(p => [p.ts_code, p.ref_price_milli]));
+                for (const pos of replay.positions) {
+                  if (pos.quantity <= 0) continue;
+                  let priceMilli = snapPriceByCode.get(pos.ts_code) ?? Math.round(pos.cost_milli_avg);
+                  if (market) {
+                    const fundRow = market.prepare(
+                      'SELECT close FROM fund_daily WHERE ts_code = ? AND trade_date <= ? AND close > 0 ORDER BY trade_date DESC LIMIT 1',
+                    ).get(pos.ts_code, asOf) as { close?: number } | undefined;
+                    if (fundRow?.close) {
+                      priceMilli = Math.round(Number(fundRow.close) * 1000);
+                    } else {
+                      const stockRow = market.prepare(
+                        'SELECT close FROM daily WHERE ts_code = ? AND trade_date <= ? AND close > 0 ORDER BY trade_date DESC LIMIT 1',
+                      ).get(pos.ts_code, asOf) as { close?: number } | undefined;
+                      if (stockRow?.close) priceMilli = Math.round(Number(stockRow.close) * 1000);
+                    }
+                  }
+                  if (priceMilli > 0) {
+                    legacyPositions.push({
+                      ts_code: pos.ts_code,
+                      market_value_cents: valueCents(pos.quantity, priceMilli),
+                    });
+                  }
+                }
+              } finally {
+                pDb.close();
+              }
+            }
+
+            const result = startS5Transition(researchDb, {
+              accountId,
+              tranches,
+              dates,
+              legacyPositions,
+              unmanagedCodes,
+              note,
+            });
+            h.print({ ...result, research_db: researchPath });
+            return true;
+          }
+
+          if (sub === 'advance') {
+            const result = advanceS5Transition(researchDb, {
+              accountId,
+              note,
+              asOf: h.arg('date') ? asOf : undefined,
+            });
+            h.print({ ...result, research_db: researchPath });
+            return true;
+          }
+
+          if (sub === 'accelerate') {
+            const result = accelerateS5Transition(researchDb, {
+              accountId,
+              note,
+              asOf: h.arg('date') ? asOf : undefined,
+            });
+            h.print({ ...result, research_db: researchPath });
+            return true;
+          }
+
+          const result = abortS5Transition(researchDb, { accountId, note });
+          h.print({ ...result, research_db: researchPath });
+          return true;
+        } finally {
+          researchDb.close();
+        }
+      } finally {
+        market?.close();
+      }
     }
     default:
       return false;

@@ -1,9 +1,9 @@
-import { existsSync } from 'node:fs';
-import type { DatabaseSync } from 'node:sqlite';
-import { ashareDbPath, getAshareDb } from '../ashare/db.js';
+import { existsSync, realpathSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { ashareDbPath, ashareResearchDbPath, getAshareDb } from '../ashare/db.js';
 import { resolveResearchDate } from '../ashare/researchDate.js';
 import { openReadOnlyPortfolioDb } from './accounts.js';
-import { portfolioEnabled } from './db.js';
+import { portfolioDbPath, portfolioEnabled } from './db.js';
 import { buildS5DomHrpReport, renderS5DomHrpMarkdown } from './s5DomHrpEngine.js';
 import type { S5DefensiveReservoirMode } from './s5Policy.js';
 
@@ -19,6 +19,21 @@ function readOnlyMarket(): DatabaseSync | null {
   try {
     if (!existsSync(ashareDbPath())) return null;
     return getAshareDb();
+  } catch {
+    return null;
+  }
+}
+
+function readOnlyResearch(): DatabaseSync | null {
+  const researchPath = ashareResearchDbPath();
+  if (!existsSync(researchPath)) return null;
+  try {
+    const rReal = realpathSync(researchPath);
+    if (existsSync(ashareDbPath()) && rReal === realpathSync(ashareDbPath())) return null;
+    if (existsSync(portfolioDbPath()) && rReal === realpathSync(portfolioDbPath())) return null;
+    const db = new DatabaseSync(researchPath, { readOnly: true });
+    db.exec('PRAGMA busy_timeout = 15000;');
+    return db;
   } catch {
     return null;
   }
@@ -84,10 +99,12 @@ export async function runS5ReportTool(args: Record<string, any> = {}): Promise<T
   }
 
   const portfolioDb = openReadOnlyPortfolioDb();
+  const researchDb = readOnlyResearch();
   try {
     const report = buildS5DomHrpReport({
       portfolioDb,
       ashareDb: market,
+      researchDb,
       accountId: args.account_id ? String(args.account_id).trim() : undefined,
       asOf,
       defensiveModeOverride: defensiveOverride,
@@ -97,6 +114,7 @@ export async function runS5ReportTool(args: Record<string, any> = {}): Promise<T
       : JSON.stringify(report, null, 2);
     return { content: [{ type: 'text', text }] };
   } finally {
+    researchDb?.close();
     portfolioDb.close();
   }
 }

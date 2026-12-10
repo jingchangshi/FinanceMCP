@@ -544,7 +544,7 @@ export function isFinalAshareClose(tradeDate: string, nowMs = Date.now()): boole
   return minutes >= 15 * 60 + 5;
 }
 
-function chainAdjFactor(
+export function chainAdjFactor(
   prevFactor: number | undefined,
   prevClose: number | undefined,
   preClose: number | null | undefined,

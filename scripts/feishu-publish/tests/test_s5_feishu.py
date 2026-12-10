@@ -429,6 +429,185 @@ class TestS5Feishu(unittest.TestCase):
                 self.assertTrue((sub_root / "data/feishu/20261209/sections.json").is_file())
                 self.assertTrue((sub_root / "data/feishu/20261209/report.xml").is_file())
 
+    def test_p0_enums_exit_legacy_only_redemption_hysteresis_and_substitutes_clean(self):
+        report = _s5_rebalance_report()
+        report["cadence"]["rebalance_decision"] = "EXIT_LEGACY_ONLY"
+        report["strategy"]["release_production_admission"] = "NOT_APPROVED"
+        report["strategy"]["live_override"] = True
+        report["strategy"]["prospective_oos_days"] = 12
+        report["holdings"] = [
+            {
+                "ts_code": "516080.SH",
+                "quantity": 50050,
+                "sellable_quantity": 50050,
+                "t1_locked_quantity": 0,
+                "settlement_rule": "T+1",
+                "close_cny": 0.581,
+                "price_milli": 581,
+                "market_value_cents": 2_907_905,
+                "current_weight": 0.42,
+                "target_weight": 0.0,
+                "is_s5_risk": False,
+                "is_s5_substitute": False,
+                "is_defensive_treasury": False,
+                "is_legacy": True,
+                "is_unmanaged": False,
+                "is_transition_proxy": False,
+                "is_deferred_legacy": False,
+                "suspended_frozen": False,
+            },
+            {
+                "ts_code": "159330.SZ",
+                "quantity": 1000,
+                "sellable_quantity": 1000,
+                "t1_locked_quantity": 0,
+                "settlement_rule": "T+1",
+                "close_cny": 1.15,
+                "price_milli": 1150,
+                "market_value_cents": 115_000,
+                "current_weight": 0.02,
+                "target_weight": 0.25,
+                "is_s5_risk": False,
+                "is_s5_substitute": True,
+                "is_defensive_treasury": False,
+                "is_legacy": False,
+                "is_unmanaged": False,
+                "is_transition_proxy": False,
+                "is_deferred_legacy": False,
+                "suspended_frozen": False,
+            },
+            {
+                "ts_code": "159549.SZ",
+                "quantity": 2000,
+                "sellable_quantity": 2000,
+                "t1_locked_quantity": 0,
+                "settlement_rule": "T+1",
+                "close_cny": 1.05,
+                "price_milli": 1050,
+                "market_value_cents": 210_000,
+                "current_weight": 0.03,
+                "target_weight": 0.03,
+                "is_s5_risk": False,
+                "is_s5_substitute": False,
+                "is_defensive_treasury": False,
+                "is_legacy": False,
+                "is_unmanaged": False,
+                "is_transition_proxy": True,
+                "is_deferred_legacy": False,
+                "suspended_frozen": False,
+            },
+            {
+                "ts_code": "159558.SZ",
+                "quantity": 3000,
+                "sellable_quantity": 3000,
+                "t1_locked_quantity": 0,
+                "settlement_rule": "T+1",
+                "close_cny": 1.20,
+                "price_milli": 1200,
+                "market_value_cents": 360_000,
+                "current_weight": 0.05,
+                "target_weight": 0.05,
+                "is_s5_risk": False,
+                "is_s5_substitute": False,
+                "is_defensive_treasury": False,
+                "is_legacy": True,
+                "is_unmanaged": False,
+                "is_transition_proxy": False,
+                "is_deferred_legacy": True,
+                "suspended_frozen": False,
+            },
+            {
+                "ts_code": "159241.SZ",
+                "quantity": 1000,
+                "sellable_quantity": 1000,
+                "t1_locked_quantity": 0,
+                "settlement_rule": "T+1",
+                "close_cny": 1.10,
+                "price_milli": 1100,
+                "market_value_cents": 110_000,
+                "current_weight": None,
+                "target_weight": 0.0,
+                "is_s5_risk": False,
+                "is_s5_substitute": False,
+                "is_defensive_treasury": False,
+                "is_legacy": False,
+                "is_unmanaged": True,
+                "is_transition_proxy": False,
+                "is_deferred_legacy": False,
+                "suspended_frozen": True,
+            },
+        ]
+        report["legs"] = [
+            {
+                "action": "EXIT_LEGACY",
+                "side": "SELL",
+                "ts_code": "516080.SH",
+                "shares": 50050,
+                "lots": 501,
+                "ref_price_cny": 0.581,
+                "ref_price_milli": 581,
+                "gross_cents": 2_907_905,
+                "fees": {"commission_cents": 727, "transfer_fee_cents": 0, "stamp_duty_cents": 0, "actual_fee_estimate_cents": 727},
+                "net_cash_delta_cents": 2_907_178,
+                "funding_status": "SELL_PROCEEDS",
+                "execution_window": "09:15-09:25_OPEN_OR_CONTINUOUS",
+                "buy_chase_guard_bps": None,
+                "max_buy_price_cny": None,
+                "nav_check": None,
+                "note": "清退非策略存量持仓",
+            },
+            {
+                "action": "REBALANCE_ADD",
+                "side": "BUY",
+                "ts_code": "159330.SZ",
+                "shares": 2000,
+                "lots": 20,
+                "ref_price_cny": 1.15,
+                "ref_price_milli": 1150,
+                "gross_cents": 230_000,
+                "fees": {"commission_cents": 12, "transfer_fee_cents": 0, "stamp_duty_cents": 0, "actual_fee_estimate_cents": 12},
+                "net_cash_delta_cents": -230_012,
+                "funding_status": "FUNDING_DEPENDENT_ON_REDEMPTION",
+                "execution_window": "AFTER_WEALTH_REDEMPTION_LIMIT",
+                "buy_chase_guard_bps": 200,
+                "max_buy_price_cny": 1.173,
+                "nav_check": None,
+                "note": "同指数免五替代增持",
+            },
+        ]
+        report["blocked_buys"] = [
+            {
+                "ts_code": "518880.SH",
+                "reason": "ETF_PREMIUM_HYSTERESIS_LOCKED",
+                "nav_check": {"premium_bps": 120, "lag_trade_days": 0},
+            }
+        ]
+        report["skipped_legs"] = [
+            {
+                "ts_code": "510500.SH",
+                "intended_action": "REBALANCE_ADD",
+                "reason": "SKIPPED_TRANCHE_LEG_CAP",
+                "intended_notional_cents": 1_500_000,
+            }
+        ]
+        report["warnings"] = [
+            "buy_blocked:518880.SH:ETF_PREMIUM_HYSTERESIS_LOCKED",
+            "suspended_asset_frozen:159241.SZ:valued_at_20261209",
+        ]
+
+        sections, xml_text, md = self._assert_clean_s5_render_and_notify(report, label="P0_ENUMS")
+        vis = strip_tags(xml_text)
+        self.assertIn("存量清退", vis)
+        self.assertIn("159330.SZ（东财沪深300ETF）", vis)
+        self.assertIn("需先赎回天天宝货基后买入", vis)
+        self.assertIn("非策略托管持仓", vis)
+        self.assertIn("过渡期因子代理持有", vis)
+        self.assertIn("分批清退顺延存量", vis)
+        self.assertIn("停牌按前收盘冻结", vis)
+        self.assertIn("需先赎回天天宝货基后买入", md)
+        self.assertIn("盘间仅清退非策略存量持仓", md)
+        self.assertEqual(len(sections["sections"]["持仓判断"]["holdings"]), 5)
+
 
 if __name__ == "__main__":
     unittest.main()

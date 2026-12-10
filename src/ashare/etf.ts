@@ -381,6 +381,12 @@ export interface FundNavSync {
   errors: string[];
 }
 
+export interface ResolveFundNavPremiumOptions {
+  maxPremiumBps?: number;
+  maxLagTradeDays?: number;
+  sameDateNavClose?: boolean;
+}
+
 export interface FundNavPremium {
   unit_nav: number | null;
   nav_date: string | null;
@@ -389,7 +395,14 @@ export interface FundNavPremium {
   premium_bps: number | null;
   premium_pct: number | null;
   buy_blocked: boolean;
-  block_reason: 'cross_border_nav_stale' | 'cross_border_premium_above_250bps' | null;
+  block_reason:
+    | 'cross_border_nav_stale'
+    | 'cross_border_premium_above_250bps'
+    | 'domestic_etf_nav_stale'
+    | 'domestic_etf_premium_above_limit'
+    | null;
+  premium_basis?: 'same_nav_date_close' | 'asof_close_fallback' | 'asof_close' | null;
+  close_used_date?: string | null;
 }
 
 /**
@@ -467,8 +480,10 @@ export async function syncFundNav(
 }
 
 /**
- * 基于 `fund_nav` 计算目标交易日 `asOf` 的单位净值滞后与二级市场折溢价，并实施跨境 ETF 禁买判定。
- * 规则：对跨境 ETF（`category === 'cross_border'`），若最新净值滞后超过 3 个交易日（含缺失）或溢价率 `> 250 bps (+2.5%)`，则标记 `buy_blocked = true`。
+ * 基于 `fund_nav` 计算目标交易日 `asOf` 的单位净值滞后与二级市场折溢价，并实施跨境 / 境内 ETF 禁买判定。
+ * 规则：对跨境 ETF（`category === 'cross_border'`）及境内 ETF（`category === 'domestic_etf'`），
+ * 若最新净值滞后超过阈值（默认 3 个交易日，含缺失）或溢价率超过上限（默认 +250 bps），则标记 `buy_blocked = true`。
+ * 启用 `sameDateNavClose` 且 `nav_date < asOf` 时，优先使用 `nav_date` 当日收盘价计算同日折溢价，避免跨日涨跌失真。
  */
 export function resolveFundNavPremium(
   db: DatabaseSync,
@@ -476,8 +491,12 @@ export function resolveFundNavPremium(
   closePrice: number | null,
   asOf: string,
   category?: string,
+  options?: ResolveFundNavPremiumOptions,
 ): FundNavPremium {
   const isCrossBorder = category === 'cross_border';
+  const isDomesticEtf = category === 'domestic_etf';
+  const maxLagTradeDays = options?.maxLagTradeDays ?? FUND_NAV_MAX_LAG_TRADE_DAYS;
+  const maxPremiumBps = options?.maxPremiumBps ?? CROSS_BORDER_MAX_PREMIUM_BPS;
   if (!hasFundNavTable(db)) {
     return {
       unit_nav: null,
@@ -486,8 +505,14 @@ export function resolveFundNavPremium(
       nav_stale: true,
       premium_bps: null,
       premium_pct: null,
-      buy_blocked: isCrossBorder,
-      block_reason: isCrossBorder ? 'cross_border_nav_stale' : null,
+      buy_blocked: isCrossBorder || isDomesticEtf,
+      block_reason: isCrossBorder
+        ? 'cross_border_nav_stale'
+        : isDomesticEtf
+          ? 'domestic_etf_nav_stale'
+          : null,
+      premium_basis: null,
+      close_used_date: null,
     };
   }
   const row = db.prepare(
@@ -502,8 +527,14 @@ export function resolveFundNavPremium(
       nav_stale: true,
       premium_bps: null,
       premium_pct: null,
-      buy_blocked: isCrossBorder,
-      block_reason: isCrossBorder ? 'cross_border_nav_stale' : null,
+      buy_blocked: isCrossBorder || isDomesticEtf,
+      block_reason: isCrossBorder
+        ? 'cross_border_nav_stale'
+        : isDomesticEtf
+          ? 'domestic_etf_nav_stale'
+          : null,
+      premium_basis: null,
+      close_used_date: null,
     };
   }
 
@@ -529,9 +560,35 @@ export function resolveFundNavPremium(
     }
   }
 
-  const navStale = lagTradeDays === null || lagTradeDays > FUND_NAV_MAX_LAG_TRADE_DAYS;
+  const navStale = lagTradeDays === null || lagTradeDays > maxLagTradeDays;
   const validClose = closePrice != null && Number.isFinite(closePrice) && closePrice > 0 ? Number(closePrice) : null;
-  const premiumBps = validClose !== null ? Math.round(((validClose - unitNav) / unitNav) * 10000) : null;
+  let closeForPremium: number | null = validClose;
+  let premiumBasis: FundNavPremium['premium_basis'] = validClose !== null
+    ? (navDate === asOf ? 'asof_close' : 'asof_close_fallback')
+    : null;
+  let closeUsedDate: string | null = validClose !== null ? asOf : null;
+
+  if (options?.sameDateNavClose && navDate < asOf) {
+    const hasFundDaily = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fund_daily'").get();
+    if (hasFundDaily) {
+      const sameDayRow = db.prepare(
+        'SELECT close, vol FROM fund_daily WHERE ts_code = ? AND trade_date = ?',
+      ).get(tsCode, navDate) as { close: number | null; vol: number | null } | undefined;
+      if (
+        sameDayRow
+        && sameDayRow.close !== null
+        && Number.isFinite(sameDayRow.close)
+        && sameDayRow.close > 0
+        && (sameDayRow.vol === null || (Number.isFinite(sameDayRow.vol) && sameDayRow.vol > 0))
+      ) {
+        closeForPremium = Number(sameDayRow.close);
+        premiumBasis = 'same_nav_date_close';
+        closeUsedDate = navDate;
+      }
+    }
+  }
+
+  const premiumBps = closeForPremium !== null ? Math.round(((closeForPremium - unitNav) / unitNav) * 10000) : null;
   const premiumPct = premiumBps !== null ? premiumBps / 100 : null;
 
   let buyBlocked = false;
@@ -540,9 +597,17 @@ export function resolveFundNavPremium(
     if (navStale) {
       buyBlocked = true;
       blockReason = 'cross_border_nav_stale';
-    } else if (premiumBps !== null && premiumBps > CROSS_BORDER_MAX_PREMIUM_BPS) {
+    } else if (premiumBps !== null && premiumBps > maxPremiumBps) {
       buyBlocked = true;
       blockReason = 'cross_border_premium_above_250bps';
+    }
+  } else if (isDomesticEtf) {
+    if (navStale) {
+      buyBlocked = true;
+      blockReason = 'domestic_etf_nav_stale';
+    } else if (premiumBps !== null && premiumBps > maxPremiumBps) {
+      buyBlocked = true;
+      blockReason = 'domestic_etf_premium_above_limit';
     }
   }
 
@@ -555,6 +620,8 @@ export function resolveFundNavPremium(
     premium_pct: premiumPct,
     buy_blocked: buyBlocked,
     block_reason: blockReason,
+    premium_basis: premiumBasis,
+    close_used_date: closeUsedDate,
   };
 }
 

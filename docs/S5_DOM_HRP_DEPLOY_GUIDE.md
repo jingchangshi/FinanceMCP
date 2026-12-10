@@ -10,15 +10,19 @@
 # 1. 先演练校验（不修改宿主文件、systemd、容器或数据库）
 ./deploy/ashare/cutover-s5.sh --dry-run
 
-# 2. 执行一键单轨切换（升级容器 -> 安装 systemd drop-in -> 日历与回填 -> 签发 S5 准入 -> 影子观察缓存 -> 实盘就绪核验）
+# 2. 执行默认安全单轨部署（SHADOW_ONLY，默认跳过实盘准入授权；升级容器 -> 安装 systemd drop-in -> 日历与回填 -> 影子观察缓存 -> 核验）
 ./deploy/ashare/cutover-s5.sh
+
+# 3. 显式授予实盘准入许可（幂等检查 portfolio-s5-admit status，已为 APPROVED_LIVE 时自动跳过不报错）
+./deploy/ashare/cutover-s5.sh --grant-live
 ```
 
 常用可选参数：
 - `--account <ID>`：指定目标实盘账户（默认 `${ASHARE_ACCOUNT_ID:-real-main}`）。
 - `--valid-days <N>`：设置准入许可有效天数，正整数（默认 `365`）。
 - `--skip-backfill`：跳过容器内 `cal-sync` 与 `etf-backfill-s5`（已提前完成 400 天回填时使用）。
-- `--skip-grant`：跳过 `portfolio-s5-admit grant`，保持默认 fail-closed `SHADOW_ONLY` 影子观察模式。
+- `--grant-live`：显式签发实盘准入许可（默认关闭，未传此参数时保持 fail-closed `SHADOW_ONLY` 模式；签发前先检查 `portfolio-s5-admit status`，若已为 `APPROVED_LIVE` 则跳过以免 `conflicting_admission`）。
+- `--skip-grant`：保留的兼容别名（当前默认即为跳过准入签发 `SHADOW_ONLY`）。
 - `--operator <WHO>`：覆盖记录在准入账本中的操作人标识（默认 `${USER:-owner}`）。
 
 > 说明：切换前若 `deploy/ashare/.env` 仍存在 `ASHARE_PRIMARY_STRATEGY=v3`，脚本会在第一步直接报错退出（exit `2`），请先移除或改为 `s5`。
@@ -102,12 +106,15 @@
 - **研究诊断状态**: `FROZEN` / `RETROSPECTIVE_RESEARCH_DIAGNOSTIC_NOT_QUALIFIED_PIT_NOT_PROSPECTIVE_OOS`
 - **默认准入状态**: **Fail-Closed (`SHADOW_ONLY`)**。在 `StrategyAdmissionStore` 未显式签发有效 `GRANT`（或处于 `SUSPEND` / `REVOKE` / 过期状态）前，`can_present_as_executable` 恒为 `false`，仅产出影子观察报告，不得作为实盘委托依据。
 
-### 资产宇宙（零 QDII）
+### 资产宇宙（零 QDII + 执行层同指数低费替代 / 过渡代理）
 
 - **8 只国内风险 ETF (`S5_DOM_HRP_RISK_CODES`)**:
   - 宽基：`510300.SH`（沪深300）、`510500.SH`（中证500）、`159915.SZ`（创业板）
   - 红利：`510880.SH`（红利）、`512890.SH`（红利低波）
   - 商品/黄金：`518880.SH`（黄金）、`159980.SZ`（有色金属）、`159985.SZ`（豆粕）
+- **5 只执行层替代 / 过渡因子代理 (`S5_OVERLAY_EXTRA_CODES`)**:
+  - 同指数低费替代（仅在满足 `SUPER_ETF` 白名单、20 日均成交额 `>= ¥20,000,000`、溢价/滞回解锁通过、以及 `>= 60` 个对齐交易日的 250 日年化跟踪误差 `<= 2%` 时路由买入）：`159330.SZ`（替代 `510300.SH`）、`159337.SZ`（替代 `510500.SH`）、`159205.SZ`（替代 `159915.SZ`）
+  - 过渡因子代理（三批次 Glide 第 `1..K-1` 期暂留抵扣新买额，第 `K` 期清退）：`159549.SZ`（代理 `512890.SH`）、`159207.SZ`（代理 `510880.SH`）
 - **2 只防御蓄水池 (`S5_DOM_HRP_DEFENSIVE_CODES`)**:
   - `CASH_EQUIVALENT`（默认，小资金适用；可用现金 + 天天宝自动停泊）
   - `TREASURY_ETF`（`511010.SH` 5年期国债 ETF，可通过 `--defensive-mode TREASURY_ETF` 显式切换）
@@ -254,7 +261,7 @@ docker exec finance-mcp-ashare node build/cli/ashareCli.js portfolio-s5-admit re
 
 ## 7. 核心风控规则核对表
 
-1. **严格因果窗口**: 仅使用 `trade_date <= as_of` 的 `fund_daily` × `fund_adj`，严禁零填充或前向填充缺失 K 线；任一标的在 `as_of` 缺失行情或复权因子，或对齐样本不足 60 个交易日 / 少于 4 只有效资产，引擎立即 fail-closed（`NOT_READY` / `DEGRADED`，零委托腿）。
-2. **月度节律与 L1 死区**: 仅在月末最后一个交易日触发常规再平衡（存在非 S5 存量持仓清退或初始建仓需求时例外），且 L1 权重偏离须 `>= 500 bps`。
-3. **单资产 35% 上限**: Ward HRP（`optimal_leaf_ordering=true`）原始权重超过 `35%` 的部分直接溢出至防御蓄水池，不在其他风险 ETF 间二次摊分。
-4. **执行约束**: 100 份整手、非清退单腿最小成交额 `>= ¥1,000`、`T+1` 可卖份额校验、买入限追价 `+200 bps`、`fund_nav` 滞后 `> 3` 交易日或溢价 `> +250 bps` 拦截买入，并区分 `CASH_READY` 与 `FUNDING_DEPENDENT_ON_SELLS`。
+1. **严格因果窗口与缺失保护**: 仅使用 `trade_date <= as_of` 的 `fund_daily` × `fund_adj`，严禁零填充或前向填充缺失 K 线；若交易日历缺失导致无法判定月末（`monthEndCheck === null`），直接 fail-closed（`NOT_READY` / `FAIL_CLOSED`）。当有效风险资产不少于 `minEligibleAssets` 但个别标的在 `as_of` 停牌无行情时，对未停牌资产运行 HRP 并对已持有的停牌 S5 资产按最近历史收盘价冻结权重（`suspended_frozen: true`），将剩余有效目标权重按 `(1 - sum(w_frozen))` 等比缩放到 `1.0`。
+2. **月度节律、非月末清旧与三批次过渡 Glide**: 仅在月末最后一个交易日触发常规再平衡；非月末仅存在非 S5 旧持仓且已持有 S5 风险资产时进入 `EXIT_LEGACY_ONLY`，仅输出旧持仓全仓清退腿（含碎股，零碎不留尾）而不调仓 S5；通过 `ASHARE_S5_UNMANAGED_CODES` 可声明独立托管代码（`is_unmanaged: true`），不参与清退与偏离计算。支持 `portfolio-s5-glide start|status|advance|accelerate|abort --account <ID> [--tranches 3] [--dates YYYYMMDD,YYYYMMDD,YYYYMMDD] --note <TEXT>` 在 `research.sqlite` 记录不可变三批次过渡事件，按批次渐进换仓并延迟部分旧仓与因子代理退出。
+3. **单资产 35% 上限与执行层同指数替代**: Ward HRP（`optimal_leaf_ordering=true`）严格运行在 8 只规范 ETF 上，超出 `35%` 的部分直接溢出至防御蓄水池。现持替代 ETF（`159330.SZ` / `159337.SZ` / `159205.SZ`）按规范资产合并计权；减仓优先卖出非白名单规范标的，严禁同资产同时买入规范与替代标的。
+4. **策略门禁与执行约束**: 报告输出 `release_production_admission`、`live_override` 与 `prospective_oos_days`；清退单腿按完整 `sellable_quantity`（含碎股）卖出，非清退单腿最小成交额 `>= ¥1,000`；强制同净值日期口径折溢价校验 + 连续 2 日收盘 `<= 100bps` 滞回解锁（`ETF_PREMIUM_HYSTERESIS_LOCKED`）；购买力严格剥离天天宝，区分 `CASH_READY`、`FUNDING_DEPENDENT_ON_REDEMPTION` 与 `FUNDING_DEPENDENT_ON_SELLS` 并附 `execution_window`；盘中核验强制校对 `strategy.content_hash` 与 `account_state_hash`，扣减当日已成份额并执行严格 `T+1` 可卖校验。

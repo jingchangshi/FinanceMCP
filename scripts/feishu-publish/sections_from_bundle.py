@@ -951,6 +951,11 @@ _S5_ASSET_NAMES: Dict[str, str] = {
     "516080.SH": "创新药ETF",
     "560390.SH": "电网设备ETF",
     "159649.SZ": "国开债ETF",
+    "159330.SZ": "东财沪深300ETF",
+    "159337.SZ": "东财中证500ETF",
+    "159205.SZ": "东财创业板ETF",
+    "159549.SZ": "天弘红利低波100ETF",
+    "159207.SZ": "广发智选高股息ETF",
     "CASH_EQUIVALENT": "现金及天天宝货基蓄水池",
 }
 
@@ -969,6 +974,7 @@ _S5_ADMISSION_ZH: Dict[str, str] = {
 
 _S5_DECISION_ZH: Dict[str, str] = {
     "REBALANCE": "触发调仓",
+    "EXIT_LEGACY_ONLY": "盘间仅清退非策略存量持仓（维持组合不动）",
     "HOLD_OFF_CADENCE": "非月末调仓窗口，维持持有",
     "HOLD_DEADBAND": "偏离未超阈值死区，维持持有",
     "FAIL_CLOSED": "安全闭锁（暂不出具调仓建议）",
@@ -988,18 +994,30 @@ _S5_LEG_ACTION_ZH: Dict[str, str] = {
 _S5_FUNDING_ZH: Dict[str, str] = {
     "CASH_READY": "可用现金直接覆盖",
     "SELL_PROCEEDS": "卖出回笼资金",
+    "FUNDING_DEPENDENT_ON_REDEMPTION": "需先赎回天天宝货基后买入",
     "FUNDING_DEPENDENT_ON_SELLS": "需待卖出成交回笼资金后执行",
+}
+
+_S5_EXECUTION_WINDOW_ZH: Dict[str, str] = {
+    "09:15-09:25_OPEN_OR_CONTINUOUS": "09:15-09:25 集合竞价或连续竞价卖出",
+    "09:30+_LIMIT_AT_OR_BELOW_MAX_BUY": "09:30 后按不高于限追买价挂单",
+    "AFTER_WEALTH_REDEMPTION_LIMIT": "先赎回天天宝货基，到账后按限价挂单",
+    "AFTER_SELL_PROCEEDS_CONFIRMED_LIMIT": "待前置卖单成交回笼资金后按限价挂单",
 }
 
 _S5_BLOCKED_REASON_ZH: Dict[str, str] = {
     "ETF_PREMIUM_ABOVE_250BPS": "场内溢价超过 +2.5% 保护上限，暂缓买入",
+    "ETF_PREMIUM_ABOVE_LIMIT": "场内溢价超过保护上限，暂缓买入",
     "ETF_NAV_STALE_OR_MISSING": "基金参考净值滞后或缺失，暂缓买入",
+    "ETF_PREMIUM_HYSTERESIS_LOCKED": "近 5 日曾触发高溢价，尚未连续两日收盘回落至 +1.0% 以内，暂缓买入",
 }
 
 _S5_SKIPPED_REASON_ZH: Dict[str, str] = {
     "SKIPPED_BELOW_MIN_LEG_NOTIONAL": "低于单笔最小交易金额门槛，暂不拆单",
     "SKIPPED_T1_LOCKED": "受当日买入 T+1 锁仓限制，暂不可卖出",
     "SKIPPED_INSUFFICIENT_CASH": "可用资金不足，暂缓执行",
+    "SKIPPED_TRANCHE_LEG_CAP": "超出单批调仓 10 笔上限，顺延后续批次",
+    "SKIPPED_SUSPENDED": "标的停牌冻结，暂不可交易",
 }
 
 _S5_STATE_BASIS_ZH: Dict[str, str] = {
@@ -1012,16 +1030,28 @@ _S5_PROVENANCE_ZH = "历史样本回溯参考口径，实盘请以当日准入�
 _S5_TEXT_REPLACEMENTS: List[tuple] = [
     ("RETROSPECTIVE_RESEARCH_DIAGNOSTIC_NOT_QUALIFIED_PIT_NOT_PROSPECTIVE_OOS", _S5_PROVENANCE_ZH),
     ("S5_DOM_HRP_CAP35_CASH", "国内多资产分层风险平价策略"),
+    ("FUNDING_DEPENDENT_ON_REDEMPTION", "需先赎回天天宝货基后买入"),
     ("FUNDING_DEPENDENT_ON_SELLS", "需待卖出回笼资金后执行"),
+    ("AFTER_WEALTH_REDEMPTION_LIMIT", "先赎回天天宝货基后按限价挂单"),
+    ("AFTER_SELL_PROCEEDS_CONFIRMED_LIMIT", "待卖出成交回笼资金后按限价挂单"),
+    ("09:15-09:25_OPEN_OR_CONTINUOUS", "09:15-09:25 集合竞价或连续竞价卖出"),
+    ("09:30+_LIMIT_AT_OR_BELOW_MAX_BUY", "09:30 后按不高于限追买价挂单"),
     ("SKIPPED_BELOW_MIN_LEG_NOTIONAL", "低于单笔最小交易金额门槛"),
     ("SKIPPED_INSUFFICIENT_CASH", "可用资金不足"),
     ("SKIPPED_T1_LOCKED", "受当日买入 T+1 锁仓限制"),
+    ("SKIPPED_TRANCHE_LEG_CAP", "超出单批调仓 10 笔上限"),
+    ("SKIPPED_SUSPENDED", "标的停牌冻结"),
+    ("ETF_PREMIUM_HYSTERESIS_LOCKED", "近 5 日曾触发高溢价且尚未连续两日回落至 +1.0% 以内"),
     ("ETF_PREMIUM_ABOVE_250BPS", "场内溢价超过 +2.5% 保护上限"),
+    ("ETF_PREMIUM_ABOVE_LIMIT", "场内溢价超过保护上限"),
     ("ETF_NAV_STALE_OR_MISSING", "基金参考净值滞后或缺失"),
     ("CASH_EQUIVALENT", "现金及天天宝货基蓄水池"),
     ("TREASURY_ETF", "国债交易所交易基金蓄水池"),
+    ("APPROVED_FOR_ACCOUNT", "已签署账户级实盘批复"),
+    ("NOT_APPROVED", "尚未签署正式实盘批复"),
     ("APPROVED_LIVE", "已批准实盘执行"),
     ("SHADOW_ONLY", "影子观察模式"),
+    ("EXIT_LEGACY_ONLY", "盘间仅清退非策略存量持仓"),
     ("EXIT_LEGACY", "清退非策略存量持仓"),
     ("REBALANCE_TRIM", "超配减仓"),
     ("REBALANCE_ADD", "低配增持"),
@@ -1040,12 +1070,17 @@ _S5_TEXT_REPLACEMENTS: List[tuple] = [
     ("snapshot_get", "行情快照查询"),
     ("research_eval", "研究评估"),
     ("report_id", "报告编号"),
+    ("trade_calendar_incomplete_for_month_end", "交易日历未完整覆盖月末日期"),
+    ("suspended_asset_frozen", "停牌持仓按前收盘冻结"),
+    ("domestic_etf_nav_stale", "境内基金净值滞后"),
+    ("domestic_etf_premium_above_limit", "境内基金溢价超限"),
     ("month_end_unverified", "月末日历校验提示"),
     ("t1_locked_legacy", "存量持仓锁仓提示"),
     ("t1_locked_trim", "减仓份额锁仓提示"),
     ("buy_blocked", "买入风控拦截"),
     ("account_replay_failed", "账户流水重放异常"),
     ("non_positive_total_assets", "账户总资产非正"),
+    ("non_positive_managed_assets", "可管资产非正"),
     ("returns_panel", "收益面板校验"),
     ("ledger_replay", "账本流水重放"),
     ("snapshot_only", "快照估值"),
@@ -1179,12 +1214,19 @@ def _build_s5_sections(bundle: Dict[str, Any], *, generated_at: str = "") -> Dic
         leg_summaries.append(f"{side_zh} {s5_asset_label(code)} {shares_txt} 份{px_txt}")
 
     if rebalance_decision == "FAIL_CLOSED" or status == "NOT_READY":
-        conclusion = "本期触发安全闭锁：上游行情或账户估值数据尚未就绪，暂不生成调仓指令，维持原持仓观察。"
-    elif rebalance_decision == "REBALANCE" and leg_summaries:
-        prefix = "本期触发调仓（可执行清单）：" if can_exec else "本期触发调仓（影子观察清单，暂不授权直接下单）："
+        conclusion = "本期触发安全闭锁：上游行情、日历或账户估值数据尚未就绪，暂不生成调仓指令，维持原持仓观察。"
+    elif rebalance_decision in ("REBALANCE", "EXIT_LEGACY_ONLY") and leg_summaries:
+        if rebalance_decision == "EXIT_LEGACY_ONLY":
+            prefix = (
+                "本期触发存量清退（可执行清单，维持 S5 组合不动）："
+                if can_exec
+                else "本期触发存量清退（影子观察清单，暂不授权直接下单）："
+            )
+        else:
+            prefix = "本期触发调仓（可执行清单）：" if can_exec else "本期触发调仓（影子观察清单，暂不授权直接下单）："
         extra_tail = f" 等共 {len(legs)} 笔委托" if len(legs) > 4 else ""
         conclusion = prefix + "；".join(leg_summaries) + extra_tail + "。"
-    elif rebalance_decision == "REBALANCE":
+    elif rebalance_decision in ("REBALANCE", "EXIT_LEGACY_ONLY"):
         conclusion = "本期进入调仓判定，但受最小交易金额、当日锁仓或溢价风控拦截约束，未生成可执行委托。"
     elif rebalance_decision == "HOLD_OFF_CADENCE":
         conclusion = "本期非月末调仓窗口且无待清退非策略存量持仓，按月度再平衡节奏维持现有配置观察。"
@@ -1309,17 +1351,26 @@ def _build_s5_sections(bundle: Dict[str, Any], *, generated_at: str = "") -> Dic
         cur_w = h.get("current_weight")
         tgt_w = h.get("target_weight")
         leg = leg_by_code.get(ts_code)
-        if h.get("is_legacy"):
+        if h.get("is_unmanaged"):
+            judgment = "非策略托管持仓（豁免清退）"
+        elif h.get("is_transition_proxy"):
+            judgment = "过渡期因子代理持有"
+        elif h.get("is_deferred_legacy"):
+            judgment = "分批清退顺延存量"
+        elif h.get("is_legacy"):
             judgment = "待清退非策略存量持仓"
         elif leg:
             judgment = "按计划增持" if str(leg.get("side") or "").upper() == "BUY" else "按计划减仓"
+        elif h.get("is_s5_substitute"):
+            judgment = "同指数免五替代持仓"
         elif h.get("is_defensive_treasury"):
             judgment = "防御蓄水池底仓"
         else:
             judgment = "核心配置继续持有"
         lock_note = f"，当日锁仓 {t1_locked:,} 份" if t1_locked > 0 else ""
+        frozen_note = "（停牌按前收盘冻结）" if h.get("suspended_frozen") else ""
         basis = (
-            f"持仓 {qty:,} 份（可卖 {sellable:,} 份{lock_note}），收盘 {px_txt}，"
+            f"持仓 {qty:,} 份（可卖 {sellable:,} 份{lock_note}），收盘 {px_txt}{frozen_note}，"
             f"当前占比 {_fmt_pct_01(cur_w)}，目标占比 {_fmt_pct_01(tgt_w)}。"
         )
         holdings_rows.append({"symbol": s5_asset_label(ts_code), "judgment": judgment, "basis": basis})
@@ -1351,11 +1402,14 @@ def _build_s5_sections(bundle: Dict[str, Any], *, generated_at: str = "") -> Dic
                 + (fees.get("stamp_duty_cents") or 0)
             )
         max_px_txt = f"；限追买价 {_tick_price(max_px)} 元" if isinstance(max_px, (int, float)) else ""
+        win_raw = str(leg.get("execution_window") or "").strip()
+        win_zh = _S5_EXECUTION_WINDOW_ZH.get(win_raw, "")
+        win_txt = f"；执行窗口：{win_zh}" if win_zh else ""
         options.append(
             {
                 "name": f"{_S5_LEG_ACTION_ZH.get(str(leg.get('action') or ''), '调仓计划')}｜{s5_asset_label(code)}",
                 "upside": f"{side_zh} {shares:,} 份（{lots} 手），参考价 {_tick_price(px)} 元，成交额约 {_fmt_money(leg.get('gross_cents'))}{max_px_txt}。",
-                "cost": f"预估手续费 {_fmt_money(fee_cents)}；资金安排：{_S5_FUNDING_ZH.get(str(leg.get('funding_status') or ''), '账户资金')}。",
+                "cost": f"预估手续费 {_fmt_money(fee_cents)}；资金安排：{_S5_FUNDING_ZH.get(str(leg.get('funding_status') or ''), '账户资金')}{win_txt}。",
                 "gap": "已通过风控与准入校验，可按限价下单。" if can_exec else "当前为影子观察或账户受阻状态，暂不可直接下单。",
             }
         )

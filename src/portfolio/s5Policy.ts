@@ -28,6 +28,8 @@ export interface S5DomHrpPolicy {
   environment: string;
   admissionStatus: S5AdmissionStatus;
   canExecuteLive: boolean;
+  releaseProductionAdmission: StrategyRelease['production_admission'];
+  liveOverride: boolean;
   admissionReason: string;
   admissionDbPath: string;
   latestAdmissionAction: AdmissionAction | null;
@@ -168,6 +170,8 @@ export function loadS5DomHrpPolicy(options: {
     environment: S5_DOM_HRP_RELEASE.applicability.environment,
     admissionStatus,
     canExecuteLive,
+    releaseProductionAdmission: S5_DOM_HRP_RELEASE.production_admission,
+    liveOverride: admissionStatus === 'APPROVED_LIVE' && S5_DOM_HRP_RELEASE.production_admission !== 'APPROVED_FOR_ACCOUNT',
     admissionReason,
     admissionDbPath,
     latestAdmissionAction: latestAction,

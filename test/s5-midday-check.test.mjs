@@ -10,7 +10,7 @@ import { portfolioToolDefinitions } from '../build/ashare/definitions.js';
 import { S5_DOM_HRP_DEFENSIVE_CODES, S5_DOM_HRP_RISK_CODES } from '../build/ashare/etfDeclarations.js';
 import { openPortfolioDb } from '../build/portfolio/db.js';
 import { importSnapshot } from '../build/portfolio/account.js';
-import { confirmRealAccount, initBaseline } from '../build/portfolio/ledger.js';
+import { confirmRealAccount, initBaseline, recordEvent } from '../build/portfolio/ledger.js';
 import { writeDailyBrief } from '../build/portfolio/dailyBrief.js';
 import {
   buildIntradayMiddayCheck,
@@ -561,4 +561,149 @@ test('ashare_intraday_midday_check MCP schema stays compatible (strategy optiona
   assert.deepEqual(tool.inputSchema.required, []);
   assert.equal(tool.annotations.readOnlyHint, true);
   assert.deepEqual(tool.inputSchema.properties.strategy.enum, ['auto', 's5', 'v3']);
+});
+
+test('P0-6 S5 midday: mandatory content_hash, account_state_hash mismatch recompute, strict T+1 sellable_quantity, and fill subtraction', async t => {
+  const {
+    marketDb,
+    portfolioDb,
+    admissionDbPath,
+    briefDir,
+    prevDate,
+    todayDate,
+    closeOnPrev,
+  } = setupS5MiddayFixture(t);
+  const nowMs = shanghaiMs(todayDate, 11, 45);
+
+  recordS5AdmissionAction({
+    action: 'GRANT',
+    accountId: 'real-main',
+    reason: 'P0-6 midday test grant',
+    operator: 'tester',
+    validFrom: '2026-01-01T00:00:00.000Z',
+    validUntil: '2099-01-01T00:00:00.000Z',
+    admissionDbPath,
+  });
+
+  const s5Report = buildS5DomHrpReport({
+    portfolioDb,
+    ashareDb: marketDb,
+    accountId: 'real-main',
+    asOf: prevDate,
+  });
+  assert.match(s5Report.account.account_state_hash, /^[0-9a-f]{64}$/);
+  assert.equal(s5Report.cadence.rebalance_decision, 'REBALANCE');
+  const sellLeg = s5Report.legs.find(l => l.action === 'EXIT_LEGACY' && l.ts_code === '516080.SH');
+  const buyLegs = s5Report.legs.filter(l => l.side === 'BUY');
+  assert.ok(sellLeg && buyLegs.length >= 2);
+
+  // 1) Brief missing strategy.content_hash -> rejected and recomputed
+  const badHashBrief = structuredClone(s5Report);
+  delete badHashBrief.strategy.content_hash;
+  writeDailyBrief(join(briefDir, `s5-${prevDate}.json`), badHashBrief);
+
+  const quotes = buildQuotesForReport(s5Report, todayDate, closeOnPrev);
+  const resBadHash = await buildIntradayMiddayCheck({
+    portfolioDb,
+    marketDb,
+    accountId: 'real-main',
+    briefDir,
+    nowMs,
+    strategy: 's5',
+    fetchQuotes: async () => quotes,
+  });
+  assert.equal(resBadHash.brief_source, 'recomputed');
+
+  // 2) Brief with mismatched account_state_hash -> invalidated and recomputed
+  const staleHashBrief = structuredClone(s5Report);
+  staleHashBrief.account.account_state_hash = '0'.repeat(64);
+  writeDailyBrief(join(briefDir, `s5-${prevDate}.json`), staleHashBrief);
+  const resStaleHash = await buildIntradayMiddayCheck({
+    portfolioDb,
+    marketDb,
+    accountId: 'real-main',
+    briefDir,
+    nowMs,
+    strategy: 's5',
+    fetchQuotes: async () => quotes,
+  });
+  assert.equal(resStaleHash.brief_source, 'recomputed');
+  assert.ok(resStaleHash.warnings.includes('cached_brief_state_mismatch_recomputed'));
+
+  // 3) Valid brief cached, then execute partial BUY on buyLegs[0], full SELL on sellLeg, and a fresh T+1 BUY on 560390.SH today
+  writeDailyBrief(join(briefDir, `s5-${prevDate}.json`), s5Report);
+
+  const partialBuyQty = Math.min(100, buyLegs[0].shares - 100);
+  assert.ok(partialBuyQty > 0);
+  const buy0PxMilli = Math.round(buyLegs[0].ref_price_cny * 1000);
+  recordEvent(portfolioDb, {
+    event_id: 'midday-partial-buy-1',
+    account_id: 'real-main',
+    event_type: 'TRADE_BUY',
+    occurred_on: todayDate,
+    ts_code: buyLegs[0].ts_code,
+    quantity: partialBuyQty,
+    price_milli: buy0PxMilli,
+    gross_cents: Math.round((partialBuyQty * buy0PxMilli) / 10),
+    fee_cents: 500,
+    tax_cents: 0,
+    source: 'synthetic',
+  });
+
+  const sellPxMilli = Math.round(sellLeg.ref_price_cny * 1000);
+  recordEvent(portfolioDb, {
+    event_id: 'midday-full-sell-1',
+    account_id: 'real-main',
+    event_type: 'TRADE_SELL',
+    occurred_on: todayDate,
+    ts_code: sellLeg.ts_code,
+    quantity: sellLeg.shares,
+    price_milli: sellPxMilli,
+    gross_cents: Math.round((sellLeg.shares * sellPxMilli) / 10),
+    fee_cents: 500,
+    tax_cents: 0,
+    source: 'synthetic',
+  });
+
+  // Fresh equity ETF buy today (560390.SH not in prior brief) -> strict T+1 sellable_quantity must be 0!
+  recordEvent(portfolioDb, {
+    event_id: 'midday-fresh-t1-buy',
+    account_id: 'real-main',
+    event_type: 'TRADE_BUY',
+    occurred_on: todayDate,
+    ts_code: '560390.SH',
+    quantity: 300,
+    price_milli: 1500,
+    gross_cents: 45_000,
+    fee_cents: 500,
+    tax_cents: 0,
+    source: 'synthetic',
+  });
+
+  quotes.set('560390.SH', quoteRow({ ts_code: '560390.SH', trade_date: todayDate, close: 1.51, pre_close: 1.50, pct_chg: 0.67 }));
+
+  const fillRes = await buildIntradayMiddayCheck({
+    portfolioDb,
+    marketDb,
+    accountId: 'real-main',
+    briefDir,
+    nowMs,
+    strategy: 's5',
+    fetchQuotes: async () => quotes,
+  });
+  assert.equal(fillRes.brief_source, 'cached', 'today fills must not invalidate prior-day cached brief');
+
+  const checkSell = fillRes.planned_legs_check.find(l => l.ts_code === sellLeg.ts_code);
+  assert.equal(checkSell.executed_today_shares, sellLeg.shares);
+  assert.equal(checkSell.remaining_shares, 0);
+  assert.equal(checkSell.verdict, 'ALREADY_EXECUTED');
+
+  const checkPartialBuy = fillRes.planned_legs_check.find(l => l.ts_code === buyLegs[0].ts_code);
+  assert.equal(checkPartialBuy.executed_today_shares, partialBuyQty);
+  assert.equal(checkPartialBuy.remaining_shares, buyLegs[0].shares - partialBuyQty);
+  assert.equal(checkPartialBuy.verdict, 'PARTIAL_EXECUTED');
+
+  const freshT1Holding = fillRes.holdings_live.find(h => h.ts_code === '560390.SH');
+  assert.equal(freshT1Holding?.quantity, 300);
+  assert.equal(freshT1Holding?.sellable_quantity, 0, 'strict T+1 must never fall back to pos.quantity');
 });

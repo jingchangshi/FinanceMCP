@@ -27,10 +27,17 @@ process.env.ASHARE_PRIVATE_PORTFOLIO_TOKEN = 'test-s5-private-token';
 process.env.ASHARE_PORTFOLIO_ENABLED = '1';
 
 const { openAshareDb, openResearchDb, upsertRows } = await import('../build/ashare/db.js');
-const { backfillS5EtfHistory } = await import('../build/ashare/etf.js');
+const { backfillS5EtfHistory, resolveFundNavPremium } = await import('../build/ashare/etf.js');
 const { xdxrReferencePreClose } = await import('../build/ashare/freeProviderRouter.js');
-const { S5_DOM_HRP_RISK_CODES, S5_DOM_HRP_DEFENSIVE_CODES } = await import('../build/ashare/etfDeclarations.js');
+const { S5_DOM_HRP_RISK_CODES, S5_DOM_HRP_DEFENSIVE_CODES, S5_DOM_HRP_ALL_CODES } = await import('../build/ashare/etfDeclarations.js');
 const { loadCausalEtfAdjustedReturns } = await import('../build/ashare/etfReturns.js');
+const {
+  S5_EXECUTION_SUBSTITUTES,
+  S5_TRANSITION_FACTOR_PROXIES,
+  S5_OVERLAY_EXTRA_CODES,
+  S5_EXECUTION_OVERLAY_PAYLOAD,
+  S5_EXECUTION_OVERLAY_SHA256,
+} = await import('../build/contracts/s5ExecutionOverlay.js');
 const { lastTradingDayOfMonth } = await import('../build/ashare/calendar.js');
 const { openPortfolioDb } = await import('../build/portfolio/db.js');
 const { importSnapshot } = await import('../build/portfolio/account.js');
@@ -42,6 +49,14 @@ const {
   recordS5ShadowObservation,
   renderS5DomHrpMarkdown,
 } = await import('../build/portfolio/s5DomHrpEngine.js');
+const {
+  abortS5Transition,
+  accelerateS5Transition,
+  advanceS5Transition,
+  buildLegacyExitSchedule,
+  evaluateActiveS5Transition,
+  startS5Transition,
+} = await import('../build/portfolio/s5TransitionGlide.js');
 const {
   S5_REPORT_TOOL_NAME,
   dispatchPrivateTool,
@@ -953,6 +968,496 @@ test('backfillS5EtfHistory enforces pre-close vs post-close cutoff using determi
     assert.deepEqual(postNavDates, ['20261209', '20261210']);
   } finally {
     bfDb.close();
+  }
+});
+
+function seedFullS5MarketFixture(ashareDb, { days, asOf, extraCodes = [] }) {
+  const allCodes = [...new Set([...S5_DOM_HRP_ALL_CODES, ...extraCodes])];
+  const barRows = [];
+  const adjRows = [];
+  const navRows = [];
+  const closeOnAsOf = new Map();
+
+  for (let idx = 0; idx < allCodes.length; idx++) {
+    const code = allCodes[idx];
+    const isSub = Object.values(S5_EXECUTION_SUBSTITUTES).includes(code);
+    // Keep substitute returns closely aligned to canonical returns so TE <= 0.02
+    const canIdx = isSub
+      ? allCodes.indexOf(Object.entries(S5_EXECUTION_SUBSTITUTES).find(([, s]) => s === code)[0])
+      : idx;
+    let px = code === '511010.SH' || code === '511880.SH' ? 100.0 : 1.0 + canIdx * 0.15;
+    for (let t = 0; t < days.length; t++) {
+      const d = days[t];
+      const baseRet = code === '511010.SH' || code === '511880.SH'
+        ? 0.0001
+        : Math.sin((t + 1) * (canIdx + 2) * 0.27) * 0.011 + 0.0003;
+      const ret = isSub ? baseRet + Math.cos(t * 0.5) * 0.0002 : baseRet;
+      px = Number((px * (1 + ret)).toFixed(4));
+      if (d === asOf) closeOnAsOf.set(code, px);
+      barRows.push({
+        ts_code: code,
+        trade_date: d,
+        open: px,
+        high: Number((px * 1.01).toFixed(4)),
+        low: Number((px * 0.99).toFixed(4)),
+        close: px,
+        pre_close: px,
+        change: 0,
+        pct_chg: Number((ret * 100).toFixed(4)),
+        vol: 100000,
+        amount: isSub ? 30000 : 25000, // 30,000 * 1000 = ¥30,000,000 >= ¥20M
+      });
+      adjRows.push({ ts_code: code, trade_date: d, adj_factor: 1.0 });
+      navRows.push({
+        ts_code: code,
+        ann_date: d,
+        nav_date: d,
+        unit_nav: px,
+        accum_nav: px,
+        adj_nav: px,
+      });
+    }
+  }
+
+  upsertRows(ashareDb, 'fund_daily', ['ts_code', 'trade_date', 'open', 'high', 'low', 'close', 'pre_close', 'change', 'pct_chg', 'vol', 'amount'], barRows);
+  upsertRows(ashareDb, 'fund_adj', ['ts_code', 'trade_date', 'adj_factor'], adjRows);
+  upsertRows(ashareDb, 'fund_nav', ['ts_code', 'ann_date', 'nav_date', 'unit_nav', 'accum_nav', 'adj_nav'], navRows);
+  return closeOnAsOf;
+}
+
+test('P0-1 Execution-layer same-index substitutes: pure L0 SHA-256, 4 objective checks, canonical+substitute L1 aggregation, and sell canonical first', () => {
+  const expectedSha = createHash('sha256')
+    .update(JSON.stringify(S5_EXECUTION_OVERLAY_PAYLOAD), 'utf8')
+    .digest('hex');
+  assert.equal(S5_EXECUTION_OVERLAY_SHA256, expectedSha);
+  for (const c of S5_OVERLAY_EXTRA_CODES) {
+    assert.ok(S5_DOM_HRP_ALL_CODES.includes(c), `${c} must be in S5_DOM_HRP_ALL_CODES`);
+  }
+
+  const subAsharePath = join(dir, 'ashare-p01-sub.sqlite');
+  const subPortPath = join(dir, 'portfolio-p01-sub.sqlite');
+  const aDb = openAshareDb(subAsharePath);
+  const pDb = openPortfolioDb(subPortPath, { marketPath: subAsharePath });
+
+  try {
+    const { days, calRows } = buildFullMonthCalendar('20260701', 90);
+    upsertRows(aDb, 'trade_cal', ['cal_date', 'is_open', 'pretrade_date'], calRows);
+    let asOf = null;
+    for (let i = 66; i < days.length - 1; i++) {
+      if (lastTradingDayOfMonth(aDb, days[i])?.last) {
+        asOf = days[i];
+        break;
+      }
+    }
+    assert.ok(asOf);
+    const baselineDate = days[10];
+    const baselineDash = `${baselineDate.slice(0, 4)}-${baselineDate.slice(4, 6)}-${baselineDate.slice(6, 8)}`;
+
+    const closeOnAsOf = seedFullS5MarketFixture(aDb, { days, asOf, extraCodes: ['516080.SH'] });
+
+    // Force 159337.SZ to fail 20d turnover (null amount -> fail-safe false)
+    aDb.prepare('UPDATE fund_daily SET amount = NULL WHERE ts_code = ? AND trade_date = ?').run('159337.SZ', asOf);
+    // Force 159205.SZ to have high tracking error (> 0.02 annualized)
+    const teRows = aDb.prepare('SELECT trade_date, close FROM fund_daily WHERE ts_code = ? AND trade_date <= ? ORDER BY trade_date ASC').all('159205.SZ', asOf);
+    const updStmt = aDb.prepare('UPDATE fund_daily SET close = ? WHERE ts_code = ? AND trade_date = ?');
+    for (let i = 0; i < teRows.length; i++) {
+      const alt = Number((teRows[i].close * (i % 2 === 0 ? 1.03 : 0.97)).toFixed(4));
+      updStmt.run(alt, '159205.SZ', teRows[i].trade_date);
+    }
+
+    // Hold substitute 159330.SZ + canonical 510300.SH overweight -> trim should sell canonical 510300.SH first!
+    const px300 = Math.round(closeOnAsOf.get('510300.SH') * 1000);
+    const px330 = Math.round(closeOnAsOf.get('159330.SZ') * 1000);
+    const mv300 = Math.round((20000 * px300) / 10);
+    const mv330 = Math.round((30000 * px330) / 10);
+    const cashCents = 10_000_000 - mv300 - mv330;
+
+    importSnapshot(pDb, {
+      snapshot_id: 'snap-p01',
+      as_of: baselineDash,
+      source: 'test_fixture',
+      note: 'P0-1 test',
+      warnings: [],
+      is_current: true,
+      positions: [
+        { ts_code: '510300.SH', name: '沪深300ETF', quantity: 20000, ref_price_milli: px300, ref_cost_milli: px300, market_value_cents: mv300 },
+        { ts_code: '159330.SZ', name: '东财沪深300ETF', quantity: 30000, ref_price_milli: px330, ref_cost_milli: px330, market_value_cents: mv330 },
+      ],
+      totals: { total_assets_cents: 10_000_000, securities_mv_cents: mv300 + mv330, cash_cents: cashCents, wealth_cents: 0, unrealized_pnl_cents: 0 },
+    }, { confirmCurrent: true, confirmedBy: 'tester' });
+    initBaseline(pDb, 'real-main', { asOf: baselineDate, snapshotId: 'snap-p01', cashCents });
+    confirmRealAccount(pDb, 'real-main', { confirm: true, note: 'test' });
+
+    const report = buildS5DomHrpReport({
+      portfolioDb: pDb,
+      ashareDb: aDb,
+      accountId: 'real-main',
+      asOf,
+      admissionDbPath: admissionPath,
+    });
+    assert.equal(report.status, 'OK');
+    assert.equal(report.substitute_diagnostics.length, 3);
+
+    const d300 = report.substitute_diagnostics.find(d => d.canonical_code === '510300.SH');
+    assert.equal(d300.eligible_for_buy, true);
+    assert.equal(d300.selected_buy_code, '159330.SZ');
+
+    const d500 = report.substitute_diagnostics.find(d => d.canonical_code === '510500.SH');
+    assert.equal(d500.eligible_for_buy, false);
+    assert.equal(d500.checks.turnover_ok, false);
+    assert.equal(d500.selected_buy_code, '510500.SH');
+
+    const dGem = report.substitute_diagnostics.find(d => d.canonical_code === '159915.SZ');
+    assert.equal(dGem.eligible_for_buy, false);
+    assert.equal(dGem.checks.tracking_error_ok, false);
+    assert.equal(dGem.selected_buy_code, '159915.SZ');
+
+    // Held substitute maps to canonical 510300.SH and sums into current_weights['510300.SH']
+    const h330 = report.holdings.find(h => h.ts_code === '159330.SZ');
+    assert.equal(h330.is_s5_substitute, true);
+    assert.equal(h330.is_legacy, false);
+    assert.equal(h330.canonical_signal_code, '510300.SH');
+    assert.equal(report.allocation.current_weights['159330.SZ'], undefined);
+    assert.ok(Math.abs(report.allocation.current_weights['510300.SH'] - (mv300 + mv330) / 10_000_000) < 1e-6);
+
+    // Trim must sell canonical 510300.SH first
+    const trim300 = report.legs.find(l => l.side === 'SELL' && l.ts_code === '510300.SH');
+    assert.ok(trim300, 'expected non-whitelist canonical 510300.SH sold first on trim');
+
+    // Never buy both canonical and substitute in one rebalance
+    const buyCodes = new Set(report.legs.filter(l => l.side === 'BUY').map(l => l.ts_code));
+    for (const [can, sub] of Object.entries(S5_EXECUTION_SUBSTITUTES)) {
+      assert.equal(buyCodes.has(can) && buyCodes.has(sub), false);
+    }
+  } finally {
+    pDb.close();
+    aDb.close();
+  }
+});
+
+test('P0-2 Transition glide: bin-packing, 3-tranche w_k monotonicity, proxy offset, <=10 legs/tranche, CLI, and prospective_oos_days', () => {
+  // Bin-packing preserves whole positions (< ¥20,000 never split) across tranches 1..K-1
+  const schedule = buildLegacyExitSchedule([
+    { ts_code: '159558.SZ', market_value_cents: 1_800_000 },
+    { ts_code: '516080.SH', market_value_cents: 1_200_000 },
+    { ts_code: '560390.SH', market_value_cents: 700_000 },
+    { ts_code: '159549.SZ', market_value_cents: 2_500_000 }, // factor proxy -> excluded from pure legacy exit schedule!
+  ], 3);
+  assert.deepEqual(schedule['1'], ['159558.SZ']);
+  assert.deepEqual(schedule['2'].sort(), ['516080.SH', '560390.SH']);
+  assert.deepEqual(schedule['3'], []);
+
+  const gAshare = join(dir, 'ashare-p02-glide.sqlite');
+  const gPort = join(dir, 'portfolio-p02-glide.sqlite');
+  const gResearch = join(dir, 'research-p02-glide.sqlite');
+  const aDb = openAshareDb(gAshare);
+  const pDb = openPortfolioDb(gPort, { marketPath: gAshare });
+  const rDb = openResearchDb(gResearch, gAshare);
+
+  try {
+    const { days, calRows } = buildFullMonthCalendar('20260701', 90);
+    upsertRows(aDb, 'trade_cal', ['cal_date', 'is_open', 'pretrade_date'], calRows);
+    const d1 = days[72];
+    const d2 = days[75];
+    const d3 = days[78];
+    const preD1 = days[71];
+    const baselineDate = days[10];
+    const baselineDash = `${baselineDate.slice(0, 4)}-${baselineDate.slice(4, 6)}-${baselineDate.slice(6, 8)}`;
+
+    const closeD1 = seedFullS5MarketFixture(aDb, { days, asOf: d1, extraCodes: ['159558.SZ', '516080.SH'] });
+    const pxProxy = Math.round(closeD1.get('159549.SZ') * 1000);
+    const pxLegacy1 = Math.round(closeD1.get('159558.SZ') * 1000);
+    const pxLegacy2 = Math.round(closeD1.get('516080.SH') * 1000);
+    const mvProxy = Math.round((5000 * pxProxy) / 10);
+    const mvL1 = Math.round((5000 * pxLegacy1) / 10);
+    const mvL2 = Math.round((3000 * pxLegacy2) / 10);
+    const cashCents = 10_000_000 - mvProxy - mvL1 - mvL2;
+
+    importSnapshot(pDb, {
+      snapshot_id: 'snap-p02',
+      as_of: baselineDash,
+      source: 'test_fixture',
+      note: 'P0-2 glide',
+      warnings: [],
+      is_current: true,
+      positions: [
+        { ts_code: '159549.SZ', name: '红利低波100ETF', quantity: 5000, ref_price_milli: pxProxy, ref_cost_milli: pxProxy, market_value_cents: mvProxy },
+        { ts_code: '159558.SZ', name: '半导体设备ETF', quantity: 5000, ref_price_milli: pxLegacy1, ref_cost_milli: pxLegacy1, market_value_cents: mvL1 },
+        { ts_code: '516080.SH', name: '创新药ETF', quantity: 3000, ref_price_milli: pxLegacy2, ref_cost_milli: pxLegacy2, market_value_cents: mvL2 },
+      ],
+      totals: { total_assets_cents: 10_000_000, securities_mv_cents: mvProxy + mvL1 + mvL2, cash_cents: cashCents, wealth_cents: 0, unrealized_pnl_cents: 0 },
+    }, { confirmCurrent: true, confirmedBy: 'tester' });
+    initBaseline(pDb, 'real-main', { asOf: baselineDate, snapshotId: 'snap-p02', cashCents });
+    confirmRealAccount(pDb, 'real-main', { confirm: true, note: 'test' });
+
+    // CLI start
+    const cliEntry = join(REPO_ROOT, 'build', 'cli', 'ashareCli.js');
+    const cliStart = spawnSync(process.execPath, [
+      cliEntry,
+      'portfolio-s5-glide',
+      'start',
+      '--account', 'real-main',
+      '--tranches', '3',
+      '--dates', `${d1},${d2},${d3}`,
+      '--date', d1,
+      '--note', 'start 3-tranche glide',
+      '--db', gPort,
+      '--market-db', gAshare,
+      '--research-db', gResearch,
+    ], { encoding: 'utf8' });
+    assert.equal(cliStart.status, 0, cliStart.stderr);
+    const started = JSON.parse(cliStart.stdout);
+    assert.equal(started.action, 'START');
+    assert.equal(started.tranche_index, 1);
+    assert.equal(started.total_tranches, 3);
+
+    // Before d1 -> HOLD_OFF_CADENCE (no auto-execution early!)
+    const preReport = buildS5DomHrpReport({
+      portfolioDb: pDb,
+      ashareDb: aDb,
+      researchDb: rDb,
+      accountId: 'real-main',
+      asOf: preD1,
+      admissionDbPath: admissionPath,
+    });
+    assert.equal(preReport.cadence.rebalance_decision, 'HOLD_OFF_CADENCE');
+    assert.equal(preReport.legs.length, 0);
+    assert.equal(preReport.transition_glide.is_tranche_due, false);
+
+    // On d1 -> Tranche 1 due: exits 159558.SZ ONLY, keeps 516080.SH deferred, keeps 159549.SZ proxy, <= 10 legs
+    const r1 = buildS5DomHrpReport({
+      portfolioDb: pDb,
+      ashareDb: aDb,
+      researchDb: rDb,
+      accountId: 'real-main',
+      asOf: d1,
+      admissionDbPath: admissionPath,
+    });
+    assert.equal(r1.cadence.rebalance_decision, 'REBALANCE');
+    assert.ok(r1.legs.length <= 10, 'tranche leg count must be <= 10');
+    assert.equal(r1.legs.some(l => l.action === 'EXIT_LEGACY' && l.ts_code === '159558.SZ'), true);
+    assert.equal(r1.legs.some(l => l.ts_code === '516080.SH'), false, 'deferred legacy must stay untouched in tranche 1');
+    assert.equal(r1.legs.some(l => l.ts_code === '159549.SZ'), false, 'factor proxy must stay held in tranche 1');
+    const h516 = r1.holdings.find(h => h.ts_code === '516080.SH');
+    assert.equal(h516.is_deferred_legacy, true);
+    const hProxy = r1.holdings.find(h => h.ts_code === '159549.SZ');
+    assert.equal(hProxy.is_transition_proxy, true);
+    // Monotonic tranche target w_1 <= w_star when increasing from 0
+    for (const c of S5_DOM_HRP_RISK_CODES) {
+      const wk = r1.transition_glide.tranche_target_weights[c];
+      const wStar = r1.allocation.target_weights[c] ?? 0;
+      const wCur = r1.allocation.current_weights[c] ?? 0;
+      if (wStar >= wCur) assert.ok(wk >= wCur - 1e-9 && wk <= wStar + 1e-9);
+      else assert.ok(wk <= wCur + 1e-9 && wk >= wStar - 1e-9);
+    }
+
+    // Record shadow observation -> prospective_oos_days increments
+    recordS5ShadowObservation(rDb, r1);
+
+    // Accelerate to final tranche K=3 -> exits 159549.SZ proxy + remaining legacy cleanly
+    const accRes = accelerateS5Transition(rDb, { accountId: 'real-main', asOf: d2, note: 'accelerate to final' });
+    assert.equal(accRes.state.tranche_index, 3);
+    assert.equal(accRes.state.is_tranche_due, true);
+
+    const rFinal = buildS5DomHrpReport({
+      portfolioDb: pDb,
+      ashareDb: aDb,
+      researchDb: rDb,
+      accountId: 'real-main',
+      asOf: d2,
+      admissionDbPath: admissionPath,
+    });
+    assert.equal(rFinal.strategy.prospective_oos_days, 1);
+    assert.equal(rFinal.legs.some(l => l.action === 'EXIT_LEGACY' && l.ts_code === '159549.SZ'), true, 'proxy must exit at final tranche K');
+    assert.equal(rFinal.legs.some(l => l.action === 'EXIT_LEGACY' && l.ts_code === '516080.SH'), true, 'remaining legacy must exit at final tranche K');
+
+    // Advance past K=3 -> COMPLETED; abort tested on fresh cycle
+    const done = advanceS5Transition(rDb, { accountId: 'real-main', asOf: d2, note: 'completed' });
+    assert.equal(done.state.status, 'COMPLETED');
+    assert.equal(evaluateActiveS5Transition(rDb, 'real-main', d3).status, 'COMPLETED');
+
+    startS5Transition(rDb, { accountId: 'real-main', tranches: 3, dates: [d1, d2, d3], note: 'second cycle' });
+    const aborted = abortS5Transition(rDb, { accountId: 'real-main', note: 'manual abort' });
+    assert.equal(aborted.state.status, 'ABORTED');
+  } finally {
+    rDb.close();
+    pDb.close();
+    aDb.close();
+  }
+});
+
+test('P0-3, P0-4, P0-5, P0-7, P0-8: EXIT_LEGACY_ONLY, odd-lot liquidation, unmanaged codes, domestic_etf same-date NAV & hysteresis, B2 partial freeze, B3 incomplete cal, wealth redemption & live_override', () => {
+  const aPath = join(dir, 'ashare-p03-p08.sqlite');
+  const pPath = join(dir, 'portfolio-p03-p08.sqlite');
+  const aDb = openAshareDb(aPath);
+  const pDb = openPortfolioDb(pPath, { marketPath: aPath });
+
+  try {
+    const { days, calRows } = buildFullMonthCalendar('20260701', 90);
+    upsertRows(aDb, 'trade_cal', ['cal_date', 'is_open', 'pretrade_date'], calRows);
+
+    // Pick a NON-month-end trading day >= index 70
+    let nonMonthEnd = null;
+    for (let i = 70; i < days.length - 5; i++) {
+      const mc = lastTradingDayOfMonth(aDb, days[i]);
+      if (mc && mc.last === false) {
+        nonMonthEnd = days[i];
+        break;
+      }
+    }
+    assert.ok(nonMonthEnd, 'expected non-month-end trading day');
+    const nmeIdx = days.indexOf(nonMonthEnd);
+    const baselineDate = days[10];
+    const baselineDash = `${baselineDate.slice(0, 4)}-${baselineDate.slice(4, 6)}-${baselineDate.slice(6, 8)}`;
+
+    const closeMap = seedFullS5MarketFixture(aDb, { days, asOf: nonMonthEnd, extraCodes: ['516080.SH', '159241.SZ'] });
+
+    // Hold:
+    // - S5 risk 518880.SH (so s5RiskHeldMvCents > 0)
+    // - Legacy 516080.SH with odd lot 550 shares (must liquidate all 550 shares, lots=6!)
+    // - Unmanaged 159241.SZ (excluded from liquidation and drift!)
+    // - Wealth ¥30,000 + Cash ¥5,000 -> BUY legs need wealth redemption!
+    const pxGold = Math.round(closeMap.get('518880.SH') * 1000);
+    const pxLeg = Math.round(closeMap.get('516080.SH') * 1000);
+    const pxUnm = Math.round(closeMap.get('159241.SZ') * 1000);
+    const mvGold = Math.round((2000 * pxGold) / 10);
+    const mvLeg = Math.round((550 * pxLeg) / 10);
+    const mvUnm = Math.round((3000 * pxUnm) / 10);
+    const cashCents = 500_000;
+    const wealthCents = 3_000_000;
+
+    importSnapshot(pDb, {
+      snapshot_id: 'snap-p03',
+      as_of: baselineDash,
+      source: 'test_fixture',
+      note: 'P0-3..8',
+      warnings: [],
+      is_current: true,
+      positions: [
+        { ts_code: '518880.SH', name: '黄金ETF', quantity: 2000, ref_price_milli: pxGold, ref_cost_milli: pxGold, market_value_cents: mvGold },
+        { ts_code: '516080.SH', name: '创新药ETF', quantity: 550, ref_price_milli: pxLeg, ref_cost_milli: pxLeg, market_value_cents: mvLeg },
+        { ts_code: '159241.SZ', name: '航空航天ETF', quantity: 3000, ref_price_milli: pxUnm, ref_cost_milli: pxUnm, market_value_cents: mvUnm },
+      ],
+      totals: {
+        total_assets_cents: mvGold + mvLeg + mvUnm + cashCents + wealthCents,
+        securities_mv_cents: mvGold + mvLeg + mvUnm,
+        cash_cents: cashCents,
+        wealth_cents: wealthCents,
+        unrealized_pnl_cents: 0,
+      },
+    }, { confirmCurrent: true, confirmedBy: 'tester' });
+    initBaseline(pDb, 'real-main', { asOf: baselineDate, snapshotId: 'snap-p03', cashCents });
+    confirmRealAccount(pDb, 'real-main', { confirm: true, note: 'test' });
+
+    // P0-3: Off-month-end with S5 held + legacy held -> EXIT_LEGACY_ONLY, full 550 odd-lot exit, unmanaged untouched
+    const exitOnlyReport = buildS5DomHrpReport({
+      portfolioDb: pDb,
+      ashareDb: aDb,
+      accountId: 'real-main',
+      asOf: nonMonthEnd,
+      admissionDbPath: admissionPath,
+      unmanagedCodes: ['159241.SZ'],
+    });
+    assert.equal(exitOnlyReport.cadence.rebalance_decision, 'EXIT_LEGACY_ONLY');
+    assert.equal(exitOnlyReport.legs.length, 1);
+    assert.equal(exitOnlyReport.legs[0].action, 'EXIT_LEGACY');
+    assert.equal(exitOnlyReport.legs[0].ts_code, '516080.SH');
+    assert.equal(exitOnlyReport.legs[0].shares, 550);
+    assert.equal(exitOnlyReport.legs[0].lots, 6);
+    assert.equal(exitOnlyReport.legs[0].execution_window, '09:15-09:25_OPEN_OR_CONTINUOUS');
+    const unmHolding = exitOnlyReport.holdings.find(h => h.ts_code === '159241.SZ');
+    assert.equal(unmHolding.is_unmanaged, true);
+    assert.equal(unmHolding.is_legacy, false);
+    assert.equal(unmHolding.current_weight, null);
+    assert.equal(exitOnlyReport.account.unmanaged_mv_cents, mvUnm);
+    // P0-7: buying_power_cents excludes wealth_cents
+    assert.equal(exitOnlyReport.account.buying_power_cents, cashCents);
+    // P0-8: live_override & release_production_admission surfaced
+    assert.equal(exitOnlyReport.strategy.release_production_admission, 'NOT_APPROVED');
+    assert.equal(exitOnlyReport.strategy.live_override, true);
+
+    // P0-4: sameDateNavClose + domestic_etf + 2-close hysteresis unlock
+    const dLag = days[nmeIdx - 1];
+    aDb.prepare('DELETE FROM fund_nav WHERE ts_code = ? AND nav_date = ?').run('510500.SH', nonMonthEnd);
+    const closeOnLag = aDb.prepare('SELECT close FROM fund_daily WHERE ts_code = ? AND trade_date = ?').get('510500.SH', dLag).close;
+    const sameNavCheck = resolveFundNavPremium(aDb, '510500.SH', closeOnLag * 1.05, nonMonthEnd, 'domestic_etf', {
+      maxPremiumBps: 250,
+      maxLagTradeDays: 3,
+      sameDateNavClose: true,
+    });
+    assert.equal(sameNavCheck.premium_basis, 'same_nav_date_close');
+    assert.equal(sameNavCheck.close_used_date, dLag);
+    assert.equal(sameNavCheck.buy_blocked, false);
+
+    // Inject +300 bps premium 2 days ago, then +120 bps on nonMonthEnd (under 250bps, but > 100bps hysteresis unlock!)
+    const spikeDay = days[nmeIdx - 2];
+    const spikeClose = aDb.prepare('SELECT close FROM fund_daily WHERE ts_code = ? AND trade_date = ?').get('510880.SH', spikeDay).close;
+    aDb.prepare('UPDATE fund_nav SET unit_nav = ? WHERE ts_code = ? AND nav_date = ?').run(Number((spikeClose / 1.03).toFixed(4)), '510880.SH', spikeDay);
+    const cur510880Close = closeMap.get('510880.SH');
+    aDb.prepare('UPDATE fund_nav SET unit_nav = ? WHERE ts_code = ? AND nav_date = ?').run(Number((cur510880Close / 1.012).toFixed(4)), '510880.SH', nonMonthEnd);
+
+    // Pick next month-end for full rebalance checks (P0-4 hysteresis, P0-5 B2 suspended freeze, P0-7 redemption flag)
+    let monthEnd = null;
+    for (let i = nmeIdx; i < days.length - 1; i++) {
+      if (lastTradingDayOfMonth(aDb, days[i])?.last) {
+        monthEnd = days[i];
+        break;
+      }
+    }
+    assert.ok(monthEnd);
+    const meIdx = days.indexOf(monthEnd);
+    const meSpike = days[meIdx - 2];
+    const meSpikeClose = aDb.prepare('SELECT close FROM fund_daily WHERE ts_code = ? AND trade_date = ?').get('510880.SH', meSpike).close;
+    const meClose = aDb.prepare('SELECT close FROM fund_daily WHERE ts_code = ? AND trade_date = ?').get('510880.SH', monthEnd).close;
+    aDb.prepare('UPDATE fund_nav SET unit_nav = ? WHERE ts_code = ? AND nav_date = ?').run(Number((meSpikeClose / 1.03).toFixed(4)), '510880.SH', meSpike);
+    aDb.prepare('UPDATE fund_nav SET unit_nav = ? WHERE ts_code = ? AND nav_date = ?').run(Number((meClose / 1.012).toFixed(4)), '510880.SH', monthEnd);
+
+    // P0-5 B2: Suspend 159985.SZ on monthEnd (delete asOf bar), while holding 518880.SH active and 159985.SZ NOT held,
+    // AND suspend held 518880.SH to test frozen weight scaling!
+    aDb.prepare('DELETE FROM fund_daily WHERE ts_code = ? AND trade_date = ?').run('518880.SH', monthEnd);
+    const b2Report = buildS5DomHrpReport({
+      portfolioDb: pDb,
+      ashareDb: aDb,
+      accountId: 'real-main',
+      asOf: monthEnd,
+      admissionDbPath: admissionPath,
+      unmanagedCodes: ['159241.SZ'],
+    });
+    assert.equal(b2Report.status, 'DEGRADED');
+    assert.equal(b2Report.cadence.rebalance_decision, 'REBALANCE');
+    const frozenGold = b2Report.holdings.find(h => h.ts_code === '518880.SH');
+    assert.equal(frozenGold.suspended_frozen, true);
+    assert.ok(b2Report.warnings.some(w => w.includes('suspended_asset_frozen:518880.SH')));
+    const targetSum = Object.values(b2Report.allocation.target_weights).reduce((s, w) => s + w, 0);
+    assert.ok(Math.abs(targetSum - 1.0) < 1e-6, `scaled target weights must sum to 1.0, got ${targetSum}`);
+    assert.equal(b2Report.legs.some(l => l.ts_code === '518880.SH'), false, 'suspended frozen asset must not be traded');
+    assert.ok(b2Report.blocked_buys.some(b => b.ts_code === '510880.SH' && b.reason === 'ETF_PREMIUM_HYSTERESIS_LOCKED'));
+    // P0-7: BUY legs exceed cashCents (¥5k) and draw from wealthCents (¥30k) -> FUNDING_DEPENDENT_ON_REDEMPTION
+    assert.ok(
+      b2Report.legs.some(l => l.side === 'BUY' && l.funding_status === 'FUNDING_DEPENDENT_ON_REDEMPTION' && l.execution_window === 'AFTER_WEALTH_REDEMPTION_LIMIT'),
+      'expected BUY leg tagged FUNDING_DEPENDENT_ON_REDEMPTION',
+    );
+
+    // P0-5 B3: Incomplete trade_cal -> FAIL_CLOSED + NOT_READY
+    const monthEndCalSuffix = `${monthEnd.slice(0, 6)}%`;
+    aDb.prepare('DELETE FROM trade_cal WHERE cal_date > ? AND cal_date LIKE ?').run(monthEnd, monthEndCalSuffix);
+    // Ensure monthEnd isn't itself the last calendar day by picking a mid-month day and deleting end-of-month cal
+    const midMonth = days[meIdx - 5];
+    aDb.prepare('DELETE FROM trade_cal WHERE cal_date > ?').run(midMonth);
+    const b3Report = buildS5DomHrpReport({
+      portfolioDb: pDb,
+      ashareDb: aDb,
+      accountId: 'real-main',
+      asOf: midMonth,
+      admissionDbPath: admissionPath,
+    });
+    assert.equal(b3Report.status, 'NOT_READY');
+    assert.equal(b3Report.cadence.rebalance_decision, 'FAIL_CLOSED');
+    assert.equal(b3Report.can_present_as_executable, false);
+    assert.ok(b3Report.reasons.includes('trade_calendar_incomplete_for_month_end'));
+  } finally {
+    pDb.close();
+    aDb.close();
   }
 });
 
