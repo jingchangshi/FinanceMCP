@@ -20,6 +20,69 @@ ERR="$LOG_DIR/account-daily-$STAMP.log"
 if ! docker info >/dev/null 2>&1 && [ -z "${ASHARE_SG_REEXEC:-}" ] && getent group docker | cut -d: -f4 | tr ',' '\n' | grep -qx "$(id -un)"; then
   ASHARE_SG_REEXEC=1 exec sg docker -c "ASHARE_SG_REEXEC=1 $0"
 fi
+if [ "${ASHARE_PRIMARY_STRATEGY:-v3}" = "s5" ]; then
+  OBS_OUT="$LOG_DIR/s5-shadow-observe-$STAMP.json"
+  OBS_ERR="$LOG_DIR/s5-shadow-observe-$STAMP.log"
+  REP_OUT="$LOG_DIR/s5-report-$STAMP.out"
+  REP_ERR="$LOG_DIR/s5-report-$STAMP.log"
+  obs_rc=0
+  set +e
+  if [ -n "${ASHARE_EXPECTED_TRADE_DATE:-}" ]; then
+    docker exec "$CONTAINER" timeout -s KILL 300 node build/cli/ashareCli.js portfolio-s5-shadow-observe \
+      --account "${ASHARE_ACCOUNT_ID:-real-main}" --date "$ASHARE_EXPECTED_TRADE_DATE" \
+      >"$OBS_OUT" 2>"$OBS_ERR"
+    obs_rc=$?
+  else
+    docker exec "$CONTAINER" timeout -s KILL 300 node build/cli/ashareCli.js portfolio-s5-shadow-observe \
+      --account "${ASHARE_ACCOUNT_ID:-real-main}" \
+      >"$OBS_OUT" 2>"$OBS_ERR"
+    obs_rc=$?
+  fi
+  set -e
+  if [ "$obs_rc" -eq 0 ]; then
+    printf 'finance-ashare s5 observe ok (private log: %s)\n' "$OBS_OUT"
+  else
+    printf 'finance-ashare s5 observe FAILED (exit %s); see %s\n' "$obs_rc" "$OBS_ERR" >&2
+  fi
+
+  obs_date="${ASHARE_EXPECTED_TRADE_DATE:-}"
+  if [ -z "$obs_date" ] && [ -s "$OBS_OUT" ]; then
+    obs_date="$(jq -r '.as_of // empty' "$OBS_OUT" 2>/dev/null || true)"
+  fi
+
+  rep_rc=0
+  if [ -n "$obs_date" ]; then
+    set +e
+    docker exec "$CONTAINER" timeout -s KILL 300 node build/cli/ashareCli.js portfolio-s5-report \
+      --account "${ASHARE_ACCOUNT_ID:-real-main}" --date "$obs_date" --format json \
+      --output "/private/daily-briefs/s5-$obs_date.json" \
+      >"$REP_OUT" 2>"$REP_ERR"
+    rep_rc=$?
+    set -e
+    if [ "$rep_rc" -eq 0 ]; then
+      printf 'finance-ashare s5 report ok (date %s, private /private/daily-briefs/s5-%s.json)\n' "$obs_date" "$obs_date"
+    else
+      printf 'finance-ashare s5 report FAILED (exit %s); see %s\n' "$rep_rc" "$REP_ERR" >&2
+    fi
+  else
+    rep_rc=1
+    printf 'finance-ashare s5 report FAILED: missing obs_date\n' >&2
+  fi
+
+  s5_rc=0
+  if [ "$rep_rc" -ne 0 ]; then
+    s5_rc="$rep_rc"
+  elif [ "$obs_rc" -ne 0 ]; then
+    s5_rc="$obs_rc"
+  fi
+
+  jq -n --arg as_of "$obs_date" --arg priv "/private/daily-briefs/s5-$obs_date.json" \
+    '{"as_of_trade_date":$as_of,"private_output":$priv,"strategy_mode":"s5"}' >"$OUT"
+
+  printf 'ACCOUNT_OUT=%s\n' "$OUT"
+  printf 'RC=%s\n' "$s5_rc"
+  exit "$s5_rc"
+fi
 # No host shell sourcing of credentials and no dependency on login-shell Node PATH.
 # 1) record the VPS raw research snapshot into the immutable journal;
 # 2) always run the forward review (append matured-window evaluations, write the review file),

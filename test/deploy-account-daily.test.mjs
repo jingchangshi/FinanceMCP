@@ -121,3 +121,71 @@ test('S5 shadow failures under ASHARE_S5_SHADOW_ENABLED=1 are logged and remain 
   assert.match(result.stderr, /s5 shadow report FAILED \(exit 1\)/);
   assert.match(result.stdout, /^RC=0$/m);
 });
+
+test('single-track S5 mode skips V3 record/brief/review and writes S5 handoff JSON', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'account-daily-s5-'));
+  const calls = join(dir, 'calls');
+  writeFileSync(
+    join(dir, 'docker'),
+    `#!/bin/sh
+if [ "$1" = info ]; then exit 0; fi
+printf '%s\\n' "$*" >> "$CALLS"
+case "$*" in
+  *portfolio-s5-shadow-observe*) printf '%s\\n' '{"as_of":"20261113","inserted":true}'; exit \${MOCK_OBS_RC:-0} ;;
+  *portfolio-s5-report*) printf '%s\\n' '{"ok":true,"as_of":"20261113"}'; exit \${MOCK_REP_RC:-0} ;;
+esac
+exit 99
+`,
+  );
+  chmodSync(join(dir, 'docker'), 0o755);
+
+  // Without explicit date: reads .as_of from observe output
+  const res1 = spawnSync('/bin/sh', [join(process.cwd(), 'deploy/ashare/run-account-daily.sh')], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      PATH: `${dir}:${process.env.PATH}`,
+      CALLS: calls,
+      ASHARE_PRIVATE_HOST_DIR: dir,
+      ASHARE_SG_REEXEC: '1',
+      ASHARE_PRIMARY_STRATEGY: 's5',
+    },
+  });
+  assert.equal(res1.status, 0, res1.stderr);
+  const c1 = readFileSync(calls, 'utf8').trim().split('\n');
+  assert.equal(c1.length, 2);
+  assert.match(c1[0], /portfolio-s5-shadow-observe --account real-main$/);
+  assert.match(c1[1], /portfolio-s5-report --account real-main --date 20261113 --format json --output \/private\/daily-briefs\/s5-20261113\.json/);
+  assert.equal(c1.some(c => /investment-research-record|portfolio-daily-report|portfolio-journal-review/.test(c)), false);
+  assert.match(res1.stdout, /^RC=0$/m);
+  const outMatch = res1.stdout.match(/^ACCOUNT_OUT=(.+)$/m);
+  assert.ok(outMatch);
+  const handoff = JSON.parse(readFileSync(outMatch[1], 'utf8'));
+  assert.deepEqual(handoff, {
+    as_of_trade_date: '20261113',
+    private_output: '/private/daily-briefs/s5-20261113.json',
+    strategy_mode: 's5',
+  });
+
+  // With explicit date and observe failure: still runs report and exits with obs_rc
+  writeFileSync(calls, '');
+  const res2 = spawnSync('/bin/sh', [join(process.cwd(), 'deploy/ashare/run-account-daily.sh')], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      PATH: `${dir}:${process.env.PATH}`,
+      CALLS: calls,
+      ASHARE_PRIVATE_HOST_DIR: dir,
+      ASHARE_SG_REEXEC: '1',
+      ASHARE_PRIMARY_STRATEGY: 's5',
+      ASHARE_EXPECTED_TRADE_DATE: '20261114',
+      MOCK_OBS_RC: '2',
+      MOCK_REP_RC: '0',
+    },
+  });
+  assert.equal(res2.status, 2);
+  assert.match(res2.stdout, /^RC=2$/m);
+  const c2 = readFileSync(calls, 'utf8').trim().split('\n');
+  assert.match(c2[0], /portfolio-s5-shadow-observe --account real-main --date 20261114/);
+  assert.match(c2[1], /portfolio-s5-report --account real-main --date 20261114 --format json --output \/private\/daily-briefs\/s5-20261114\.json/);
+});

@@ -31,6 +31,8 @@ services:
       # Private account ledger: a SEPARATE SQLite file outside the market cache,
       # reachable only through the authenticated /private/mcp endpoint.
       ASHARE_PORTFOLIO_DB_PATH: /private/portfolio.sqlite
+      ASHARE_PRIMARY_STRATEGY: ${ASHARE_PRIMARY_STRATEGY:-s5}
+      ASHARE_S5_ADMISSION_DB: /private/strategy-admission.sqlite
       # Read-only research projection; explicit offline/scheduled commands populate it.
       ASHARE_VALIDATION_DB_PATH: /data/research-validation/validation.sqlite
       # Empty means the private endpoint is not mounted at all (the path 404s and

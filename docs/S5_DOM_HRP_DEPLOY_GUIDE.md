@@ -1,5 +1,76 @@
 # S5 国内 8-ETF Ward HRP 策略部署与运维指南
 
+## 0. 一键单轨完全切换至 S5 指南
+
+本节提供在生产宿主机上从 V3/双轨直接切换为**单轨 S5 (`S5_DOM_HRP_CAP35_CASH v1.0.0`)** 的受控步骤，以及对应的快速回滚方式。
+
+### 宿主机 4 步切换
+
+1. **升级生产容器镜像**：
+   ```bash
+   node scripts/sync_tacticore_contracts.mjs --check
+   ./deploy/ashare/upgrade.sh --revision <full-sha> --branch main --dry-run
+   ./deploy/ashare/upgrade.sh --revision <full-sha> --branch main
+   ```
+   > 说明：`deploy/ashare/docker-compose.yml` 与 `deploy/ashare/.env.example` 已默认配置 `ASHARE_PRIMARY_STRATEGY=${ASHARE_PRIMARY_STRATEGY:-s5}` 与 `ASHARE_S5_ADMISSION_DB=/private/strategy-admission.sqlite`。升级前请确保 `deploy/ashare/.env` 未将 `ASHARE_PRIMARY_STRATEGY` 固定覆盖为 `v3`。
+
+2. **补齐交易日历与 400 天因果复权数据**（如尚未回填历史行情）：
+   ```bash
+   docker exec finance-mcp-ashare node build/cli/ashareCli.js cal-sync
+   docker exec finance-mcp-ashare node build/cli/ashareCli.js etf-backfill-s5
+   ```
+
+3. **切换宿主每晚 19:30 统一定时任务与飞书推送为单轨 S5**：
+   ```bash
+   mkdir -p "$HOME/.config/systemd/user/finance-ashare-daily.service.d"
+   cat <<'EOF' > "$HOME/.config/systemd/user/finance-ashare-daily.service.d/s5-primary.conf"
+   [Service]
+   Environment="ASHARE_PRIMARY_STRATEGY=s5"
+   EOF
+   systemctl --user daemon-reload
+   ```
+   > 说明：若宿主同时启用了 `finance-ashare-account-daily.service`，可一并为 `$HOME/.config/systemd/user/finance-ashare-account-daily.service.d/s5-primary.conf` 写入相同的 `[Service]` / `Environment="ASHARE_PRIMARY_STRATEGY=s5"` drop-in 并执行 `systemctl --user daemon-reload`。
+
+4. **签发 S5 实盘准入许可并更新 ChatGPT 提示词**：
+   ```bash
+   docker exec finance-mcp-ashare node build/cli/ashareCli.js portfolio-s5-admit grant \
+     --account real-main \
+     --valid-from 2027-01-01T00:00:00.000Z \
+     --valid-until 2028-01-01T00:00:00.000Z \
+     --operator ops-lead \
+     --note "s5 single-track production cutover"
+   ```
+   - 如仍处于影子观察期、暂不开放实盘执行展示，可先跳过此步 `grant`（保持默认 `SHADOW_ONLY`）。
+   - 按 [chatgpt-private-s5-prompt.md](file:///docs/chatgpt-private-s5-prompt.md) 更新 ChatGPT 定时盘后日报与盘中检查提示词；若 ChatGPT 未显示新工具或参数（如 `ashare_portfolio_s5_report` 或 `ashare_intraday_midday_check` 的 `strategy` 参数），在设置中刷新 **FinanceMCP Private** 连接器即可。
+
+### 一键退回双轨/V3 回滚方式
+
+需要紧急切回 V3 或双轨模式时，按以下 3 步立即回退：
+
+1. **立即冻结 S5 实盘准入**（瞬间恢复 `SHADOW_ONLY`，`can_present_as_executable=false`）：
+   ```bash
+   docker exec finance-mcp-ashare node build/cli/ashareCli.js portfolio-s5-admit suspend \
+     --account real-main \
+     --note "rollback to v3"
+   ```
+2. **将宿主定时任务切回 V3**：
+   ```bash
+   cat <<'EOF' > "$HOME/.config/systemd/user/finance-ashare-daily.service.d/s5-primary.conf"
+   [Service]
+   Environment="ASHARE_PRIMARY_STRATEGY=v3"
+   EOF
+   # 如同时配置了 account-daily drop-in，一并覆盖或删除
+   systemctl --user daemon-reload
+   ```
+3. **重启容器切回 V3 主策略**：
+   在 `deploy/ashare/.env` 中设置 `ASHARE_PRIMARY_STRATEGY=v3` 后执行：
+   ```bash
+   docker compose -f deploy/ashare/docker-compose.yml up -d --no-build
+   ```
+   > 如需连同容器镜像一并回退至升级前版本，可按升级产出的 `rollback-<timestamp>.env` 执行 `./deploy/ashare/rollback.sh`。
+
+---
+
 ## 1. 策略定位、契约溯源与边界声明
 
 - **策略标识**: `S5_DOM_HRP_CAP35_CASH` (`v1.0.0`)
@@ -150,13 +221,15 @@ docker exec finance-mcp-ashare node build/cli/ashareCli.js portfolio-s5-admit re
 
 ## 6. 私有 MCP 工具接口 (`/private/mcp`)
 
-- **工具名**: `ashare_portfolio_s5_report`（`readOnlyHint: true`，要求 OAuth scope `portfolio:read`）。
-- **端点隔离**: 仅在已认证的 `/private/mcp` 暴露；公网 `/mcp` 调用会立即被 `private_endpoint_required` 拒绝。
-- **可选入参**:
-  - `account_id`: 账户标识（省略时解析唯一已确认真实账户）
-  - `as_of`: `YYYYMMDD`（省略时取最近已收盘交易日）
-  - `defensive_mode`: `CASH_EQUIVALENT` 或 `TREASURY_ETF`
-  - `format`: `json`（默认）或 `markdown`
+- **盘后 S5 报告**: `ashare_portfolio_s5_report`（`readOnlyHint: true`，要求 OAuth scope `portfolio:read`）。
+  - **端点隔离**: 仅在已认证的 `/private/mcp` 暴露；公网 `/mcp` 调用会立即被 `private_endpoint_required` 拒绝。
+  - **可选入参**:
+    - `account_id`: 账户标识（省略时解析唯一已确认真实账户）
+    - `as_of`: `YYYYMMDD`（省略时取最近已收盘交易日）
+    - `defensive_mode`: `CASH_EQUIVALENT` 或 `TREASURY_ETF`
+    - `format`: `json`（默认）或 `markdown`
+- **盘中实时风控核对**: `ashare_intraday_midday_check`（`readOnlyHint: true`，要求 OAuth scope `portfolio:read`）。
+  - **可选入参**: `account_id`、`extra_codes`（最多 10 只）、`strategy`（`auto` | `s5` | `v3`；`auto` 按容器 `ASHARE_PRIMARY_STRATEGY` 自动路由至 `ashare-s5-intraday-midday-check/1.0`）。
 
 ---
 

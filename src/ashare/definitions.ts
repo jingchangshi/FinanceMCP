@@ -497,6 +497,11 @@ export const portfolioToolDefinitions: { name: string; description: string; inpu
           maxItems: 10,
           description: '可选：补充实时查询的 A 股或场内 ETF 代码（如 ["510300.SH"]，最多 10 只）',
         },
+        strategy: {
+          type: 'string',
+          enum: ['auto', 's5', 'v3'],
+          description: '策略模式：auto（默认，按 ASHARE_PRIMARY_STRATEGY 路由）、s5 或 v3',
+        },
       },
       required: [],
     },

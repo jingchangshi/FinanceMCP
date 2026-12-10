@@ -34,7 +34,16 @@ from feishu_publish import (  # noqa: E402
     write_incident,
 )
 from feishu_render import check_forbidden  # noqa: E402
-from sections_from_bundle import humanize_text  # noqa: E402
+from sections_from_bundle import (  # noqa: E402
+    _S5_ADMISSION_ZH,
+    _S5_DECISION_ZH,
+    _S5_DEFENSIVE_MODE_ZH,
+    _S5_FUNDING_ZH,
+    _S5_LEG_ACTION_ZH,
+    humanize_text,
+    s5_asset_label,
+    s5_clean_text,
+)
 
 NOTIFY_LEDGER_NAME = "account_notify_ledger.jsonl"
 NOTIFY_USER_ID_ENV = "FEISHU_NOTIFY_USER_ID"
@@ -117,6 +126,136 @@ def _format_hm(value: Any) -> str:
     return str(value or "").strip()
 
 
+def _finalize_notification_markdown(
+    trade_date: str, doc_url: str, lines: list[str], *, cleaner: Callable[[str], str] = humanize_text
+) -> tuple[str, str]:
+    urls: list[str] = []
+
+    def _stash_url(match: re.Match[str]) -> str:
+        urls.append(match.group(0))
+        return f"@@URL{len(urls) - 1}@@"
+
+    raw_text = "\n".join(lines)
+    masked = _URL_RE.sub(_stash_url, raw_text)
+    cleaned = cleaner(masked)
+    markdown_text = re.sub(r"@@URL(\d+)@@", lambda m: urls[int(m.group(1))], cleaned)
+    visible_no_urls = _URL_RE.sub("", markdown_text)
+    forbidden = check_forbidden(visible_no_urls)
+    if forbidden:
+        raise ValueError(f"forbidden internal terms in notification: {forbidden}")
+
+    fingerprint_payload = {
+        "trade_date": trade_date,
+        "document_url": doc_url,
+        "markdown": markdown_text,
+    }
+    notify_sha256 = hashlib.sha256(
+        json.dumps(fingerprint_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    return markdown_text, notify_sha256
+
+
+def _build_s5_notification_markdown(
+    payload: dict[str, Any],
+    publish_entry: dict[str, Any],
+    *,
+    data_delayed: bool = False,
+    deadline_hm: str = "2115",
+) -> tuple[str, str]:
+    trade_date = normalize_trade_date(
+        payload.get("as_of") or payload.get("as_of_trade_date") or publish_entry.get("trade_date") or ""
+    )
+    iso_date = _format_iso_date(trade_date)
+    next_date = _format_iso_date(str(payload.get("expected_next_trade_date") or ""))
+
+    account = payload.get("account") if isinstance(payload.get("account"), dict) else {}
+    cadence = payload.get("cadence") if isinstance(payload.get("cadence"), dict) else {}
+    allocation = payload.get("allocation") if isinstance(payload.get("allocation"), dict) else {}
+    config = payload.get("config") if isinstance(payload.get("config"), dict) else {}
+    strategy = payload.get("strategy") if isinstance(payload.get("strategy"), dict) else {}
+
+    total_cents = account.get("total_assets_cents")
+    cash_cents = account.get("cash_cents")
+    sec_cents = account.get("securities_mv_cents")
+
+    rebalance_decision = str(cadence.get("rebalance_decision") or "FAIL_CLOSED")
+    decision_zh = _S5_DECISION_ZH.get(rebalance_decision, "持有观察")
+    admission_status = str(payload.get("admission_status") or "SHADOW_ONLY")
+    admission_zh = _S5_ADMISSION_ZH.get(admission_status, "影子观察模式")
+    can_exec = bool(payload.get("can_present_as_executable"))
+    def_mode = str(config.get("defensive_reservoir_mode") or "CASH_EQUIVALENT")
+    def_mode_zh = _S5_DEFENSIVE_MODE_ZH.get(def_mode, "现金及天天宝货基蓄水池")
+
+    l1_dist = allocation.get("l1_distance")
+    l1_txt = f"{l1_dist * 100.0:.2f}%" if isinstance(l1_dist, (int, float)) else "数据不足"
+    strategy_ver = str(strategy.get("version") or "").strip()
+    ver_tag = f"（{strategy_ver}）" if strategy_ver else ""
+
+    lines: list[str] = [f"**A 股多资产风险平价策略日报{ver_tag}｜{iso_date} 收盘**"]
+    if data_delayed:
+        deadline_txt = _format_hm(deadline_hm)
+        deadline_clause = f"截至 {deadline_txt} " if deadline_txt else ""
+        lines.append("")
+        lines.append(
+            f"⚠️ **数据延迟提示**：{deadline_clause}上游部分收盘数据未完全就绪，以下基于最新可用缓存生成，明早开盘前请复核。"
+        )
+
+    lines.append("")
+    lines.append(
+        f"- **账户总资产**：{_fmt_yuan(total_cents)}（现金 {_fmt_yuan(cash_cents)}，证券市值 {_fmt_yuan(sec_cents)}）"
+    )
+    lines.append(
+        f"- **调仓判定**：{decision_zh}（组合偏离 {l1_txt}，防御蓄水池：{def_mode_zh}）"
+    )
+    lines.append(
+        f"- **准入状态**：{admission_zh}（{'可执行' if can_exec else '仅作研究观察，不授权直接下单'}）"
+    )
+
+    legs = [l for l in (payload.get("legs") or []) if isinstance(l, dict)]
+    blocked_buys = [b for b in (payload.get("blocked_buys") or []) if isinstance(b, dict)]
+    skipped_legs = [s for s in (payload.get("skipped_legs") or []) if isinstance(s, dict)]
+
+    lines.append("")
+    lines.append(f"**下一交易日（{next_date}）调仓指引**")
+    if legs:
+        for leg in legs[:6]:
+            action_zh = _S5_LEG_ACTION_ZH.get(str(leg.get("action") or ""), "调仓调整")
+            side_zh = _SIDE_ZH.get(str(leg.get("side") or "").upper(), "操作")
+            code = str(leg.get("ts_code") or "").strip()
+            shares = leg.get("shares") or 0
+            shares_txt = f"{int(shares):,}" if isinstance(shares, (int, float)) else str(shares)
+            px = leg.get("ref_price_cny")
+            max_px = leg.get("max_buy_price_cny")
+            px_txt = f"参考价 {_fmt_price(px)} 元" if isinstance(px, (int, float)) and px > 0 else "参考价待补充"
+            max_txt = f"，限追买价 {_fmt_price(max_px)} 元" if isinstance(max_px, (int, float)) and max_px > 0 else ""
+            funding_zh = _S5_FUNDING_ZH.get(str(leg.get("funding_status") or ""), "账户资金")
+            lines.append(
+                f"- **{action_zh}（{side_zh}）**：{s5_asset_label(code)} {shares_txt} 份（{px_txt}{max_txt}，{funding_zh}）"
+            )
+    elif rebalance_decision == "FAIL_CLOSED":
+        lines.append("- 触发安全熔断闭锁，暂不出具调仓指令，请先核对上游行情与账本状态。")
+    elif blocked_buys or skipped_legs:
+        lines.append("- 本期进入调仓窗口，但候选委托因溢价拦截、锁仓或最小交易金额限制暂不执行。")
+    else:
+        lines.append("- 本日无调仓委托，按既定规则维持当前配置观察。")
+
+    doc_url = str(publish_entry.get("document_url") or "").strip()
+    lines.append("")
+    if doc_url:
+        lines.append(f"📄 [点击查看完整飞书策略日报]({doc_url})")
+    else:
+        lines.append("📄 完整飞书策略日报已完成发布校验。")
+    lines.append("")
+    lines.append("研究记录，不构成自动交易指令。")
+
+    return _finalize_notification_markdown(
+        trade_date,
+        doc_url,
+        lines,
+        cleaner=lambda text: humanize_text(s5_clean_text(text, preserve_markdown=True)),
+    )
+
+
 def build_notification_markdown(
     bundle: dict[str, Any],
     publish_entry: dict[str, Any],
@@ -126,8 +265,12 @@ def build_notification_markdown(
 ) -> tuple[str, str]:
     """Build concise Feishu IM Markdown summary + deterministic fingerprint."""
     payload = bundle.get("payload") if isinstance(bundle.get("payload"), dict) else bundle
+    if payload.get("schema") == "s5-dom-hrp-report/1.0":
+        return _build_s5_notification_markdown(
+            payload, publish_entry, data_delayed=data_delayed, deadline_hm=deadline_hm
+        )
     trade_date = normalize_trade_date(
-        payload.get("as_of_trade_date") or publish_entry.get("trade_date") or ""
+        payload.get("as_of_trade_date") or payload.get("as_of") or publish_entry.get("trade_date") or ""
     )
     iso_date = _format_iso_date(trade_date)
 
@@ -269,21 +412,7 @@ def build_notification_markdown(
     lines.append("")
     lines.append("研究记录，不构成自动交易指令。")
 
-    markdown_text = humanize_text("\n".join(lines))
-    visible_no_urls = _URL_RE.sub("", markdown_text)
-    forbidden = check_forbidden(visible_no_urls)
-    if forbidden:
-        raise ValueError(f"forbidden internal terms in notification: {forbidden}")
-
-    fingerprint_payload = {
-        "trade_date": trade_date,
-        "document_url": doc_url,
-        "markdown": markdown_text,
-    }
-    notify_sha256 = hashlib.sha256(
-        json.dumps(fingerprint_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
-    ).hexdigest()
-    return markdown_text, notify_sha256
+    return _finalize_notification_markdown(trade_date, doc_url, lines)
 
 
 def resolve_notify_targets(
@@ -338,7 +467,7 @@ def notify(
     root = root.resolve()
     payload = bundle.get("payload") if isinstance(bundle.get("payload"), dict) else bundle
     trade_date = normalize_trade_date(
-        payload.get("as_of_trade_date") or publish_entry.get("trade_date") or ""
+        payload.get("as_of_trade_date") or payload.get("as_of") or publish_entry.get("trade_date") or ""
     )
     if not config.get("notify_enabled", False):
         return {"status": "disabled", "trade_date": trade_date}
@@ -471,7 +600,7 @@ def main() -> None:
     bundle = load_json(args.bundle.resolve())
     payload = bundle.get("payload") if isinstance(bundle.get("payload"), dict) else bundle
     trade_date = normalize_trade_date(
-        args.trade_date or payload.get("as_of_trade_date") or ""
+        args.trade_date or payload.get("as_of_trade_date") or payload.get("as_of") or ""
     )
     pub_ledger = load_ledger(root / LEDGER_DIR / "account_publish_ledger.jsonl")
     pub_entry = ledger_entry_for_date(pub_ledger, trade_date) or {

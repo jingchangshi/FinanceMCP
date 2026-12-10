@@ -34,7 +34,7 @@ const { lastTradingDayOfMonth } = await import('../build/ashare/calendar.js');
 const { openPortfolioDb } = await import('../build/portfolio/db.js');
 const { importSnapshot } = await import('../build/portfolio/account.js');
 const { confirmRealAccount, initBaseline, recordEvent } = await import('../build/portfolio/ledger.js');
-const { loadS5DomHrpPolicy, recordS5AdmissionAction } = await import('../build/portfolio/s5Policy.js');
+const { defaultS5AdmissionDbPath, loadS5DomHrpPolicy, recordS5AdmissionAction } = await import('../build/portfolio/s5Policy.js');
 const {
   buildS5DomHrpReport,
   recordS5ShadowObservation,
@@ -375,6 +375,27 @@ test('E2E S5 engine on ¥69,052 portfolio: Scheme B, legacy exit, T+1 lock, +3.0
     assert.equal(shadowReport.broker_blocked, false, 'Scheme B unconfirmed no-trades must not block');
     assert.equal(shadowReport.cadence.rebalance_decision, 'REBALANCE');
 
+    // New S5DomHrpReport metadata & summary fields
+    assert.equal(shadowReport.expected_next_trade_date, days[days.indexOf(asOf) + 1]);
+    assert.match(shadowReport.report_id, /^[0-9a-f]{64}$/);
+    assert.ok(!Number.isNaN(Date.parse(shadowReport.generated_at)), 'generated_at must be valid ISO timestamp');
+    assert.match(shadowReport.generated_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
+    const expectedSellGross = shadowReport.legs.filter(l => l.side === 'SELL').reduce((s, l) => s + l.gross_cents, 0);
+    const expectedBuyGross = shadowReport.legs.filter(l => l.side === 'BUY').reduce((s, l) => s + l.gross_cents, 0);
+    const expectedFees = shadowReport.legs.reduce(
+      (s, l) => s + (l.fees.actual_fee_estimate_cents ?? (l.fees.commission_cents + l.fees.transfer_fee_cents + l.fees.stamp_duty_cents)),
+      0,
+    );
+    assert.equal(shadowReport.summary.total_sell_gross_cents, expectedSellGross);
+    assert.equal(shadowReport.summary.total_buy_gross_cents, expectedBuyGross);
+    assert.equal(shadowReport.summary.estimated_fees_total_cents, expectedFees);
+    assert.equal(
+      shadowReport.summary.projected_securities_mv_cents,
+      shadowReport.account.securities_mv_cents + expectedBuyGross - expectedSellGross,
+    );
+    assert.equal(shadowReport.summary.legacy_holdings_count, 2);
+    assert.equal(shadowReport.summary.s5_risk_holdings_count, 0);
+
     // Legacy 516080.SH exited, 560390.SH T+1 locked
     const exitLeg = shadowReport.legs.find(l => l.action === 'EXIT_LEGACY' && l.ts_code === '516080.SH');
     assert.ok(exitLeg, 'expected EXIT_LEGACY leg for 516080.SH');
@@ -547,6 +568,181 @@ test('Generated s5ActiveBundle contract matches signed TactiCore S5 v1.0.0 relea
   assert.deepEqual(S5_DOM_HRP_RELEASE, releaseJson);
   assert.equal(S5_DOM_HRP_CONTENT_HASH, releaseJson.content_hash);
   assert.equal(S5_DOM_HRP_IMPLEMENTATION_SHA256, releaseJson.strategy.implementation_sha256);
+});
+
+test('defaultS5AdmissionDbPath resolves sibling of ASHARE_PORTFOLIO_DB_PATH when explicit admission envs are unset', () => {
+  const savedS5 = process.env.ASHARE_S5_ADMISSION_DB;
+  const savedShared = process.env.ASHARE_STRATEGY_ADMISSION_DB_PATH;
+  const savedPortfolio = process.env.ASHARE_PORTFOLIO_DB_PATH;
+  try {
+    delete process.env.ASHARE_S5_ADMISSION_DB;
+    delete process.env.ASHARE_STRATEGY_ADMISSION_DB_PATH;
+    const customPortfolio = join(dir, 'custom-portfolio-dir', 'portfolio.sqlite');
+    process.env.ASHARE_PORTFOLIO_DB_PATH = customPortfolio;
+    assert.equal(defaultS5AdmissionDbPath(), join(dir, 'custom-portfolio-dir', 'strategy-admission.sqlite'));
+  } finally {
+    if (savedS5 === undefined) delete process.env.ASHARE_S5_ADMISSION_DB;
+    else process.env.ASHARE_S5_ADMISSION_DB = savedS5;
+    if (savedShared === undefined) delete process.env.ASHARE_STRATEGY_ADMISSION_DB_PATH;
+    else process.env.ASHARE_STRATEGY_ADMISSION_DB_PATH = savedShared;
+    if (savedPortfolio === undefined) delete process.env.ASHARE_PORTFOLIO_DB_PATH;
+    else process.env.ASHARE_PORTFOLIO_DB_PATH = savedPortfolio;
+  }
+});
+
+test('Partial-overlap transition: holding 518880.SH + legacy 516080.SH exits 516080.SH and adjusts delta on 518880.SH', () => {
+  const pAsharePath = join(dir, 'ashare-partial.sqlite');
+  const pPortfolioPath = join(dir, 'portfolio-partial.sqlite');
+  const pAshareDb = openAshareDb(pAsharePath);
+  const pPortfolioDb = openPortfolioDb(pPortfolioPath, { marketPath: pAsharePath });
+
+  try {
+    const { days, calRows } = buildFullMonthCalendar('20260701', 90);
+    upsertRows(pAshareDb, 'trade_cal', ['cal_date', 'is_open', 'pretrade_date'], calRows);
+
+    let asOf = null;
+    for (let i = 66; i < days.length - 1; i++) {
+      if (lastTradingDayOfMonth(pAshareDb, days[i])?.last) {
+        asOf = days[i];
+        break;
+      }
+    }
+    assert.ok(asOf, 'expected month-end date');
+    const baselineDate = days[10];
+    const baselineDash = `${baselineDate.slice(0, 4)}-${baselineDate.slice(4, 6)}-${baselineDate.slice(6, 8)}`;
+
+    const allCodes = [...S5_DOM_HRP_RISK_CODES, ...S5_DOM_HRP_DEFENSIVE_CODES, '516080.SH'];
+    const barRows = [];
+    const adjRows = [];
+    const navRows = [];
+    const closeOnAsOf = new Map();
+
+    for (let idx = 0; idx < allCodes.length; idx++) {
+      const code = allCodes[idx];
+      let px = code === '511010.SH' || code === '511880.SH' ? 100.0 : 1.0 + idx * 0.15;
+      for (let t = 0; t < days.length; t++) {
+        const d = days[t];
+        const ret = code === '511010.SH' || code === '511880.SH'
+          ? 0.0001
+          : Math.sin((t + 1) * (idx + 2) * 0.27) * 0.011 + 0.0003;
+        px = Number((px * (1 + ret)).toFixed(4));
+        if (d === asOf) closeOnAsOf.set(code, px);
+        barRows.push({
+          ts_code: code,
+          trade_date: d,
+          open: px,
+          high: Number((px * 1.01).toFixed(4)),
+          low: Number((px * 0.99).toFixed(4)),
+          close: px,
+          pre_close: px,
+          change: 0,
+          pct_chg: Number((ret * 100).toFixed(4)),
+          vol: 50000,
+          amount: 10000,
+        });
+        adjRows.push({ ts_code: code, trade_date: d, adj_factor: 1.0 });
+        if (d <= asOf) {
+          navRows.push({
+            ts_code: code,
+            ann_date: d,
+            nav_date: d,
+            unit_nav: px,
+            accum_nav: px,
+            adj_nav: px,
+          });
+        }
+      }
+    }
+
+    upsertRows(pAshareDb, 'fund_daily', ['ts_code', 'trade_date', 'open', 'high', 'low', 'close', 'pre_close', 'change', 'pct_chg', 'vol', 'amount'], barRows);
+    upsertRows(pAshareDb, 'fund_adj', ['ts_code', 'trade_date', 'adj_factor'], adjRows);
+    upsertRows(pAshareDb, 'fund_nav', ['ts_code', 'ann_date', 'nav_date', 'unit_nav', 'accum_nav', 'adj_nav'], navRows);
+
+    // Hold overweight 518880.SH (~50% of ¥100,000 -> exceeds 35% cap -> REBALANCE_TRIM) + legacy 516080.SH (~20%) + cash (~30%)
+    const goldPriceMilli = Math.round(closeOnAsOf.get('518880.SH') * 1000);
+    const goldQty = Math.floor(5_000_000 / (goldPriceMilli * 10)) * 100;
+    const goldMvCents = Math.round((goldQty * goldPriceMilli) / 10);
+
+    const legacyPriceMilli = Math.round(closeOnAsOf.get('516080.SH') * 1000);
+    const legacyQty = Math.floor(2_000_000 / (legacyPriceMilli * 10)) * 100;
+    const legacyMvCents = Math.round((legacyQty * legacyPriceMilli) / 10);
+
+    const cashCents = 10_000_000 - goldMvCents - legacyMvCents;
+
+    importSnapshot(pPortfolioDb, {
+      snapshot_id: 's5-partial-snap-1',
+      as_of: baselineDash,
+      source: 'test_fixture',
+      note: 'S5 partial-overlap transition test',
+      warnings: [],
+      is_current: true,
+      positions: [
+        {
+          ts_code: '518880.SH',
+          name: '黄金ETF',
+          quantity: goldQty,
+          ref_price_milli: goldPriceMilli,
+          ref_cost_milli: goldPriceMilli,
+          market_value_cents: goldMvCents,
+        },
+        {
+          ts_code: '516080.SH',
+          name: '创新药ETF',
+          quantity: legacyQty,
+          ref_price_milli: legacyPriceMilli,
+          ref_cost_milli: legacyPriceMilli,
+          market_value_cents: legacyMvCents,
+        },
+      ],
+      totals: {
+        total_assets_cents: 10_000_000,
+        securities_mv_cents: goldMvCents + legacyMvCents,
+        cash_cents: cashCents,
+        wealth_cents: 0,
+        unrealized_pnl_cents: 0,
+      },
+    }, { confirmCurrent: true, confirmedBy: 'test-user' });
+
+    initBaseline(pPortfolioDb, 'real-main', {
+      asOf: baselineDate,
+      snapshotId: 's5-partial-snap-1',
+      cashCents,
+    });
+    confirmRealAccount(pPortfolioDb, 'real-main', { confirm: true, note: 'test confirm' });
+
+    const report = buildS5DomHrpReport({
+      portfolioDb: pPortfolioDb,
+      ashareDb: pAshareDb,
+      accountId: 'real-main',
+      asOf,
+      admissionDbPath: admissionPath,
+    });
+
+    assert.equal(report.status, 'OK');
+    assert.equal(report.cadence.has_legacy_holdings, true);
+    assert.equal(report.cadence.needs_initial_entry, false);
+    assert.equal(report.cadence.rebalance_decision, 'REBALANCE');
+    assert.equal(report.summary.legacy_holdings_count, 1);
+    assert.equal(report.summary.s5_risk_holdings_count, 1);
+
+    const goldHolding = report.holdings.find(h => h.ts_code === '518880.SH');
+    assert.equal(goldHolding?.is_s5_risk, true);
+    assert.equal(goldHolding?.is_legacy, false);
+
+    const exitLegacy = report.legs.find(l => l.action === 'EXIT_LEGACY' && l.ts_code === '516080.SH');
+    assert.ok(exitLegacy, 'expected EXIT_LEGACY leg for 516080.SH');
+    assert.equal(exitLegacy.shares, legacyQty);
+
+    const goldDelta = report.legs.find(
+      l => l.ts_code === '518880.SH' && (l.action === 'REBALANCE_TRIM' || l.action === 'REBALANCE_ADD'),
+    );
+    assert.ok(goldDelta, 'expected delta adjustment leg (REBALANCE_TRIM or REBALANCE_ADD) on held 518880.SH');
+    assert.equal(goldDelta.action, 'REBALANCE_TRIM');
+    assert.ok(goldDelta.shares < goldQty, 'partial trim should keep target slice of 518880.SH');
+  } finally {
+    pPortfolioDb.close();
+    pAshareDb.close();
+  }
 });
 
 after(() => {

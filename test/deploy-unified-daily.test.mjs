@@ -528,3 +528,67 @@ test('U16 Stage 2 hotspot failure or exit 78 discloses CATALOG_UNAVAILABLE/DATA_
     assert.match(publishLine, /--data-delayed/);
   }
 });
+
+test('U17 S5 primary strategy reads .as_of from S5 bundle and uses portfolio-s5-report fallback', t => {
+  const h = setupHarness(t, {
+    dailyPayloads: [{ report: { trade_date: TRADE_DATE, status: 'READY' }, ...readyEtf() }],
+  });
+  const s5Acct = join(h.dir, 's5-account.sh');
+  const s5BriefDir = join(h.dir, 'private', 'daily-briefs');
+  mkdirSync(s5BriefDir, { recursive: true });
+  const s5ReportPath = join(s5BriefDir, `s5-${TRADE_DATE}.json`);
+  writeFileSync(s5ReportPath, JSON.stringify({ schema: 's5-dom-hrp-report/1.0', as_of: TRADE_DATE }));
+  const s5Handoff = join(h.dir, 's5-handoff.json');
+  writeFileSync(
+    s5Handoff,
+    JSON.stringify({
+      as_of_trade_date: TRADE_DATE,
+      private_output: `/private/daily-briefs/s5-${TRADE_DATE}.json`,
+      strategy_mode: 's5',
+    }),
+  );
+  writeFileSync(s5Acct, `#!/bin/sh\necho "ACCOUNT_OUT=${s5Handoff}"\necho "RC=0"\nexit 0\n`);
+  chmodSync(s5Acct, 0o755);
+
+  const resNormal = h.run({
+    ASHARE_PRIMARY_STRATEGY: 's5',
+    ASHARE_ACCOUNT_SCRIPT: s5Acct,
+  });
+  assert.equal(resNormal.status, 0, resNormal.stderr);
+  assert.doesNotMatch(h.readDockerLog(), /portfolio-s5-report|investment-research-bundle/);
+  const pubNormal = h.readPythonLog().trim().split('\n').find(l => l.includes('publish_and_notify.py')) ?? '';
+  assert.match(pubNormal, new RegExp(`--bundle ${s5ReportPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+  assert.doesNotMatch(pubNormal, /--data-delayed/);
+
+  // Fallback path when account script fails under S5: uses portfolio-s5-report instead of investment-research-bundle
+  const h2 = setupHarness(t, {
+    dailyPayloads: [{ report: { trade_date: TRADE_DATE, status: 'READY' }, ...readyEtf() }],
+  });
+  // Extend mock docker to return S5 report JSON with .as_of
+  const dockerPath = join(h2.binDir, 'docker');
+  const origDocker = readFileSync(dockerPath, 'utf8');
+  writeFileSync(
+    dockerPath,
+    origDocker.replace(
+      '*"ashareCli.js investment-research-bundle"*)',
+      `*"ashareCli.js portfolio-s5-report"*)
+        echo '{"schema":"s5-dom-hrp-report/1.0","as_of":"${TRADE_DATE}"}'
+        exit 0
+        ;;
+      *"ashareCli.js investment-research-bundle"*)`,
+    ),
+  );
+  const failAcct = join(h2.dir, 's5-fail-acct.sh');
+  writeFileSync(failAcct, '#!/bin/sh\necho "ACCOUNT_OUT="\necho "RC=1"\nexit 1\n');
+  chmodSync(failAcct, 0o755);
+
+  const resFallback = h2.run({
+    ASHARE_PRIMARY_STRATEGY: 's5',
+    ASHARE_ACCOUNT_SCRIPT: failAcct,
+  });
+  assert.equal(resFallback.status, 1, resFallback.stderr);
+  assert.match(h2.readDockerLog(), new RegExp(`portfolio-s5-report --account real-main --date ${TRADE_DATE} --format json`));
+  assert.doesNotMatch(h2.readDockerLog(), /investment-research-bundle/);
+  const pubFallback = h2.readPythonLog().trim().split('\n').find(l => l.includes('publish_and_notify.py')) ?? '';
+  assert.match(pubFallback, /--data-delayed/);
+});

@@ -66,7 +66,10 @@ export interface S5HoldingValuation {
 export interface S5DomHrpReport {
   schema: 's5-dom-hrp-report/1.0';
   provenance_tag: 'RETROSPECTIVE_RESEARCH_DIAGNOSTIC_NOT_QUALIFIED_PIT_NOT_PROSPECTIVE_OOS';
+  report_id: string;
   as_of: string;
+  expected_next_trade_date: string | null;
+  generated_at: string;
   account_id: string | null;
   account_id_source: 'explicit' | 'default' | null;
   status: S5ReportStatus;
@@ -137,6 +140,14 @@ export interface S5DomHrpReport {
   legs: S5OrderLeg[];
   blocked_buys: S5BlockedBuy[];
   skipped_legs: S5SkippedLeg[];
+  summary: {
+    total_sell_gross_cents: number;
+    total_buy_gross_cents: number;
+    estimated_fees_total_cents: number;
+    projected_securities_mv_cents: number;
+    legacy_holdings_count: number;
+    s5_risk_holdings_count: number;
+  };
   warnings: string[];
   reasons: string[];
 }
@@ -148,6 +159,60 @@ function round4(v: number): number {
 function actualFeeCents(fees: FeeBreakdown): number {
   return fees.actual_fee_estimate_cents
     ?? (fees.commission_cents + fees.transfer_fee_cents + fees.stamp_duty_cents);
+}
+
+function lookupExpectedNextTradeDate(db: DatabaseSync, asOf: string): string | null {
+  const hasCal = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trade_cal'").get();
+  if (!hasCal) return null;
+  const row = db.prepare(
+    'SELECT MIN(cal_date) AS d FROM trade_cal WHERE cal_date > ? AND is_open = 1',
+  ).get(asOf) as { d?: string | null } | undefined;
+  return row?.d ? String(row.d) : null;
+}
+
+function computeS5ReportId(payload: {
+  as_of: string;
+  account_id: string | null;
+  content_hash: string;
+  rebalance_decision: S5DomHrpReport['cadence']['rebalance_decision'];
+  target_weights: Record<string, number>;
+  legs: S5OrderLeg[];
+}): string {
+  const canonicalTargetWeights = Object.fromEntries(
+    Object.entries(payload.target_weights).sort(([a], [b]) => a.localeCompare(b)),
+  );
+  const canonical = JSON.stringify({
+    as_of: payload.as_of,
+    account_id: payload.account_id,
+    content_hash: payload.content_hash,
+    rebalance_decision: payload.rebalance_decision,
+    target_weights: canonicalTargetWeights,
+    legs: payload.legs,
+  });
+  return createHash('sha256').update(canonical, 'utf8').digest('hex');
+}
+
+function computeS5Summary(
+  holdings: S5HoldingValuation[],
+  legs: S5OrderLeg[],
+  currentSecuritiesMvCents: number,
+): S5DomHrpReport['summary'] {
+  let totalSellGrossCents = 0;
+  let totalBuyGrossCents = 0;
+  let estimatedFeesTotalCents = 0;
+  for (const leg of legs) {
+    if (leg.side === 'SELL') totalSellGrossCents += leg.gross_cents;
+    else totalBuyGrossCents += leg.gross_cents;
+    estimatedFeesTotalCents += actualFeeCents(leg.fees);
+  }
+  return {
+    total_sell_gross_cents: totalSellGrossCents,
+    total_buy_gross_cents: totalBuyGrossCents,
+    estimated_fees_total_cents: estimatedFeesTotalCents,
+    projected_securities_mv_cents: currentSecuritiesMvCents + totalBuyGrossCents - totalSellGrossCents,
+    legacy_holdings_count: holdings.filter(h => h.is_legacy && h.quantity > 0).length,
+    s5_risk_holdings_count: holdings.filter(h => h.is_s5_risk && h.quantity > 0).length,
+  };
 }
 
 function lookupAsOfClose(db: DatabaseSync, tsCode: string, asOf: string): number | null {
@@ -250,6 +315,8 @@ export function buildS5DomHrpReport(input: {
   };
 
   const monthCheck = lastTradingDayOfMonth(input.ashareDb, asOf);
+  const expectedNextTradeDate = lookupExpectedNextTradeDate(input.ashareDb, asOf);
+  const generatedAt = new Date().toISOString();
   const panel = loadCausalEtfAdjustedReturns(input.ashareDb, {
     codes: S5_DOM_HRP_RISK_CODES,
     asOf,
@@ -270,50 +337,67 @@ export function buildS5DomHrpReport(input: {
   const failClosedReport = (
     status: S5ReportStatus,
     extra: Partial<Pick<S5DomHrpReport, 'account' | 'holdings' | 'broker_blocked' | 'broker_blockers'>> = {},
-  ): S5DomHrpReport => ({
-    schema: 's5-dom-hrp-report/1.0',
-    provenance_tag: 'RETROSPECTIVE_RESEARCH_DIAGNOSTIC_NOT_QUALIFIED_PIT_NOT_PROSPECTIVE_OOS',
-    as_of: asOf,
-    account_id: accountId,
-    account_id_source: accountSource,
-    status,
-    admission_status: policy.admissionStatus,
-    can_present_as_executable: false,
-    broker_blocked: extra.broker_blocked ?? true,
-    broker_blockers: extra.broker_blockers ?? [],
-    strategy: strategyBlock,
-    config: baseConfig,
-    cadence: {
-      month_end_check: monthCheck,
-      is_month_end: monthCheck?.last === true,
-      has_legacy_holdings: false,
-      needs_initial_entry: false,
-      rebalance_decision: 'FAIL_CLOSED',
-    },
-    account: extra.account ?? {
-      total_assets_cents: null,
-      securities_mv_cents: null,
-      cash_cents: null,
-      wealth_cents: null,
-      settled_cash_cents: null,
-      unsettled_cash_cents: null,
-      buying_power_cents: null,
-      account_verified: false,
-      state_basis: null,
-      unreported_trade_risk: null,
-      reported_events_through: null,
-      projected_cash_after_legs_cents: null,
-      projected_defensive_weight_after_legs: null,
-    },
-    returns_panel: panelSummary,
-    allocation: emptyAllocation(),
-    holdings: extra.holdings ?? [],
-    legs: [],
-    blocked_buys: [],
-    skipped_legs: [],
-    warnings,
-    reasons,
-  });
+  ): S5DomHrpReport => {
+    const failHoldings = extra.holdings ?? [];
+    const failAlloc = emptyAllocation();
+    const failSecMv = extra.account?.securities_mv_cents
+      ?? failHoldings.reduce((s, h) => s + (h.market_value_cents ?? 0), 0);
+    return {
+      schema: 's5-dom-hrp-report/1.0',
+      provenance_tag: 'RETROSPECTIVE_RESEARCH_DIAGNOSTIC_NOT_QUALIFIED_PIT_NOT_PROSPECTIVE_OOS',
+      report_id: computeS5ReportId({
+        as_of: asOf,
+        account_id: accountId,
+        content_hash: strategyBlock.content_hash,
+        rebalance_decision: 'FAIL_CLOSED',
+        target_weights: failAlloc.target_weights,
+        legs: [],
+      }),
+      as_of: asOf,
+      expected_next_trade_date: expectedNextTradeDate,
+      generated_at: generatedAt,
+      account_id: accountId,
+      account_id_source: accountSource,
+      status,
+      admission_status: policy.admissionStatus,
+      can_present_as_executable: false,
+      broker_blocked: extra.broker_blocked ?? true,
+      broker_blockers: extra.broker_blockers ?? [],
+      strategy: strategyBlock,
+      config: baseConfig,
+      cadence: {
+        month_end_check: monthCheck,
+        is_month_end: monthCheck?.last === true,
+        has_legacy_holdings: false,
+        needs_initial_entry: false,
+        rebalance_decision: 'FAIL_CLOSED',
+      },
+      account: extra.account ?? {
+        total_assets_cents: null,
+        securities_mv_cents: null,
+        cash_cents: null,
+        wealth_cents: null,
+        settled_cash_cents: null,
+        unsettled_cash_cents: null,
+        buying_power_cents: null,
+        account_verified: false,
+        state_basis: null,
+        unreported_trade_risk: null,
+        reported_events_through: null,
+        projected_cash_after_legs_cents: null,
+        projected_defensive_weight_after_legs: null,
+      },
+      returns_panel: panelSummary,
+      allocation: failAlloc,
+      holdings: failHoldings,
+      legs: [],
+      blocked_buys: [],
+      skipped_legs: [],
+      summary: computeS5Summary(failHoldings, [], failSecMv),
+      warnings,
+      reasons,
+    };
+  };
 
   if (!accountId) {
     return failClosedReport('NOT_READY');
@@ -737,11 +821,23 @@ export function buildS5DomHrpReport(input: {
   const status: S5ReportStatus = 'OK';
   const canPresentAsExecutable =
     status === 'OK' && policy.admissionStatus === 'APPROVED_LIVE' && !brokerBlocked;
+  const summary = computeS5Summary(holdingsRaw, legs, securitiesMvCents);
+  const reportId = computeS5ReportId({
+    as_of: asOf,
+    account_id: accountId,
+    content_hash: strategyBlock.content_hash,
+    rebalance_decision: rebalanceDecision,
+    target_weights: hrp.targetWeights,
+    legs,
+  });
 
   return {
     schema: 's5-dom-hrp-report/1.0',
     provenance_tag: 'RETROSPECTIVE_RESEARCH_DIAGNOSTIC_NOT_QUALIFIED_PIT_NOT_PROSPECTIVE_OOS',
+    report_id: reportId,
     as_of: asOf,
+    expected_next_trade_date: expectedNextTradeDate,
+    generated_at: generatedAt,
     account_id: accountId,
     account_id_source: accountSource,
     status,
@@ -773,6 +869,7 @@ export function buildS5DomHrpReport(input: {
     legs,
     blocked_buys: blockedBuys,
     skipped_legs: skippedLegs,
+    summary,
     warnings,
     reasons,
   };
@@ -792,6 +889,7 @@ export function renderS5DomHrpMarkdown(report: S5DomHrpReport): string {
   const lines: string[] = [];
   lines.push(`# S5 国内 8-ETF Ward HRP 策略报告 (${report.as_of})`);
   lines.push('');
+  lines.push(`- **报告 ID**: \`${report.report_id.slice(0, 12)}\` | **下一交易日**: \`${report.expected_next_trade_date ?? 'N/A'}\` | **生成时间**: \`${report.generated_at}\``);
   lines.push(`- **策略标识**: \`${report.strategy.id}\` \`v${report.strategy.version}\` (\`${report.strategy.content_hash.slice(0, 12)}...\`)`);
   lines.push(`- **账户**: \`${report.account_id ?? 'UNRESOLVED'}\` | **准入状态**: \`${report.admission_status}\` (${report.strategy.admission_reason})`);
   lines.push(`- **数据状态**: \`${report.status}\` | **可执行展示**: \`${report.can_present_as_executable}\` | **调仓判定**: \`${report.cadence.rebalance_decision}\``);
@@ -801,6 +899,7 @@ export function renderS5DomHrpMarkdown(report: S5DomHrpReport): string {
   lines.push('## 1. 账户与估值摘要');
   lines.push('');
   lines.push(`- 总资产: **${fmtCny(report.account.total_assets_cents)}** | 证券市值: ${fmtCny(report.account.securities_mv_cents)} | 现金: ${fmtCny(report.account.cash_cents)} | 天天宝/理财: ${fmtCny(report.account.wealth_cents)}`);
+  lines.push(`- 组合构成: S5 风险持仓 **${report.summary.s5_risk_holdings_count}** 只 / 存量非 S5 持仓 **${report.summary.legacy_holdings_count}** 只 | 调仓后预计证券市值: ${fmtCny(report.summary.projected_securities_mv_cents)}`);
   lines.push(`- 状态依据: \`${report.account.state_basis ?? 'none'}\` | 账本已核实: \`${report.account.account_verified}\` | 未上报风险: \`${report.account.unreported_trade_risk}\` (申报至 \`${report.account.reported_events_through ?? '未申报'}\`)`);
   if (report.broker_blockers.length > 0) {
     lines.push(`- **账户阻断**: ${report.broker_blockers.map(b => `${b.code}(${b.detail})`).join('；')}`);
@@ -830,6 +929,8 @@ export function renderS5DomHrpMarkdown(report: S5DomHrpReport): string {
   lines.push('');
 
   lines.push('## 3. 调仓执行清单');
+  lines.push('');
+  lines.push(`- 卖出总额: **${fmtCny(report.summary.total_sell_gross_cents)}** | 买入总额: **${fmtCny(report.summary.total_buy_gross_cents)}** | 预估总费用: **${fmtCny(report.summary.estimated_fees_total_cents)}**`);
   lines.push('');
   if (report.legs.length === 0) {
     lines.push('- 本日无调仓委托腿。');
@@ -909,8 +1010,11 @@ export function recordS5ShadowObservation(
     throw new Error('recordS5ShadowObservation: report.account_id is required');
   }
   researchDb.exec(S5_SHADOW_SCHEMA);
+  const { generated_at: _omitGeneratedAt, ...deterministicPayload } = report;
   const reportJson = JSON.stringify(report);
-  const reportSha256 = createHash('sha256').update(reportJson, 'utf8').digest('hex');
+  const reportSha256 = createHash('sha256')
+    .update(JSON.stringify(deterministicPayload), 'utf8')
+    .digest('hex');
 
   const existing = researchDb.prepare(
     `SELECT observation_id, report_sha256, recorded_at

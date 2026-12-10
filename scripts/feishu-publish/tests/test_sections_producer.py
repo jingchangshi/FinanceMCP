@@ -920,3 +920,204 @@ class TestV3CockpitSections(unittest.TestCase):
                     else:
                         self.assertIn("现金与国债蓄水池保持防御配置", items[2]["rule_note"])
                     self.assertNotIn(self.CASH_RESERVOIR_PHRASE, strip_tags(render_xml(sections)))
+
+
+class TestS5ReportSections(unittest.TestCase):
+    @staticmethod
+    def _s5_report(*, mode="REBALANCE", empty_holdings=False):
+        holdings = [] if empty_holdings else [
+            {
+                "ts_code": "159558.SZ",
+                "quantity": 10000,
+                "sellable_quantity": 8000,
+                "t1_locked_quantity": 2000,
+                "settlement_rule": "T+1",
+                "close_cny": 0.85,
+                "price_milli": 850,
+                "market_value_cents": 850000,
+                "current_weight": 0.2125,
+                "target_weight": 0.0,
+                "is_s5_risk": False,
+                "is_defensive_treasury": False,
+                "is_legacy": True,
+            },
+            {
+                "ts_code": "510300.SH",
+                "quantity": 5000,
+                "sellable_quantity": 5000,
+                "t1_locked_quantity": 0,
+                "settlement_rule": "T+1",
+                "close_cny": 4.10,
+                "price_milli": 4100,
+                "market_value_cents": 2050000,
+                "current_weight": 0.5125,
+                "target_weight": 0.35,
+                "is_s5_risk": True,
+                "is_defensive_treasury": False,
+                "is_legacy": False,
+            },
+        ]
+        is_fail = mode == "FAIL_CLOSED"
+        is_reb = mode == "REBALANCE"
+        return {
+            "schema": "s5-dom-hrp-report/1.0",
+            "provenance_tag": "RETROSPECTIVE_RESEARCH_DIAGNOSTIC_NOT_QUALIFIED_PIT_NOT_PROSPECTIVE_OOS",
+            "report_id": "abc123",
+            "as_of": "20261210",
+            "expected_next_trade_date": "20261211",
+            "generated_at": "2026-12-10T11:00:00Z",
+            "account_id": "real-main",
+            "account_id_source": "default",
+            "status": "NOT_READY" if is_fail else "DEGRADED",
+            "admission_status": "APPROVED_LIVE" if is_reb else "SHADOW_ONLY",
+            "can_present_as_executable": is_reb,
+            "broker_blocked": is_fail,
+            "broker_blockers": [{"code": "UNREPORTED_TRADE_RISK", "detail": "unreported_trade_risk pending"}] if is_fail else [],
+            "strategy": {
+                "id": "S5_DOM_HRP_CAP35_CASH",
+                "version": "1.0.0",
+                "content_hash": "deadbeef",
+                "implementation_sha256": "cafebabe",
+                "admission_reason": "APPROVED_LIVE for real_main via SHADOW_ONLY check",
+            },
+            "config": {
+                "lookback_trade_days": 252,
+                "min_eligible_assets": 4,
+                "max_single_asset_weight_bps": 3500,
+                "rebalance_l1_deadband_bps": 500,
+                "min_leg_notional_cny": 5000,
+                "defensive_reservoir_mode": "CASH_EQUIVALENT",
+                "defensive_key": "CASH_EQUIVALENT",
+                "etf_premium_guard_bps": 250,
+                "etf_nav_max_lag_trade_days": 3,
+                "buy_chase_guard_bps": 200,
+            },
+            "cadence": {
+                "month_end_check": {"last": is_reb, "lastSession": "20261210"},
+                "is_month_end": is_reb,
+                "has_legacy_holdings": not empty_holdings,
+                "needs_initial_entry": empty_holdings,
+                "rebalance_decision": mode,
+            },
+            "account": {
+                "total_assets_cents": None if is_fail else 4000000,
+                "securities_mv_cents": None if is_fail else 2900000,
+                "cash_cents": 1000000,
+                "wealth_cents": 100000,
+                "settled_cash_cents": 1000000,
+                "unsettled_cash_cents": 0,
+                "buying_power_cents": 1100000,
+                "account_verified": not is_fail,
+                "state_basis": "ledger_replay",
+                "unreported_trade_risk": is_fail,
+                "reported_events_through": "20261209",
+                "projected_cash_after_legs_cents": 1100000,
+                "projected_defensive_weight_after_legs": 0.275,
+            },
+            "returns_panel": {
+                "status": "NOT_READY" if is_fail else "OK",
+                "eligible_assets": ["510300.SH", "510500.SH", "518880.SH"],
+                "ineligible_assets": [],
+                "aligned_dates_count": 252,
+                "first_aligned_date": "20251201",
+                "last_aligned_date": "20261210",
+                "reasons": ["returns_panel: missing_data"] if is_fail else [],
+            },
+            "allocation": {
+                "ordered_assets": ["510300.SH", "510500.SH", "518880.SH"],
+                "raw_weights": {"510300.SH": 0.40, "510500.SH": 0.30, "518880.SH": 0.30},
+                "target_weights": {"510300.SH": 0.35, "510500.SH": 0.30, "518880.SH": 0.30, "CASH_EQUIVALENT": 0.05},
+                "current_weights": {"510300.SH": 0.5125, "CASH_EQUIVALENT": 0.275},
+                "defensive_overflow_weight": 0.05,
+                "l1_distance": None if is_fail else 0.425,
+                "rebalance_triggered": is_reb,
+            },
+            "holdings": holdings,
+            "legs": [
+                {
+                    "action": "EXIT_LEGACY",
+                    "side": "SELL",
+                    "ts_code": "159558.SZ",
+                    "shares": 8000,
+                    "lots": 80,
+                    "ref_price_cny": 0.85,
+                    "ref_price_milli": 850,
+                    "gross_cents": 680000,
+                    "fees": {"commission_cents": 170, "transfer_fee_cents": 0, "stamp_duty_cents": 0, "actual_fee_estimate_cents": 170},
+                    "net_cash_delta_cents": 679830,
+                    "funding_status": "SELL_PROCEEDS",
+                    "buy_chase_guard_bps": None,
+                    "max_buy_price_cny": None,
+                    "nav_check": None,
+                    "note": "EXIT_LEGACY via TREASURY_ETF or CASH_EQUIVALENT",
+                },
+                {
+                    "action": "REBALANCE_ADD",
+                    "side": "BUY",
+                    "ts_code": "518880.SH",
+                    "shares": 2000,
+                    "lots": 20,
+                    "ref_price_cny": 5.50,
+                    "ref_price_milli": 5500,
+                    "gross_cents": 1100000,
+                    "fees": {"commission_cents": 55, "transfer_fee_cents": 0, "stamp_duty_cents": 0, "actual_fee_estimate_cents": 55},
+                    "net_cash_delta_cents": -1100055,
+                    "funding_status": "FUNDING_DEPENDENT_ON_SELLS",
+                    "buy_chase_guard_bps": 200,
+                    "max_buy_price_cny": 5.61,
+                    "nav_check": None,
+                    "note": "REBALANCE_ADD **markdown** `code`",
+                },
+            ] if is_reb else [],
+            "blocked_buys": [
+                {
+                    "ts_code": "510500.SH",
+                    "reason": "ETF_PREMIUM_ABOVE_250BPS",
+                    "nav_check": {"premium_bps": 280, "lag_trade_days": 1},
+                }
+            ] if is_reb else [],
+            "skipped_legs": [
+                {
+                    "ts_code": "159558.SZ",
+                    "intended_action": "EXIT_LEGACY",
+                    "reason": "SKIPPED_T1_LOCKED",
+                    "intended_notional_cents": 170000,
+                }
+            ] if is_reb else [],
+            "summary": {
+                "total_sell_gross_cents": 680000 if is_reb else 0,
+                "total_buy_gross_cents": 1100000 if is_reb else 0,
+                "estimated_fees_total_cents": 225 if is_reb else 0,
+                "projected_securities_mv_cents": 3320000,
+                "legacy_holdings_count": 0 if empty_holdings else 1,
+                "s5_risk_holdings_count": 0 if empty_holdings else 1,
+            },
+            "warnings": ["month_end_unverified: trade_cal check", "buy_blocked:510500.SH:ETF_PREMIUM_ABOVE_250BPS", "MCP hash report_id V1 V2"],
+            "reasons": ["account_replay_failed:snapshot_get NO_ACTION"] if is_fail else [],
+        }
+
+    def test_s5_sections_hygiene_and_xml_render_across_modes(self):
+        for mode, empty in (
+            ("REBALANCE", False),
+            ("HOLD_OFF_CADENCE", False),
+            ("HOLD_DEADBAND", True),
+            ("FAIL_CLOSED", True),
+        ):
+            with self.subTest(mode=mode, empty=empty):
+                report = self._s5_report(mode=mode, empty_holdings=empty)
+                sections = build_sections(report, generated_at="19:30")
+                self.assertEqual(validate_sections(sections), [])
+                self.assertGreaterEqual(len(sections["sections"]["持仓判断"]["holdings"]), 1)
+                self.assertGreaterEqual(len(sections["sections"]["三项主要证据"]["items"]), 1)
+                self.assertGreaterEqual(len(sections["sections"]["下一交易日关注"]["conditions"]), 1)
+                self.assertGreaterEqual(len(sections["sections"]["账户与风险"]["metrics"]), 1)
+                xml = render_xml(sections)
+                vis = strip_tags(xml)
+                self.assertEqual(check_forbidden(vis), [])
+                self.assertEqual(check_internal_tokens(vis), [])
+                self.assertEqual(check_markdown_leak(vis), [])
+                if mode == "REBALANCE":
+                    self.assertIn("159558.SZ（半导体设备ETF）", vis)
+                    self.assertIn("518880.SH（黄金ETF）", vis)
+                if empty:
+                    self.assertIn("现金及天天宝货基蓄水池", vis)

@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from feishu_render import validate_sections  # noqa: E402
+from feishu_render import FORBIDDEN_TERMS, validate_sections  # noqa: E402
 
 
 def _get(d: Any, *keys: str, default: Any = None) -> Any:
@@ -934,8 +934,544 @@ def _build_v3_cockpit_sections(
     return humanize_tree(result)
 
 
+_S5_ASSET_NAMES: Dict[str, str] = {
+    "510300.SH": "沪深300ETF",
+    "510500.SH": "中证500ETF",
+    "159915.SZ": "创业板ETF",
+    "510880.SH": "红利ETF",
+    "512890.SH": "红利低波ETF",
+    "518880.SH": "黄金ETF",
+    "159980.SZ": "有色ETF",
+    "159985.SZ": "豆粕ETF",
+    "511010.SH": "国债ETF",
+    "511880.SH": "银华日利货币ETF",
+    "159241.SZ": "航空航天ETF",
+    "159278.SZ": "机器人ETF",
+    "159558.SZ": "半导体设备ETF",
+    "516080.SH": "创新药ETF",
+    "560390.SH": "电网设备ETF",
+    "159649.SZ": "国开债ETF",
+    "CASH_EQUIVALENT": "现金及天天宝货基蓄水池",
+}
+
+_S5_STATUS_ZH: Dict[str, str] = {
+    "OK": "数据完整就绪",
+    "DEGRADED": "部分数据降级",
+    "NOT_READY": "数据尚未就绪",
+}
+
+_S5_ADMISSION_ZH: Dict[str, str] = {
+    "APPROVED_LIVE": "已批准实盘执行",
+    "SHADOW_ONLY": "影子观察模式（仅作研究记录，暂不授权实盘下单）",
+    "SUSPENDED": "实盘准入已暂停",
+    "REVOKED": "实盘准入已撤销",
+}
+
+_S5_DECISION_ZH: Dict[str, str] = {
+    "REBALANCE": "触发调仓",
+    "HOLD_OFF_CADENCE": "非月末调仓窗口，维持持有",
+    "HOLD_DEADBAND": "偏离未超阈值死区，维持持有",
+    "FAIL_CLOSED": "安全闭锁（暂不出具调仓建议）",
+}
+
+_S5_DEFENSIVE_MODE_ZH: Dict[str, str] = {
+    "CASH_EQUIVALENT": "现金及天天宝货基蓄水池",
+    "TREASURY_ETF": "国债交易所交易基金蓄水池",
+}
+
+_S5_LEG_ACTION_ZH: Dict[str, str] = {
+    "EXIT_LEGACY": "清退非策略存量持仓",
+    "REBALANCE_TRIM": "超配减仓",
+    "REBALANCE_ADD": "低配增持",
+}
+
+_S5_FUNDING_ZH: Dict[str, str] = {
+    "CASH_READY": "可用现金直接覆盖",
+    "SELL_PROCEEDS": "卖出回笼资金",
+    "FUNDING_DEPENDENT_ON_SELLS": "需待卖出成交回笼资金后执行",
+}
+
+_S5_BLOCKED_REASON_ZH: Dict[str, str] = {
+    "ETF_PREMIUM_ABOVE_250BPS": "场内溢价超过 +2.5% 保护上限，暂缓买入",
+    "ETF_NAV_STALE_OR_MISSING": "基金参考净值滞后或缺失，暂缓买入",
+}
+
+_S5_SKIPPED_REASON_ZH: Dict[str, str] = {
+    "SKIPPED_BELOW_MIN_LEG_NOTIONAL": "低于单笔最小交易金额门槛，暂不拆单",
+    "SKIPPED_T1_LOCKED": "受当日买入 T+1 锁仓限制，暂不可卖出",
+    "SKIPPED_INSUFFICIENT_CASH": "可用资金不足，暂缓执行",
+}
+
+_S5_STATE_BASIS_ZH: Dict[str, str] = {
+    "ledger_replay": "账本流水重放",
+    "snapshot_only": "快照估值",
+}
+
+_S5_PROVENANCE_ZH = "历史样本回溯参考口径，实盘请以当日准入与账本核对状态为准"
+
+_S5_TEXT_REPLACEMENTS: List[tuple] = [
+    ("RETROSPECTIVE_RESEARCH_DIAGNOSTIC_NOT_QUALIFIED_PIT_NOT_PROSPECTIVE_OOS", _S5_PROVENANCE_ZH),
+    ("S5_DOM_HRP_CAP35_CASH", "国内多资产分层风险平价策略"),
+    ("FUNDING_DEPENDENT_ON_SELLS", "需待卖出回笼资金后执行"),
+    ("SKIPPED_BELOW_MIN_LEG_NOTIONAL", "低于单笔最小交易金额门槛"),
+    ("SKIPPED_INSUFFICIENT_CASH", "可用资金不足"),
+    ("SKIPPED_T1_LOCKED", "受当日买入 T+1 锁仓限制"),
+    ("ETF_PREMIUM_ABOVE_250BPS", "场内溢价超过 +2.5% 保护上限"),
+    ("ETF_NAV_STALE_OR_MISSING", "基金参考净值滞后或缺失"),
+    ("CASH_EQUIVALENT", "现金及天天宝货基蓄水池"),
+    ("TREASURY_ETF", "国债交易所交易基金蓄水池"),
+    ("APPROVED_LIVE", "已批准实盘执行"),
+    ("SHADOW_ONLY", "影子观察模式"),
+    ("EXIT_LEGACY", "清退非策略存量持仓"),
+    ("REBALANCE_TRIM", "超配减仓"),
+    ("REBALANCE_ADD", "低配增持"),
+    ("HOLD_OFF_CADENCE", "非月末调仓窗口维持持有"),
+    ("HOLD_DEADBAND", "偏离未超阈值死区维持持有"),
+    ("FAIL_CLOSED", "安全闭锁"),
+    ("SELL_PROCEEDS", "卖出回笼资金"),
+    ("CASH_READY", "可用现金直接覆盖"),
+    ("UNREPORTED_TRADE_RISK", "存在未申报成交风险"),
+    ("DATA_UNAVAILABLE", "数据暂缺"),
+    ("DEGRADED", "部分数据降级"),
+    ("NOT_READY", "数据尚未就绪"),
+    ("NO_ACTION", "暂不操作"),
+    ("implementation_fingerprint", "策略实现标识"),
+    ("REPORT_SHA256", "报告校验信息"),
+    ("snapshot_get", "行情快照查询"),
+    ("research_eval", "研究评估"),
+    ("report_id", "报告编号"),
+    ("month_end_unverified", "月末日历校验提示"),
+    ("t1_locked_legacy", "存量持仓锁仓提示"),
+    ("t1_locked_trim", "减仓份额锁仓提示"),
+    ("buy_blocked", "买入风控拦截"),
+    ("account_replay_failed", "账户流水重放异常"),
+    ("non_positive_total_assets", "账户总资产非正"),
+    ("returns_panel", "收益面板校验"),
+    ("ledger_replay", "账本流水重放"),
+    ("snapshot_only", "快照估值"),
+]
+_S5_SHORT_FORBIDDEN_RE = {
+    term: re.compile(r"(?<![A-Za-z0-9])" + re.escape(term) + r"(?![A-Za-z0-9])")
+    for term in ("MCP", "hash", "V1", "V2")
+}
+_S5_UPPER_SNAKE_RE = re.compile(r"\b[A-Z]{3,}(?:_[A-Z0-9]+)+\b")
+
+
+def s5_asset_label(ts_code: Any) -> str:
+    code = str(ts_code or "").strip()
+    if not code:
+        return "未知标的"
+    if code == "CASH_EQUIVALENT":
+        return _S5_ASSET_NAMES["CASH_EQUIVALENT"]
+    name = _S5_ASSET_NAMES.get(code)
+    return f"{code}（{name}）" if name else code
+
+
+def s5_clean_text(text: Any, *, preserve_markdown: bool = False) -> str:
+    s = str(text or "")
+    if not s:
+        return ""
+    for src, dst in _S5_TEXT_REPLACEMENTS:
+        s = s.replace(src, dst)
+    s = re.sub(r"missing_held_prices_on_(\d{8})", r"\1 持仓收盘价缺失", s)
+    s = re.sub(r"missing_defensive_treasury_price_on_(\d{8})", r"\1 防御国债收盘价缺失", s)
+    if not preserve_markdown:
+        s = s.replace("```", "")
+        s = re.sub(r"\[([^\]]+)\]\(https?://[^)]+\)", r"\1", s)
+        s = re.sub(r"\*\*([^*]+)\*\*", r"\1", s)
+        s = re.sub(r"(?<!\w)__([^_]+)__(?!\w)", r"\1", s)
+        s = re.sub(r"`([^`]+)`", r"\1", s)
+        s = re.sub(r"^\s*#{1,6}\s*", "", s, flags=re.M)
+    s = humanize_text(s)
+    s = _S5_UPPER_SNAKE_RE.sub("系统状态项", s)
+    for term in FORBIDDEN_TERMS:
+        if term in _S5_SHORT_FORBIDDEN_RE:
+            s = _S5_SHORT_FORBIDDEN_RE[term].sub("系统校验项", s)
+        elif term in s:
+            s = s.replace(term, "系统校验项")
+    return s.strip()
+
+
+def _s5_clean_tree(value: Any) -> Any:
+    if isinstance(value, str):
+        return s5_clean_text(value, preserve_markdown=False)
+    if isinstance(value, list):
+        return [_s5_clean_tree(v) for v in value]
+    if isinstance(value, dict):
+        return {k: (v if k == "url" else _s5_clean_tree(v)) for k, v in value.items()}
+    return value
+
+
+def _fmt_pct_01(value: Any, digits: int = 2) -> str:
+    if not isinstance(value, (int, float)):
+        return "数据不足"
+    return f"{value * 100.0:.{digits}f}%"
+
+
+def _build_s5_sections(bundle: Dict[str, Any], *, generated_at: str = "") -> Dict[str, Any]:
+    """S5 国内多资产分层风险平价报告 -> 飞书原生七节结构。"""
+    as_of = str(bundle.get("as_of") or bundle.get("as_of_trade_date") or "")
+    expected_next = str(bundle.get("expected_next_trade_date") or "")
+    status = str(bundle.get("status") or "NOT_READY")
+    admission_status = str(bundle.get("admission_status") or "SHADOW_ONLY")
+    can_exec = bool(bundle.get("can_present_as_executable"))
+    broker_blocked = bool(bundle.get("broker_blocked"))
+    broker_blockers = [b for b in (bundle.get("broker_blockers") or []) if isinstance(b, dict)]
+
+    strategy = bundle.get("strategy") if isinstance(bundle.get("strategy"), dict) else {}
+    config = bundle.get("config") if isinstance(bundle.get("config"), dict) else {}
+    cadence = bundle.get("cadence") if isinstance(bundle.get("cadence"), dict) else {}
+    account = bundle.get("account") if isinstance(bundle.get("account"), dict) else {}
+    panel = bundle.get("returns_panel") if isinstance(bundle.get("returns_panel"), dict) else {}
+    allocation = bundle.get("allocation") if isinstance(bundle.get("allocation"), dict) else {}
+    holdings = [h for h in (bundle.get("holdings") or []) if isinstance(h, dict)]
+    legs = [l for l in (bundle.get("legs") or []) if isinstance(l, dict)]
+    blocked_buys = [b for b in (bundle.get("blocked_buys") or []) if isinstance(b, dict)]
+    skipped_legs = [s for s in (bundle.get("skipped_legs") or []) if isinstance(s, dict)]
+    summary = bundle.get("summary") if isinstance(bundle.get("summary"), dict) else {}
+
+    rebalance_decision = str(cadence.get("rebalance_decision") or "FAIL_CLOSED")
+    decision_zh = _S5_DECISION_ZH.get(rebalance_decision, "持有观察")
+    admission_zh = _S5_ADMISSION_ZH.get(admission_status, "影子观察模式")
+    def_mode = str(config.get("defensive_reservoir_mode") or "CASH_EQUIVALENT")
+    def_mode_zh = _S5_DEFENSIVE_MODE_ZH.get(def_mode, "现金及天天宝货基蓄水池")
+
+    cap_bps = config.get("max_single_asset_weight_bps")
+    cap_txt = f"{cap_bps / 100.0:.0f}%" if isinstance(cap_bps, (int, float)) else "35%"
+    deadband_bps = config.get("rebalance_l1_deadband_bps")
+    deadband_txt = f"{deadband_bps / 100.0:.1f}%" if isinstance(deadband_bps, (int, float)) else "5.0%"
+    min_leg_cny = config.get("min_leg_notional_cny")
+    min_leg_txt = f"{int(min_leg_cny):,}" if isinstance(min_leg_cny, (int, float)) else "5,000"
+    l1_dist = allocation.get("l1_distance")
+    l1_txt = _fmt_pct_01(l1_dist) if isinstance(l1_dist, (int, float)) else "数据不足"
+    overflow_w = allocation.get("defensive_overflow_weight")
+    proj_def_w = account.get("projected_defensive_weight_after_legs")
+    aligned_days = panel.get("aligned_dates_count")
+    aligned_txt = str(int(aligned_days)) if isinstance(aligned_days, (int, float)) else "0"
+    eligible_assets = [str(x) for x in (panel.get("eligible_assets") or []) if x]
+    eligible_cnt = len(eligible_assets)
+    panel_status = str(panel.get("status") or "NOT_READY")
+
+    strategy_ver = str(strategy.get("version") or "").strip()
+    ver_subtitle = f"｜策略版本 {strategy_ver}" if strategy_ver else ""
+    if can_exec:
+        account_status = "账户数据：已通过准入与账本核验（可执行状态）"
+    elif account.get("account_verified") and not broker_blocked:
+        account_status = f"账户数据：账本已核对（{admission_zh}）"
+    else:
+        account_status = f"账户数据：待核对或受阻（{admission_zh}）"
+
+    cockpit_pillars = {
+        "technical": f"{decision_zh}｜组合偏离度 {l1_txt}（死区 {deadband_txt}），样本窗 {aligned_txt} 个交易日",
+        "fundamental": f"国内多资产分层风险平价配置（单资产上限 {cap_txt}），有效资产 {eligible_cnt} 只",
+        "forward_view": f"防御蓄水池：{def_mode_zh}（预计防御占比 {_fmt_pct_01(proj_def_w)}）；下一交易日 {_ymd(expected_next) or '待定'}",
+    }
+
+    # 1. 今日判断
+    leg_summaries: List[str] = []
+    for leg in legs[:4]:
+        side_zh = "卖出" if str(leg.get("side") or "").upper() == "SELL" else "买入"
+        code = str(leg.get("ts_code") or "")
+        shares = leg.get("shares") or 0
+        shares_txt = f"{int(shares):,}" if isinstance(shares, (int, float)) else str(shares)
+        px = leg.get("ref_price_cny")
+        px_txt = f"（参考价 {_tick_price(px)} 元）" if isinstance(px, (int, float)) else ""
+        leg_summaries.append(f"{side_zh} {s5_asset_label(code)} {shares_txt} 份{px_txt}")
+
+    if rebalance_decision == "FAIL_CLOSED" or status == "NOT_READY":
+        conclusion = "本期触发安全闭锁：上游行情或账户估值数据尚未就绪，暂不生成调仓指令，维持原持仓观察。"
+    elif rebalance_decision == "REBALANCE" and leg_summaries:
+        prefix = "本期触发调仓（可执行清单）：" if can_exec else "本期触发调仓（影子观察清单，暂不授权直接下单）："
+        extra_tail = f" 等共 {len(legs)} 笔委托" if len(legs) > 4 else ""
+        conclusion = prefix + "；".join(leg_summaries) + extra_tail + "。"
+    elif rebalance_decision == "REBALANCE":
+        conclusion = "本期进入调仓判定，但受最小交易金额、当日锁仓或溢价风控拦截约束，未生成可执行委托。"
+    elif rebalance_decision == "HOLD_OFF_CADENCE":
+        conclusion = "本期非月末调仓窗口且无待清退非策略存量持仓，按月度再平衡节奏维持现有配置观察。"
+    else:
+        conclusion = "本期组合权重偏离未超过死区阈值，维持现有配置观察，不产生换手交易。"
+
+    month_end_txt = "属于月末调仓窗口" if cadence.get("is_month_end") else "非月末调仓窗口"
+    legacy_txt = "存在待清退非策略存量持仓" if cadence.get("has_legacy_holdings") else "无非策略存量持仓"
+    verified_txt = "账本已核对" if account.get("account_verified") else "账本尚未完成全项核对"
+    reasons = [
+        f"调仓节奏与偏离：{month_end_txt}，{legacy_txt}；当前组合与目标权重偏离 {l1_txt}（死区 {deadband_txt}）。",
+        f"准入与账户核验：{admission_zh}；{verified_txt}。",
+        f"防御与风险预算：采用{def_mode_zh}，溢出及目标防御占比 {_fmt_pct_01(overflow_w)}（生成委托 {len(legs)} 笔、拦截 {len(blocked_buys)} 笔、跳过 {len(skipped_legs)} 笔）。",
+    ]
+
+    priced_holdings = [h for h in holdings if isinstance(h.get("current_weight"), (int, float))]
+    if broker_blocked and broker_blockers:
+        blocker_desc = "；".join(
+            s5_clean_text(b.get("detail") or b.get("code") or "账户核验受阻")
+            for b in broker_blockers[:2]
+        )
+        max_risk = f"当前存在账户核验阻断：{blocker_desc}；报告仅作研究观察，禁止直接作为交易指令。"
+    elif priced_holdings:
+        top_h = max(priced_holdings, key=lambda h: float(h.get("current_weight") or 0.0))
+        max_risk = (
+            f"第一持仓集中风险：{s5_asset_label(top_h.get('ts_code'))} 当前占比 {_fmt_pct_01(top_h.get('current_weight'))}"
+            f"（单资产目标上限 {cap_txt}）；需防场内溢价与跨日净值波动风险。"
+        )
+    else:
+        max_risk = f"单资产权重硬上限 {cap_txt}，场内买入严格执行超 +2.5% 溢价拦截与净值时效校验。"
+
+    change_condition = (
+        f"当到达月末最后一个交易日且组合偏离超过 {deadband_txt}、出现待清退非策略存量持仓、"
+        "或账户核验与行情状态恢复完整时重新触发调仓测算。"
+    )
+    if can_exec and legs:
+        execution_note = "已通过实盘准入与账户核验，请核对买单限追价及券商可用资金后手动下单。"
+    elif legs:
+        execution_note = "当前处于影子观察或账户受阻状态，所列买卖份数仅作研究对照，不授权直接下单。"
+    else:
+        execution_note = "本日无需手动交易，持续跟踪月末窗口与每日净值溢价监测。"
+
+    # 2. 账户与风险
+    total_cents = account.get("total_assets_cents")
+    cash_cents = account.get("cash_cents")
+    sec_cents = account.get("securities_mv_cents")
+    wealth_cents = account.get("wealth_cents")
+    metrics: List[List[str]] = [
+        ["总资产", _fmt_money(total_cents)],
+        ["现金", _fmt_money(cash_cents)],
+        ["证券市值", _fmt_money(sec_cents)],
+        ["理财及其他资产", _fmt_money(wealth_cents)],
+        ["可用购买力", _fmt_money(account.get("buying_power_cents"))],
+        ["调仓后预计现金", _fmt_money(account.get("projected_cash_after_legs_cents"))],
+        ["组合偏离度与死区", f"{l1_txt}（死区 {deadband_txt}）"],
+        ["调仓后预计防御占比", _fmt_pct_01(proj_def_w)],
+        [
+            "计划卖出 / 买入总额",
+            f"{_fmt_money(summary.get('total_sell_gross_cents'))} / {_fmt_money(summary.get('total_buy_gross_cents'))}",
+        ],
+        ["预估总交易费用", _fmt_money(summary.get("estimated_fees_total_cents"))],
+    ]
+    basis_zh = _S5_STATE_BASIS_ZH.get(str(account.get("state_basis") or ""), "账本状态重估")
+    narrative_bits = [
+        f"状态依据：{basis_zh}，风险资产持仓 {int(summary.get('s5_risk_holdings_count') or 0)} 只，"
+        f"非策略存量持仓 {int(summary.get('legacy_holdings_count') or 0)} 只。",
+        f"准入与申报状态：{admission_zh}；流水声明截止 {_ymd(account.get('reported_events_through')) or '未申报'}。",
+    ]
+    if broker_blockers:
+        narrative_bits.append(
+            "账户阻断提示：" + "；".join(s5_clean_text(b.get("detail") or b.get("code")) for b in broker_blockers[:2]) + "。"
+        )
+    narrative = " ".join(narrative_bits)
+
+    # 3. 三项主要证据
+    blockers_txt = "；".join(s5_clean_text(b.get("detail") or b.get("code")) for b in broker_blockers[:2])
+    items = [
+        {
+            "label": "① 分层风险平价样本面板与权重偏离",
+            "observation": (
+                f"样本面板状态：{_S5_STATUS_ZH.get(panel_status, '待核验')}，有效风险资产 {eligible_cnt} 只，"
+                f"对齐样本 {aligned_txt} 个交易日（{_iso(panel.get('first_aligned_date')) or '待定'} 至 {_iso(panel.get('last_aligned_date')) or '待定'}）；"
+                f"当前组合偏离 {l1_txt}。"
+            ),
+            "why": "国内多资产交易所交易基金通过长周期收益协方差矩阵做分层风险平价分配，避免单一资产风险过度集中。",
+            "rule_note": f"单资产目标权重上限 {cap_txt}，溢余权重转入{def_mode_zh}；偏离死区 {deadband_txt}。",
+        },
+        {
+            "label": "② 调仓节奏门控与委托腿规划",
+            "observation": (
+                f"当前判定：{decision_zh}（{month_end_txt}，{legacy_txt}）；"
+                f"生成委托 {len(legs)} 笔、溢价拦截 {len(blocked_buys)} 笔、跳过 {len(skipped_legs)} 笔。"
+            ),
+            "why": "仅在月末最后一个交易日、首次建仓或存在待清退存量持仓时触发调仓，有效控制换手成本与噪音交易。",
+            "rule_note": "所有买入委托均附带 +2% 防追高限价、超 +2.5% 溢价阻断及净值滞后不超过 3 个交易日校验。",
+        },
+        {
+            "label": "③ 账户资金可信度与准入护栏",
+            "observation": (
+                f"准入状态：{admission_zh}；{verified_txt}"
+                f"（流水记录截止 {_ymd(account.get('reported_events_through')) or '未申报'}）。"
+            ),
+            "why": "只有当账本完整性声明、实盘准入审批与行情面板全部通过校验时，系统才允许将调仓清单标记为可执行。",
+            "rule_note": (
+                f"存在账户阻断：{blockers_txt}，自动降级为只读研究观察。"
+                if blockers_txt
+                else "当前无额外账户阻断项，严格按实盘准入状态决定是否允许执行。"
+            ),
+        },
+    ]
+
+    # 4. 持仓判断 (must always have >= 1 row)
+    leg_by_code = {str(l.get("ts_code") or ""): l for l in legs if l.get("ts_code")}
+    holdings_rows: List[Dict[str, str]] = []
+    for h in holdings:
+        ts_code = str(h.get("ts_code") or "")
+        qty = int(h.get("quantity") or 0)
+        sellable = int(h.get("sellable_quantity") or 0)
+        t1_locked = int(h.get("t1_locked_quantity") or 0)
+        close_px = h.get("close_cny")
+        px_txt = f"{_tick_price(close_px)} 元" if isinstance(close_px, (int, float)) else "待补充"
+        cur_w = h.get("current_weight")
+        tgt_w = h.get("target_weight")
+        leg = leg_by_code.get(ts_code)
+        if h.get("is_legacy"):
+            judgment = "待清退非策略存量持仓"
+        elif leg:
+            judgment = "按计划增持" if str(leg.get("side") or "").upper() == "BUY" else "按计划减仓"
+        elif h.get("is_defensive_treasury"):
+            judgment = "防御蓄水池底仓"
+        else:
+            judgment = "核心配置继续持有"
+        lock_note = f"，当日锁仓 {t1_locked:,} 份" if t1_locked > 0 else ""
+        basis = (
+            f"持仓 {qty:,} 份（可卖 {sellable:,} 份{lock_note}），收盘 {px_txt}，"
+            f"当前占比 {_fmt_pct_01(cur_w)}，目标占比 {_fmt_pct_01(tgt_w)}。"
+        )
+        holdings_rows.append({"symbol": s5_asset_label(ts_code), "judgment": judgment, "basis": basis})
+
+    if not holdings_rows:
+        holdings_rows.append(
+            {
+                "symbol": _S5_ASSET_NAMES["CASH_EQUIVALENT"],
+                "judgment": "等待按计划分批建仓" if rebalance_decision == "REBALANCE" else "全现金防御待命",
+                "basis": f"当前现金 {_fmt_money(cash_cents)}，理财及其他资产 {_fmt_money(wealth_cents)}，暂无证券持仓。",
+            }
+        )
+
+    # 5. 是否存在更好的选择
+    options: List[Dict[str, str]] = []
+    for leg in legs:
+        code = str(leg.get("ts_code") or "")
+        side_zh = "卖出" if str(leg.get("side") or "").upper() == "SELL" else "买入"
+        shares = int(leg.get("shares") or 0)
+        lots = int(leg.get("lots") or 0)
+        px = leg.get("ref_price_cny")
+        max_px = leg.get("max_buy_price_cny")
+        fees = leg.get("fees") if isinstance(leg.get("fees"), dict) else {}
+        fee_cents = fees.get("actual_fee_estimate_cents")
+        if not isinstance(fee_cents, (int, float)):
+            fee_cents = (
+                (fees.get("commission_cents") or 0)
+                + (fees.get("transfer_fee_cents") or 0)
+                + (fees.get("stamp_duty_cents") or 0)
+            )
+        max_px_txt = f"；限追买价 {_tick_price(max_px)} 元" if isinstance(max_px, (int, float)) else ""
+        options.append(
+            {
+                "name": f"{_S5_LEG_ACTION_ZH.get(str(leg.get('action') or ''), '调仓计划')}｜{s5_asset_label(code)}",
+                "upside": f"{side_zh} {shares:,} 份（{lots} 手），参考价 {_tick_price(px)} 元，成交额约 {_fmt_money(leg.get('gross_cents'))}{max_px_txt}。",
+                "cost": f"预估手续费 {_fmt_money(fee_cents)}；资金安排：{_S5_FUNDING_ZH.get(str(leg.get('funding_status') or ''), '账户资金')}。",
+                "gap": "已通过风控与准入校验，可按限价下单。" if can_exec else "当前为影子观察或账户受阻状态，暂不可直接下单。",
+            }
+        )
+    for b in blocked_buys:
+        nav_chk = b.get("nav_check") if isinstance(b.get("nav_check"), dict) else {}
+        prem_bps = nav_chk.get("premium_bps")
+        lag_days = nav_chk.get("lag_trade_days")
+        detail_bits = []
+        if isinstance(prem_bps, (int, float)):
+            detail_bits.append(f"当前溢价 {prem_bps / 100.0:+.2f}%")
+        if isinstance(lag_days, (int, float)):
+            detail_bits.append(f"净值滞后 {int(lag_days)} 个交易日")
+        options.append(
+            {
+                "name": f"买入风控拦截｜{s5_asset_label(b.get('ts_code'))}",
+                "upside": "目标权重高于当前配置，存在补仓需求。",
+                "cost": "；".join(detail_bits) if detail_bits else "触发净值或溢价风控拦截。",
+                "gap": _S5_BLOCKED_REASON_ZH.get(str(b.get("reason") or ""), "触发买入风控拦截，本日暂缓买入。"),
+            }
+        )
+    for s in skipped_legs:
+        options.append(
+            {
+                "name": f"未拆单调整｜{s5_asset_label(s.get('ts_code'))}",
+                "upside": f"拟调整金额 {_fmt_money(s.get('intended_notional_cents'))}。",
+                "cost": "微调金额低于门槛或受交易制度限制。",
+                "gap": _S5_SKIPPED_REASON_ZH.get(str(s.get("reason") or ""), "暂不满足执行条件。"),
+            }
+        )
+    if not options:
+        target_weights = allocation.get("target_weights") if isinstance(allocation.get("target_weights"), dict) else {}
+        current_weights = allocation.get("current_weights") if isinstance(allocation.get("current_weights"), dict) else {}
+        ranked_targets = sorted(
+            ((str(k), float(v)) for k, v in target_weights.items() if isinstance(v, (int, float)) and v > 0),
+            key=lambda kv: (-kv[1], kv[0]),
+        )
+        for code, tgt_w in ranked_targets[:4]:
+            cur_w = current_weights.get(code, 0.0)
+            options.append(
+                {
+                    "name": f"目标权重对照｜{s5_asset_label(code)}",
+                    "upside": f"分层风险平价目标占比 {_fmt_pct_01(tgt_w)}，当前占比 {_fmt_pct_01(cur_w)}。",
+                    "cost": "当前未触发调仓窗口或偏离仍在死区内，免产生换手成本。",
+                    "gap": f"当前处于{decision_zh}，待月末调仓窗口且偏离超死区后再行调整。",
+                }
+            )
+
+    # 6. 下一交易日关注 (must always have >= 1 item)
+    next_label = _ymd(expected_next) or "下一交易日"
+    conditions: List[str] = [
+        f"{next_label}：监控场内买入标的溢价率（超过 +2.5% 自动阻断）与基金参考净值更新时效（滞后超 3 个交易日禁买）。",
+    ]
+    if legs:
+        conditions.append(
+            f"{next_label}：共 {len(legs)} 笔调仓计划待跟踪；买入单严守参考收盘 +2% 限追价，资金依赖卖出项需先卖后买。"
+        )
+    if cadence.get("has_legacy_holdings"):
+        conditions.append(
+            f"{next_label}：继续跟踪非策略存量持仓清退进度，当日锁仓份额解禁后将自动纳入下一交易日卖出计划。"
+        )
+    if not account.get("account_verified") or broker_blocked:
+        conditions.append(
+            f"{next_label}：补齐最新券商交割流水与账本核对声明，解除执行限制。"
+        )
+
+    # 7. 数据说明与参考来源
+    notes: List[str] = [
+        "本报告由国内多资产分层风险平价策略引擎与固定账户账本状态机生成，行情来自本地只读收盘缓存。",
+        f"样本口径说明：{_S5_PROVENANCE_ZH}。",
+    ]
+    adm_reason = str(strategy.get("admission_reason") or "").strip()
+    if adm_reason:
+        notes.append(f"准入说明：{s5_clean_text(adm_reason)}。")
+    for w in (bundle.get("warnings") or [])[:4]:
+        cleaned_w = s5_clean_text(w)
+        if cleaned_w:
+            notes.append(f"提示：{cleaned_w}")
+    for r in (bundle.get("reasons") or [])[:4]:
+        cleaned_r = s5_clean_text(r)
+        if cleaned_r:
+            notes.append(f"诊断说明：{cleaned_r}")
+
+    result = {
+        "title": f"A 股多资产风险平价策略日报｜{_ymd(as_of)}收盘",
+        "subtitle": f"生成于 {generated_at}（北京时间）｜市场数据截至交易日 {_iso(as_of)}{ver_subtitle}",
+        "account_status": account_status,
+        "cockpit_pillars": cockpit_pillars,
+        "sections": {
+            "今日判断": {
+                "conclusion": conclusion,
+                "reasons": reasons[:3],
+                "max_risk": max_risk,
+                "change_condition": change_condition,
+                "execution_note": execution_note,
+            },
+            "账户与风险": {
+                "metrics": metrics,
+                "narrative": narrative,
+            },
+            "三项主要证据": {"items": items},
+            "持仓判断": {"holdings": holdings_rows},
+            "是否存在更好的选择": {
+                "options": options,
+                "common_note": f"单资产目标权重上限 {cap_txt}，组合偏离死区 {deadband_txt}，单笔最小交易额 {min_leg_txt} 元，买单防追高上限 +2%。",
+            },
+            "下一交易日关注": {"conditions": conditions},
+            "数据说明与参考来源": {"notes": notes, "sources": []},
+        },
+    }
+    return _s5_clean_tree(result)
+
+
 def build_sections(bundle: Dict[str, Any], *, generated_at: str = "") -> Dict[str, Any]:
     """Bundle payload -> the sections object feishu_render/render_xml consumes."""
+    if bundle.get("schema") == "s5-dom-hrp-report/1.0":
+        return _build_s5_sections(bundle, generated_at=generated_at)
     cockpit = _get(bundle, "portfolio", "v3_cockpit")
     if isinstance(cockpit, dict) and cockpit.get("schema") == "v3-offensive-cockpit/1.0":
         return _build_v3_cockpit_sections(bundle, cockpit, generated_at=generated_at)

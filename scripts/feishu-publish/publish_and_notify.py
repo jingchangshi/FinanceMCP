@@ -62,7 +62,7 @@ def run_publish_and_notify(
     root = root.resolve()
     raw = load_json(bundle_path.resolve())
     payload = raw.get("payload") if isinstance(raw.get("payload"), dict) else raw
-    trade_date = normalize_trade_date(payload.get("as_of_trade_date"))
+    trade_date = normalize_trade_date(payload.get("as_of_trade_date") or payload.get("as_of"))
     if not trade_date:
         raise ValueError("bundle is missing as_of_trade_date")
 

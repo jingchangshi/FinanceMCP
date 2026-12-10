@@ -377,6 +377,46 @@ class TestFeishuNotify(unittest.TestCase):
         self.assertNotIn("159558 换马进度", md)
         self.assertIn("v3.3.1", md)
 
+    def test_s5_notification_and_publish_and_notify_dry_run(self):
+        from test_sections_producer import TestS5ReportSections
+
+        pub_entry = {
+            "trade_date": "20261210",
+            "document_id": "doc-s5-1",
+            "document_url": "https://my.feishu.cn/docx/doc-s5-1",
+        }
+        for mode, empty in (("REBALANCE", False), ("HOLD_OFF_CADENCE", False), ("FAIL_CLOSED", True)):
+            with self.subTest(mode=mode, empty=empty):
+                report = TestS5ReportSections._s5_report(mode=mode, empty_holdings=empty)
+                md, digest = build_notification_markdown(report, pub_entry, data_delayed=(mode == "FAIL_CLOSED"))
+                self.assertEqual(len(digest), 64)
+                vis = _URL_RE.sub("", md)
+                self.assertEqual(check_forbidden(vis), [])
+                self.assertEqual(check_internal_tokens(vis), [])
+                self.assertIn("https://my.feishu.cn/docx/doc-s5-1", md)
+                if mode == "REBALANCE":
+                    self.assertIn("159558.SZ（半导体设备ETF）", md)
+                    self.assertIn("518880.SH（黄金ETF）", md)
+                    self.assertIn("已批准实盘执行", md)
+                elif mode == "HOLD_OFF_CADENCE":
+                    self.assertIn("本日无调仓委托", md)
+                else:
+                    self.assertIn("安全熔断闭锁", md)
+                    self.assertIn("数据延迟提示", md)
+
+        bundle_path = self.root / "s5-20261210.json"
+        bundle_path.write_text(json.dumps(TestS5ReportSections._s5_report(mode="REBALANCE", empty_holdings=False)), encoding="utf-8")
+        receipt = run_publish_and_notify(
+            root=self.root,
+            bundle_path=bundle_path,
+            config=_base_config(),
+            generated_at="19:30",
+            dry_run=True,
+        )
+        self.assertEqual(receipt["status"], "dry_run")
+        self.assertEqual(receipt["trade_date"], "20261210")
+        self.assertEqual(receipt["notify"]["status"], "dry_run")
+
 
 if __name__ == "__main__":
     unittest.main()

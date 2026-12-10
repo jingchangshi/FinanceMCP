@@ -1,12 +1,14 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { S5_DOM_HRP_CONTENT_HASH } from '../contracts/s5DomHrpRelease.js';
 import { ashareDbPath, getAshareDb } from '../ashare/db.js';
+import { S5_DOM_HRP_RISK_CODES } from '../ashare/etfDeclarations.js';
 import { previousTradeDay } from '../ashare/ingest.js';
 import { rightSideInflectionWatchHintZh } from '../ashare/marketRegime.js';
 import { fetchTencentQuotes, type TencentQuoteRow } from '../ashare/providers/tencentClient.js';
 import { isExchangeFundCode, parseTsCode, roundTo } from '../ashare/providers/types.js';
-import { accountSummary } from './account.js';
+import { accountSummary, valueCents } from './account.js';
 import { resolveAccountId, resolveAccountSnapshot, resolveAccountState } from './accounts.js';
 import {
   briefNeedsRiskEvidenceRefresh,
@@ -32,12 +34,18 @@ import {
   lifelineNavCents as computeLifelineNavCents,
   resolveGradualDrawdownStage,
 } from './riskValuation.js';
+import { buildS5DomHrpReport, type S5DomHrpReport } from './s5DomHrpEngine.js';
+import { loadS5DomHrpPolicy } from './s5Policy.js';
 import { readRiskAnchor, resolveIntradayHwm } from './strategyRouter.js';
 import { buildInstrumentTechnicalContext } from './technicalContext.js';
 import { loadApprovedV3Policy, resolveV3RiskBasisPolicy, type ApprovedV3Policy } from './v3Policy.js';
 
 export const MIDDAY_CHECK_SCHEMA = 'ashare-intraday-midday-check/1.0';
+export const S5_MIDDAY_CHECK_SCHEMA = 'ashare-s5-intraday-midday-check/1.0';
+export const S5_MIDDAY_STRATEGY_ID = 'S5_DOM_HRP_CAP35_CASH';
 export const MIDDAY_CHECK_TOOL = 'ashare_intraday_midday_check';
+
+export type MiddayCheckStrategy = 'auto' | 's5' | 'v3';
 
 export type SessionPhase =
   | 'CLOSED_HOLIDAY'
@@ -59,6 +67,8 @@ export interface MiddayCheckOptions {
   fetchQuotes?: (codes: readonly string[]) => Promise<Map<string, TencentQuoteRow>>;
   /** 调用方已加载的策略（与日报共用同一次加载）；缺省按实际账户/交易日自行加载。 */
   policy?: ApprovedV3Policy;
+  /** 策略路由：auto（默认，按 ASHARE_PRIMARY_STRATEGY 路由）、s5 或 v3。 */
+  strategy?: MiddayCheckStrategy;
 }
 
 interface EodRefMetrics {
@@ -236,6 +246,436 @@ function pctDiff(current: number | null, ref: number | null): number | null {
   return roundTo(((current - ref) / ref) * 100, 2);
 }
 
+function buildMarketAnchors(
+  marketDb: DatabaseSync | null,
+  dateYmd: string,
+  quoteMap: ReadonlyMap<string, LiveQuote>,
+  volFraction: number | null,
+) {
+  return ANCHOR_DEFS.map(def => {
+    const q = quoteMap.get(def.ts_code);
+    const eod = readEodRefMetrics(marketDb, def.ts_code, dateYmd, true);
+    const livePrice = q?.close ?? null;
+    const estPaceRatio = q?.amount != null && eod.avg_amount_20d_qian && eod.avg_amount_20d_qian > 0 && volFraction
+      ? roundTo((q.amount / volFraction) / eod.avg_amount_20d_qian, 2)
+      : null;
+    return {
+      ts_code: def.ts_code,
+      name: q?.name || def.name,
+      role: def.role,
+      quote_date: q?.trade_date ?? null,
+      quote_time: q?.quote_time ?? null,
+      live_price: livePrice,
+      open: q?.open ?? null,
+      high: q?.high ?? null,
+      low: q?.low ?? null,
+      pre_close: q?.pre_close ?? eod.last_close_cny,
+      pct_chg: q?.pct_chg ?? pctDiff(livePrice, q?.pre_close ?? eod.last_close_cny),
+      amount_yi: q?.amount != null ? roundTo(q.amount / 100000, 2) : null,
+      ma20: eod.ma20_cny,
+      ma60: eod.ma60_cny,
+      dist_to_ma20_pct: pctDiff(livePrice, eod.ma20_cny),
+      dist_to_ma60_pct: pctDiff(livePrice, eod.ma60_cny),
+      midday_volume_pace_ratio: estPaceRatio,
+    };
+  });
+}
+
+function resolveMiddayStrategy(opts: MiddayCheckOptions): 's5' | 'v3' {
+  if (opts.strategy === 'v3') return 'v3';
+  if (opts.strategy === 's5') return 's5';
+  if (opts.policy) return 'v3';
+  return (process.env.ASHARE_PRIMARY_STRATEGY ?? '').trim().toLowerCase() === 's5' ? 's5' : 'v3';
+}
+
+function readPriorS5Brief(
+  previousOpenDate: string | null,
+  tradeDate: string,
+  accountId: string,
+  dirOverride?: string,
+): S5DomHrpReport | null {
+  if (previousOpenDate === null || !/^\d{8}$/.test(previousOpenDate) || previousOpenDate >= tradeDate) return null;
+  const briefPath = join(dirOverride ?? dailyBriefDir(), `s5-${previousOpenDate}.json`);
+  try {
+    if (!existsSync(briefPath)) return null;
+    const parsed = JSON.parse(readFileSync(briefPath, 'utf8')) as Record<string, any>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (parsed.schema !== 's5-dom-hrp-report/1.0') return null;
+    if (parsed.as_of !== previousOpenDate || parsed.account_id !== accountId) return null;
+    if (parsed.expected_next_trade_date != null && parsed.expected_next_trade_date !== tradeDate) return null;
+    if (parsed.strategy?.content_hash && parsed.strategy.content_hash !== S5_DOM_HRP_CONTENT_HASH) return null;
+    return parsed as S5DomHrpReport;
+  } catch {
+    return null;
+  }
+}
+
+export async function buildS5IntradayMiddayCheck(opts: MiddayCheckOptions): Promise<Record<string, any>> {
+  const clock = shanghaiClock(opts.nowMs ?? Date.now());
+  const sessionPhase = classifySessionPhase(clock.hhmm);
+  const cal = readTradeDayStatus(opts.marketDb, clock.date_ymd);
+
+  if (cal.isOpen === false) {
+    return {
+      schema: S5_MIDDAY_CHECK_SCHEMA,
+      strategy_id: S5_MIDDAY_STRATEGY_ID,
+      as_of_date: clock.date_ymd,
+      prior_signal_date: null,
+      session_phase: 'CLOSED_HOLIDAY' as SessionPhase,
+      status: 'NON_TRADING_DAY',
+      read_only: true,
+      shanghai_date: clock.date_ymd,
+      shanghai_time: clock.iso_shanghai,
+      is_trade_day: false,
+      next_trade_day: cal.nextTradeDay,
+      can_execute: false,
+      warnings: [],
+      message_zh: `今日（${clock.date_ymd}）为 A 股非交易日，不产生盘中/下午操作，下一交易日为 ${cal.nextTradeDay ?? '未知'}。`,
+    };
+  }
+
+  if (sessionPhase === 'POST_CLOSE') {
+    const nextTradeDay = cal.isOpen === true && opts.marketDb
+      ? ((opts.marketDb.prepare('SELECT MIN(cal_date) AS d FROM trade_cal WHERE cal_date > ? AND is_open = 1').get(clock.date_ymd) as { d?: string } | undefined)?.d ?? null)
+      : cal.nextTradeDay;
+    return {
+      schema: S5_MIDDAY_CHECK_SCHEMA,
+      strategy_id: S5_MIDDAY_STRATEGY_ID,
+      as_of_date: clock.date_ymd,
+      prior_signal_date: cal.isOpen === true && opts.marketDb ? (previousTradeDay(opts.marketDb, clock.date_ymd) ?? null) : null,
+      session_phase: 'POST_CLOSE' as SessionPhase,
+      status: 'POST_CLOSE',
+      read_only: true,
+      shanghai_date: clock.date_ymd,
+      shanghai_time: clock.iso_shanghai,
+      is_trade_day: cal.isOpen,
+      next_trade_day: nextTradeDay,
+      can_execute: false,
+      planned_legs_check: [],
+      warnings: [],
+      message_zh: `今日（${clock.date_ymd}）A 股已收盘（${clock.time_hms} >= 15:01），盘中执行核对窗口已关闭，请等待盘后数据落库后运行盘后 S5 报告。`,
+    };
+  }
+
+  const account = resolveAccountId(opts.portfolioDb, opts.accountId);
+  const resolved = resolveAccountSnapshot(opts.portfolioDb, account.account_id);
+  const state = resolveAccountState(opts.portfolioDb, account.account_id, clock.date_ymd, resolved.snapshot_id);
+  const summary = accountSummary(state.snapshot);
+  const liveS5Policy = loadS5DomHrpPolicy({ accountId: account.account_id, asOf: clock.date_ymd });
+
+  const previousOpenDate = cal.isOpen === true && opts.marketDb
+    ? (previousTradeDay(opts.marketDb, clock.date_ymd) ?? null)
+    : null;
+
+  let s5Report = readPriorS5Brief(previousOpenDate, clock.date_ymd, account.account_id, opts.briefDir);
+  let briefSource: 'cached' | 'recomputed' | 'not_ready' = s5Report ? 'cached' : 'not_ready';
+  if (!s5Report && opts.marketDb && previousOpenDate) {
+    s5Report = buildS5DomHrpReport({
+      portfolioDb: opts.portfolioDb,
+      ashareDb: opts.marketDb,
+      accountId: account.account_id,
+      asOf: previousOpenDate,
+    });
+    briefSource = 'recomputed';
+  }
+
+  const heldPositions = state.snapshot.positions.filter(p => p.quantity > 0);
+  const extraCodes = sanitizeExtraCodes(opts.extraCodes);
+  const anchorCodes = ANCHOR_DEFS.map(a => a.ts_code);
+  const plannedLegs = s5Report?.legs ?? [];
+  const plannedLegCodes = plannedLegs.map(l => l.ts_code);
+
+  const codeSet = new Set<string>(anchorCodes);
+  for (const pos of heldPositions) {
+    if (VALID_TS_CODE.test(pos.ts_code)) codeSet.add(pos.ts_code);
+  }
+  for (const code of plannedLegCodes) {
+    if (VALID_TS_CODE.test(code)) codeSet.add(code);
+  }
+  for (const code of extraCodes) codeSet.add(code);
+
+  let fetchedQuotes: Map<string, TencentQuoteRow>;
+  try {
+    fetchedQuotes = await (opts.fetchQuotes ?? fetchTencentQuotes)([...codeSet]);
+  } catch (err: any) {
+    return {
+      schema: S5_MIDDAY_CHECK_SCHEMA,
+      strategy_id: S5_MIDDAY_STRATEGY_ID,
+      as_of_date: clock.date_ymd,
+      prior_signal_date: previousOpenDate,
+      session_phase: sessionPhase,
+      status: 'QUOTE_UNAVAILABLE',
+      read_only: true,
+      shanghai_date: clock.date_ymd,
+      shanghai_time: clock.iso_shanghai,
+      is_trade_day: cal.isOpen,
+      account_id: account.account_id,
+      admission_status: liveS5Policy.admissionStatus,
+      can_execute: false,
+      rebalance_decision: s5Report?.cadence.rebalance_decision ?? 'FAIL_CLOSED',
+      brief_source: briefSource,
+      warnings: ['quote_fetch_failed'],
+      error: String(err?.message ?? err),
+      message_zh: '实时行情拉取失败，未伪造盘中价格，请稍后重试。',
+    };
+  }
+
+  const quoteMap = new Map<string, LiveQuote>();
+  for (const code of codeSet) {
+    const q = fetchedQuotes.get(code);
+    if (validLiveQuote(q, code, clock.date_ymd)) quoteMap.set(code, q);
+  }
+
+  const quoteFreshForToday = quoteMap.size > 0;
+  const heldQuoteCoverage = quoteCoverage(heldPositions.map(pos => pos.ts_code), quoteMap);
+  const anchorQuoteCoverage = quoteCoverage(anchorCodes, quoteMap);
+  const plannedQuoteCoverage = quoteCoverage(plannedLegCodes, quoteMap);
+  const heldQuotesComplete = heldQuoteCoverage.missing_codes.length === 0;
+  const anchorQuotesComplete = anchorQuoteCoverage.missing_codes.length === 0;
+  const volFraction = expectedIntradayVolumeFraction(sessionPhase, clock.minute_of_day);
+
+  const marketAnchors = buildMarketAnchors(opts.marketDb, clock.date_ymd, quoteMap, volFraction);
+
+  const cashCents = summary.totals.cash_cents;
+  const wealthCents = summary.totals.wealth_cents;
+  const holdingValuation = heldPositions.map(pos => {
+    const q = quoteMap.get(pos.ts_code);
+    const livePrice = q?.close ?? null;
+    const priceMilli = livePrice !== null ? Math.round(livePrice * 1000) : null;
+    const mvCents = priceMilli !== null ? valueCents(pos.quantity, priceMilli) : null;
+    return { pos, q, livePrice, mvCents };
+  });
+  const liveSecuritiesMvCents = holdingValuation.reduce<number | null>(
+    (total, { mvCents }) => total === null || mvCents === null ? null : total + mvCents,
+    0,
+  );
+  const liveNavCents = liveSecuritiesMvCents === null ? null : liveSecuritiesMvCents + cashCents + wealthCents;
+  const liveWeights: Record<string, number> | null = liveNavCents !== null && liveNavCents > 0
+    ? (() => {
+        const weights: Record<string, number> = {};
+        for (const { pos, mvCents } of holdingValuation) {
+          if (mvCents !== null) weights[pos.ts_code] = roundTo(mvCents / liveNavCents, 4);
+        }
+        if (liveS5Policy.defensiveReservoirMode === 'CASH_EQUIVALENT') {
+          weights['CASH_EQUIVALENT'] = roundTo((cashCents + wealthCents) / liveNavCents, 4);
+        }
+        return weights;
+      })()
+    : null;
+
+  const admissionBlocked = liveS5Policy.admissionStatus !== 'APPROVED_LIVE';
+  const brokerBlocked = s5Report?.broker_blocked === true;
+  const buyGuard = buyExecutionGuard({
+    max_ref_gap_pct: roundTo(liveS5Policy.buyChaseGuardBps / 100, 2),
+    max_etf_premium_pct: roundTo(liveS5Policy.etfPremiumGuardBps / 100, 2),
+    max_nav_lag_trade_days: liveS5Policy.etfNavMaxLagTradeDays,
+  });
+
+  const plannedLegsCheck = plannedLegs.map(leg => {
+    const q = quoteMap.get(leg.ts_code);
+    const livePrice = q?.close ?? null;
+    const priceMilli = livePrice !== null ? Math.round(livePrice * 1000) : null;
+    const liveGrossCents = priceMilli !== null ? valueCents(leg.shares, priceMilli) : null;
+    const pctChg = q?.pct_chg ?? pctDiff(livePrice, q?.pre_close ?? leg.ref_price_cny);
+    const gapFromRefPct = pctDiff(livePrice, leg.ref_price_cny);
+
+    if (leg.side === 'SELL') {
+      const verdict: 'SELL_READY' | 'QUOTE_MISSING' | 'BLOCKED_NOT_ADMITTED' = !q
+        ? 'QUOTE_MISSING'
+        : admissionBlocked || brokerBlocked
+          ? 'BLOCKED_NOT_ADMITTED'
+          : 'SELL_READY';
+      return {
+        action: leg.action,
+        side: leg.side,
+        ts_code: leg.ts_code,
+        name: q?.name || leg.ts_code,
+        shares: leg.shares,
+        lots: leg.lots,
+        ref_price_cny: leg.ref_price_cny,
+        live_price_cny: livePrice,
+        pct_chg: pctChg,
+        gap_from_ref_pct: gapFromRefPct,
+        ref_gross_cents: leg.gross_cents,
+        live_gross_cents: liveGrossCents,
+        funding_status: leg.funding_status,
+        verdict,
+      };
+    }
+
+    const nav = readLatestFundNav(opts.marketDb, leg.ts_code, clock.date_ymd);
+    const buyEval = evaluateBuyExecutionGuard({
+      livePriceCny: livePrice,
+      refPriceCny: leg.ref_price_cny,
+      isEtf: true,
+      nav: nav ? { unit_nav: nav.unit_nav, lag_trade_days: nav.lag_trade_days } : null,
+      guard: buyGuard,
+    });
+    const verdict = buyEval.status === 'QUOTE_MISSING'
+      ? 'QUOTE_MISSING'
+      : admissionBlocked || brokerBlocked
+        ? 'BLOCKED_NOT_ADMITTED'
+        : buyEval.status;
+
+    return {
+      action: leg.action,
+      side: leg.side,
+      ts_code: leg.ts_code,
+      name: q?.name || leg.ts_code,
+      shares: leg.shares,
+      lots: leg.lots,
+      ref_price_cny: leg.ref_price_cny,
+      max_buy_price_cny: leg.max_buy_price_cny,
+      live_price_cny: livePrice,
+      pct_chg: pctChg,
+      gap_from_ref_pct: buyEval.gap_from_ref_pct,
+      ref_gross_cents: leg.gross_cents,
+      live_gross_cents: liveGrossCents,
+      unit_nav: nav?.unit_nav ?? null,
+      nav_date: nav?.nav_date ?? null,
+      nav_lag_trade_days: buyEval.nav_lag_trade_days,
+      live_premium_pct: buyEval.live_premium_pct,
+      premium_blocked: buyEval.premium_blocked,
+      funding_status: leg.funding_status,
+      guard_status: buyEval.status,
+      verdict,
+    };
+  });
+
+  const s5RiskSet = new Set<string>(S5_DOM_HRP_RISK_CODES);
+  const s5HoldingByCode = new Map((s5Report?.holdings ?? []).map(h => [h.ts_code, h]));
+  const holdingsLive = holdingValuation.map(({ pos, q, livePrice, mvCents }) => {
+    const s5Pos = s5HoldingByCode.get(pos.ts_code);
+    const nav = isEtfOrFundCode(pos.ts_code) ? readLatestFundNav(opts.marketDb, pos.ts_code, clock.date_ymd) : null;
+    const isS5Risk = s5RiskSet.has(pos.ts_code);
+    const isDefTreasury = liveS5Policy.defensiveReservoirMode === 'TREASURY_ETF'
+      && pos.ts_code === liveS5Policy.defensiveTreasuryEtf;
+    return {
+      ts_code: pos.ts_code,
+      name: q?.name || pos.name,
+      quantity: pos.quantity,
+      sellable_quantity: s5Pos?.sellable_quantity ?? pos.quantity,
+      live_price_cny: livePrice,
+      pct_chg: q?.pct_chg ?? pctDiff(livePrice, q?.pre_close ?? null),
+      live_market_value_cents: mvCents,
+      live_weight: liveNavCents !== null && liveNavCents > 0 && mvCents !== null
+        ? roundTo(mvCents / liveNavCents, 4)
+        : null,
+      target_weight: s5Report?.allocation.target_weights[pos.ts_code] ?? 0,
+      role: isS5Risk ? 'S5_RISK' : isDefTreasury ? 'DEFENSIVE_TREASURY' : 'LEGACY',
+      unit_nav: nav?.unit_nav ?? null,
+      nav_date: nav?.nav_date ?? null,
+      live_premium_pct: nav ? pctDiff(livePrice, nav.unit_nav) : null,
+    };
+  });
+
+  const status: 'OK' | 'DEGRADED' | 'QUOTE_UNAVAILABLE' | 'NOT_READY' = !quoteFreshForToday
+    ? 'QUOTE_UNAVAILABLE'
+    : !s5Report || s5Report.status === 'NOT_READY'
+      ? 'NOT_READY'
+      : !heldQuotesComplete || !anchorQuotesComplete || plannedQuoteCoverage.missing_codes.length > 0
+          || cal.isOpen !== true || s5Report.status === 'DEGRADED'
+        ? 'DEGRADED'
+        : 'OK';
+
+  const rebalanceDecision = s5Report?.cadence.rebalance_decision ?? 'FAIL_CLOSED';
+  const canExecute = status === 'OK' && liveS5Policy.admissionStatus === 'APPROVED_LIVE' && !brokerBlocked;
+
+  const warnings: string[] = [];
+  if (s5Report) {
+    warnings.push(...s5Report.warnings);
+    for (const r of s5Report.reasons) warnings.push(`s5_report:${r}`);
+  } else {
+    warnings.push('prior_s5_report_unavailable');
+  }
+  if (admissionBlocked) {
+    warnings.push(`admission_shadow_only:${liveS5Policy.admissionReason}`);
+  }
+  if (brokerBlocked) {
+    for (const b of s5Report?.broker_blockers ?? []) warnings.push(`broker_blocked:${b.code}`);
+  }
+  if (cal.isOpen !== true) {
+    warnings.push(`trade_cal_unconfirmed:${clock.date_ymd}`);
+  }
+  if (!heldQuotesComplete) {
+    warnings.push(`missing_held_quotes:${heldQuoteCoverage.missing_codes.join(',')}`);
+  }
+  if (!anchorQuotesComplete) {
+    warnings.push(`missing_anchor_quotes:${anchorQuoteCoverage.missing_codes.join(',')}`);
+  }
+  if (plannedQuoteCoverage.missing_codes.length > 0) {
+    warnings.push(`missing_planned_leg_quotes:${plannedQuoteCoverage.missing_codes.join(',')}`);
+  }
+  for (const leg of plannedLegsCheck) {
+    if (leg.side === 'BUY' && leg.guard_status === 'SKIP_CHASE_ABOVE_2PCT') {
+      warnings.push(`buy_chase_blocked:${leg.ts_code}:gap=${leg.gap_from_ref_pct}%`);
+    } else if (leg.side === 'BUY' && leg.guard_status === 'BLOCKED_ETF_PREMIUM_OR_STALE_NAV') {
+      warnings.push(`buy_nav_premium_blocked:${leg.ts_code}:premium=${leg.live_premium_pct ?? 'N/A'}%,lag=${leg.nav_lag_trade_days ?? 'N/A'}d`);
+    } else if (leg.side === 'BUY' && leg.funding_status === 'FUNDING_DEPENDENT_ON_SELLS') {
+      warnings.push(`buy_funding_dependent_on_sells:${leg.ts_code}`);
+    }
+  }
+
+  let summaryVerdict: string;
+  if (status === 'QUOTE_UNAVAILABLE' || status === 'NOT_READY') {
+    summaryVerdict = `${status}: 无法完成 S5 盘中估值与调仓核对（brief=${briefSource}）`;
+  } else if (admissionBlocked) {
+    summaryVerdict = `SHADOW_ONLY: 实盘准入未批准（${liveS5Policy.admissionReason}），仅盘中跟踪，不可执行`;
+  } else if (brokerBlocked) {
+    summaryVerdict = `BLOCKED_BY_ACCOUNT: 账户证据或状态阻断，不可执行`;
+  } else if (status === 'DEGRADED') {
+    summaryVerdict = `DEGRADED: 盘中报价或信号不完整，暂不可执行`;
+  } else if (rebalanceDecision !== 'REBALANCE' || plannedLegsCheck.length === 0) {
+    summaryVerdict = `${rebalanceDecision}: 今日无 S5 调仓委托腿`;
+  } else {
+    const blockedCount = plannedLegsCheck.filter(l =>
+      l.verdict === 'SKIP_CHASE_ABOVE_2PCT'
+      || l.verdict === 'BLOCKED_ETF_PREMIUM_OR_STALE_NAV'
+      || l.verdict === 'QUOTE_MISSING'
+      || l.verdict === 'BLOCKED_NOT_ADMITTED',
+    ).length;
+    summaryVerdict = blockedCount > 0
+      ? `REBALANCE_WITH_GUARDS: ${plannedLegsCheck.length - blockedCount}/${plannedLegsCheck.length} 腿通过盘中风控，${blockedCount} 腿触发护栏拦截`
+      : `EXECUTABLE: ${plannedLegsCheck.length} 腿均通过 S5 盘中护栏核对`;
+  }
+
+  return {
+    schema: S5_MIDDAY_CHECK_SCHEMA,
+    strategy_id: S5_MIDDAY_STRATEGY_ID,
+    read_only: true,
+    account_id: account.account_id,
+    as_of_date: clock.date_ymd,
+    shanghai_date: clock.date_ymd,
+    shanghai_time: clock.iso_shanghai,
+    is_trade_day: cal.isOpen,
+    prior_signal_date: previousOpenDate,
+    session_phase: sessionPhase,
+    status,
+    admission_status: liveS5Policy.admissionStatus,
+    admission_reason: liveS5Policy.admissionReason,
+    can_execute: canExecute,
+    rebalance_decision: rebalanceDecision,
+    brief_source: briefSource,
+    market_anchors: marketAnchors,
+    live_account: {
+      live_nav_cents: liveNavCents,
+      live_securities_mv_cents: liveSecuritiesMvCents,
+      live_cash_cents: cashCents,
+      live_wealth_cents: wealthCents,
+      live_weights: liveWeights,
+    },
+    quote_coverage: {
+      holdings: heldQuoteCoverage,
+      market_anchors: anchorQuoteCoverage,
+      planned_legs: plannedQuoteCoverage,
+    },
+    planned_legs_check: plannedLegsCheck,
+    holdings_live: holdingsLive,
+    summary_verdict: summaryVerdict,
+    warnings,
+  };
+}
+
 /**
  * 生成纯只读盘中/午间执行与风控核对报告：
  * - 非交易日立即返回休市状态且不抓实时行情；
@@ -243,6 +683,9 @@ function pctDiff(current: number | null, ref: number | null): number | null {
  * - 严禁写入任何数据库表或产生前瞻记录。
  */
 export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promise<Record<string, any>> {
+  if (resolveMiddayStrategy(opts) === 's5') {
+    return buildS5IntradayMiddayCheck(opts);
+  }
   const clock = shanghaiClock(opts.nowMs ?? Date.now());
   const sessionPhase = classifySessionPhase(clock.hhmm);
   const cal = readTradeDayStatus(opts.marketDb, clock.date_ymd);
@@ -396,33 +839,7 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
   const volFraction = expectedIntradayVolumeFraction(sessionPhase, clock.minute_of_day);
 
   // 1. 大盘双锚盘中温度
-  const marketAnchors = ANCHOR_DEFS.map(def => {
-    const q = quoteMap.get(def.ts_code);
-    const eod = readEodRefMetrics(opts.marketDb, def.ts_code, clock.date_ymd, true);
-    const livePrice = q?.close ?? null;
-    const estPaceRatio = q?.amount != null && eod.avg_amount_20d_qian && eod.avg_amount_20d_qian > 0 && volFraction
-      ? roundTo((q.amount / volFraction) / eod.avg_amount_20d_qian, 2)
-      : null;
-    return {
-      ts_code: def.ts_code,
-      name: q?.name || def.name,
-      role: def.role,
-      quote_date: q?.trade_date ?? null,
-      quote_time: q?.quote_time ?? null,
-      live_price: livePrice,
-      open: q?.open ?? null,
-      high: q?.high ?? null,
-      low: q?.low ?? null,
-      pre_close: q?.pre_close ?? eod.last_close_cny,
-      pct_chg: q?.pct_chg ?? pctDiff(livePrice, q?.pre_close ?? eod.last_close_cny),
-      amount_yi: q?.amount != null ? roundTo(q.amount / 100000, 2) : null,
-      ma20: eod.ma20_cny,
-      ma60: eod.ma60_cny,
-      dist_to_ma20_pct: pctDiff(livePrice, eod.ma20_cny),
-      dist_to_ma60_pct: pctDiff(livePrice, eod.ma60_cny),
-      midday_volume_pace_ratio: estPaceRatio,
-    };
-  });
+  const marketAnchors = buildMarketAnchors(opts.marketDb, clock.date_ymd, quoteMap, volFraction);
   const hs300Pct = marketAnchors[0]?.pct_chg ?? null;
   const csi500Pct = marketAnchors[1]?.pct_chg ?? null;
   const chinextPct = marketAnchors[2]?.pct_chg ?? null;
@@ -1194,11 +1611,18 @@ export async function runMiddayCheckTool(args: Record<string, any> = {}): Promis
     const extraCodes = Array.isArray(args?.extra_codes)
       ? args.extra_codes.map(String)
       : args?.extra_codes ? String(args.extra_codes).split(',').map(s => s.trim()).filter(Boolean) : undefined;
+    const rawStrategy = args?.strategy !== undefined && args?.strategy !== null && args?.strategy !== ''
+      ? String(args.strategy).trim().toLowerCase()
+      : undefined;
+    if (rawStrategy !== undefined && rawStrategy !== 'auto' && rawStrategy !== 's5' && rawStrategy !== 'v3') {
+      throw new Error('strategy 需要 auto、s5 或 v3');
+    }
     const body = await buildIntradayMiddayCheck({
       portfolioDb,
       marketDb,
       accountId: args?.account_id ? String(args.account_id) : undefined,
       extraCodes,
+      strategy: rawStrategy as MiddayCheckStrategy | undefined,
     });
     return { content: [{ type: 'text', text: JSON.stringify(body, null, 2) }] };
   } finally {

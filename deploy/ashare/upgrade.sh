@@ -135,6 +135,16 @@ for spec in "$PRIVATE_DIR/portfolio.sqlite:portfolio" "$PRIVATE_DIR/oauth.sqlite
   rm "$restore_check"
   printf '%s_backup=%s\n' "$label" "$target" >> "$BACKUP_DIR/rollback-$STAMP.env"
 done
+if [ -f "$PRIVATE_DIR/strategy-admission.sqlite" ]; then
+  target="$BACKUP_DIR/admission.$STAMP.sqlite"
+  sqlite3 "$PRIVATE_DIR/strategy-admission.sqlite" ".backup '$target'"
+  [ "$(sqlite3 "$target" 'PRAGMA integrity_check;')" = "ok" ] || { echo "admission backup invalid" >&2; exit 4; }
+  restore_check="$BACKUP_DIR/admission.restore-check.$STAMP.sqlite"
+  sqlite3 "$restore_check" ".restore '$target'"
+  [ "$(sqlite3 "$restore_check" 'PRAGMA integrity_check;')" = "ok" ] || { echo "admission restore invalid" >&2; exit 4; }
+  rm "$restore_check"
+  printf 'admission_backup=%s\n' "$target" >> "$BACKUP_DIR/rollback-$STAMP.env"
+fi
 cp "$HERE/.env" "$BACKUP_DIR/private-config.$STAMP.env"
 chmod 600 "$BACKUP_DIR/private-config.$STAMP.env"
 config_files=("$HERE/docker-compose.yml")

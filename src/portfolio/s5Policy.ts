@@ -48,11 +48,13 @@ export interface S5DomHrpPolicy {
 }
 
 export function defaultS5AdmissionDbPath(): string {
-  return (
-    process.env.ASHARE_S5_ADMISSION_DB?.trim()
-    || process.env.ASHARE_STRATEGY_ADMISSION_DB_PATH?.trim()
-    || join(homedir(), '.local', 'share', 'ashare-private', 'strategy-admission.sqlite')
-  );
+  const explicitS5 = process.env.ASHARE_S5_ADMISSION_DB?.trim();
+  if (explicitS5) return explicitS5;
+  const explicitShared = process.env.ASHARE_STRATEGY_ADMISSION_DB_PATH?.trim();
+  if (explicitShared) return explicitShared;
+  const portfolioDb = process.env.ASHARE_PORTFOLIO_DB_PATH?.trim();
+  if (portfolioDb) return join(dirname(portfolioDb), 'strategy-admission.sqlite');
+  return join(homedir(), '.local', 'share', 'ashare-private', 'strategy-admission.sqlite');
 }
 
 function parseIntParam(params: Record<string, string>, key: string): number {
