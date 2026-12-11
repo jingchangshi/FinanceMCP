@@ -70,7 +70,8 @@
 【输出结构（自然中文）】
 
 一、盘中状态与综合结论
-- 说明当前北京时间、所处交易时段（如早盘交易中、午间休市、尾盘交易中等，自然中文表达）、前序信号基准日（prior_signal_date）与数据来源（缓存或即时重算）。
+- 说明当前北京时间、所处交易时段（如早盘交易中、午间休市、尾盘交易中等，自然中文表达）、前序信号基准日（prior_signal_date）与数据来源（缓存或即时重算，以及 `brief_stale_invalidated` 是否触发过陈旧缓存重算）。
+- 在展示或确认任何调仓委托腿为“与盘后计划同步”之前，必须先将盘中返回的 `strategy.content_hash`、`strategy.overlay_sha256`、`account_state_hash`、`transition_state_hash` 与 `prior_report_id` 同模式 A（`ashare_portfolio_s5_report`）对应字段交叉核验一致；若任一哈希或报告编号不一致（或 `prior_brief_account_state_hash` / `prior_brief_transition_state_hash` 与实时重算状态不符），必须优先以即时重算结果为准并明确提示重新运行模式 A，严禁将失配腿标为已同步。
 - 明确当前实盘准入态度、是否具备执行资格（can_execute）以及综合核对结论（注意：通过盘中核对不代表自动下单授权）。
 
 二、三指数锚点实时表现
@@ -81,7 +82,7 @@
 - 逐只列出当前持仓的现价、当日涨跌幅、实时权重与目标权重对比、资产角色（S5 风险 ETF / 防御国债 / 待清退旧持仓），以及最新参考基金净值与盘中实时折溢价率。
 
 四、逐腿核对结论与执行建议
-- 针对 planned_legs_check 中的每一条计划委托腿逐项核对（核验 `strategy.content_hash` 与 `account_state_hash` 一致性，并按当日已成交笔扣减 `executed_today_shares` 计算 `remaining_shares` 区分 `ALREADY_EXECUTED` / `PARTIAL_EXECUTED`）：
+- 针对 planned_legs_check 中的每一条计划委托腿逐项核对（再次确认 `strategy.content_hash`、`strategy.overlay_sha256`、`account_state_hash`、`transition_state_hash` 与 `prior_report_id` 均与模式 A `ashare_portfolio_s5_report` 一致，并按当日已成交笔扣减 `executed_today_shares` 计算 `remaining_shares` 区分 `ALREADY_EXECUTED` / `PARTIAL_EXECUTED`）：
   - 买入腿：列明代码、名称、计划手数/份数、当日已成/剩余可下单份数、昨收参考价、+2% 限追价上限、盘中现价、相对昨收高开/偏离幅度（是否触发 +2% 限追价拦截）、最新净值日期及滞后交易日数、同日口径实时折溢价率（是否触发溢价、净值滞后或 2 连收盘 `<= 100bps` 滞回解锁拦截）、资金来源状态（`CASH_READY` / `FUNDING_DEPENDENT_ON_REDEMPTION` / `FUNDING_DEPENDENT_ON_SELLS`）、建议执行窗口（`execution_window`）及本腿核对结论。
   - 卖出腿：列明代码、名称、计划手数/份数、当日已成/剩余可卖份数、严格 `T+1` 可卖余额校验、现价、当日涨跌幅、建议执行窗口及卖出就绪状态。
 - 综合执行建议：

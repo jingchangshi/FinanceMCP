@@ -4,10 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-import { openAshareDb, upsertRows } from '../build/ashare/db.js';
+import { openAshareDb, openResearchDb, upsertRows } from '../build/ashare/db.js';
 import { lastTradingDayOfMonth } from '../build/ashare/calendar.js';
 import { portfolioToolDefinitions } from '../build/ashare/definitions.js';
 import { S5_DOM_HRP_DEFENSIVE_CODES, S5_DOM_HRP_RISK_CODES } from '../build/ashare/etfDeclarations.js';
+import { S5_EXECUTION_OVERLAY_SHA256 } from '../build/contracts/s5ExecutionOverlay.js';
+import { S5_DOM_HRP_CONTENT_HASH } from '../build/contracts/s5DomHrpRelease.js';
 import { openPortfolioDb } from '../build/portfolio/db.js';
 import { importSnapshot } from '../build/portfolio/account.js';
 import { confirmRealAccount, initBaseline, recordEvent } from '../build/portfolio/ledger.js';
@@ -20,6 +22,7 @@ import {
 } from '../build/portfolio/middayCheck.js';
 import { buildS5DomHrpReport } from '../build/portfolio/s5DomHrpEngine.js';
 import { recordS5AdmissionAction } from '../build/portfolio/s5Policy.js';
+import { startS5Transition } from '../build/portfolio/s5TransitionGlide.js';
 import { weekdays } from './ashare-fixture.mjs';
 
 function quoteRow(over) {
@@ -448,6 +451,11 @@ test('S5 midday execution guards & admission: SHADOW_ONLY vs APPROVED_LIVE, +2.5
     validUntil: '2099-01-01T00:00:00.000Z',
     admissionDbPath,
   });
+  writeDailyBrief(join(briefDir, `s5-${prevDate}.json`), {
+    ...s5Report,
+    admission_status: 'APPROVED_LIVE',
+    can_present_as_executable: true,
+  });
 
   const liveRes = await buildIntradayMiddayCheck({
     portfolioDb,
@@ -706,4 +714,132 @@ test('P0-6 S5 midday: mandatory content_hash, account_state_hash mismatch recomp
   const freshT1Holding = fillRes.holdings_live.find(h => h.ts_code === '560390.SH');
   assert.equal(freshT1Holding?.quantity, 300);
   assert.equal(freshT1Holding?.sellable_quantity, 0, 'strict T+1 must never fall back to pos.quantity');
+});
+
+test('S5 midday invalidates stale brief on startS5Transition, overlay_sha256 mismatch, and admission flip', async t => {
+  const {
+    marketDb,
+    portfolioDb,
+    admissionDbPath,
+    briefDir,
+    days,
+    prevIdx,
+    prevDate,
+    todayDate,
+    closeOnPrev,
+  } = setupS5MiddayFixture(t);
+  const nowMs = shanghaiMs(todayDate, 11, 45);
+  const researchDir = mkdtempSync(join(tmpdir(), 'ashare-s5-midday-res-'));
+  t.after(() => rmSync(researchDir, { recursive: true, force: true }));
+  const researchDb = openResearchDb(join(researchDir, 'research.sqlite'), process.env.ASHARE_DB_PATH);
+  t.after(() => researchDb.close());
+
+  // 1) Pre-glide cached brief written before startS5Transition
+  const preGlideReport = buildS5DomHrpReport({
+    portfolioDb,
+    ashareDb: marketDb,
+    researchDb,
+    accountId: 'real-main',
+    asOf: prevDate,
+  });
+  writeDailyBrief(join(briefDir, `s5-${prevDate}.json`), preGlideReport);
+
+  // Start a 3-tranche glide due on prevDate
+  startS5Transition(researchDb, {
+    accountId: 'real-main',
+    tranches: 3,
+    dates: [prevDate, '20990105', '20990110'],
+    legacyPositions: [{ ts_code: '516080.SH', market_value_cents: 1_500_000 }],
+    note: 'midday stale transition test',
+  });
+
+  const livePostGlide = buildS5DomHrpReport({
+    portfolioDb,
+    ashareDb: marketDb,
+    researchDb,
+    accountId: 'real-main',
+    asOf: prevDate,
+  });
+  const quotes = buildQuotesForReport(livePostGlide, todayDate, closeOnPrev);
+
+  const afterGlideRes = await buildIntradayMiddayCheck({
+    portfolioDb,
+    marketDb,
+    researchDb,
+    accountId: 'real-main',
+    briefDir,
+    nowMs,
+    strategy: 's5',
+    fetchQuotes: async () => quotes,
+  });
+  assert.equal(afterGlideRes.brief_stale_invalidated, true);
+  assert.equal(afterGlideRes.brief_source, 'recomputed');
+  assert.equal(afterGlideRes.prior_report_id, livePostGlide.report_id);
+  assert.equal(afterGlideRes.strategy.content_hash, S5_DOM_HRP_CONTENT_HASH);
+  assert.equal(afterGlideRes.strategy.overlay_sha256, S5_EXECUTION_OVERLAY_SHA256);
+  assert.equal(afterGlideRes.account_state_hash, livePostGlide.account.account_state_hash);
+  assert.equal(afterGlideRes.transition_state_hash, livePostGlide.transition_state_hash);
+  assert.equal(afterGlideRes.planned_legs_check.length, livePostGlide.legs.length);
+  assert.deepEqual(
+    afterGlideRes.planned_legs_check.map(l => ({ ts_code: l.ts_code, side: l.side, shares: l.shares })),
+    livePostGlide.legs.map(l => ({ ts_code: l.ts_code, side: l.side, shares: l.shares })),
+  );
+
+  // 2) Cached brief with missing/mismatched overlay_sha256 -> invalidated and recomputed
+  const missingOverlayBrief = structuredClone(livePostGlide);
+  delete missingOverlayBrief.strategy.overlay_sha256;
+  writeDailyBrief(join(briefDir, `s5-${prevDate}.json`), missingOverlayBrief);
+  const resMissingOverlay = await buildIntradayMiddayCheck({
+    portfolioDb,
+    marketDb,
+    researchDb,
+    accountId: 'real-main',
+    briefDir,
+    nowMs,
+    strategy: 's5',
+    fetchQuotes: async () => quotes,
+  });
+  assert.equal(resMissingOverlay.brief_stale_invalidated, true);
+  assert.equal(resMissingOverlay.brief_source, 'recomputed');
+
+  const wrongOverlayBrief = structuredClone(livePostGlide);
+  wrongOverlayBrief.strategy.overlay_sha256 = 'f'.repeat(64);
+  writeDailyBrief(join(briefDir, `s5-${prevDate}.json`), wrongOverlayBrief);
+  const resWrongOverlay = await buildIntradayMiddayCheck({
+    portfolioDb,
+    marketDb,
+    researchDb,
+    accountId: 'real-main',
+    briefDir,
+    nowMs,
+    strategy: 's5',
+    fetchQuotes: async () => quotes,
+  });
+  assert.equal(resWrongOverlay.brief_stale_invalidated, true);
+  assert.equal(resWrongOverlay.brief_source, 'recomputed');
+
+  // 3) Cached SHADOW_ONLY brief invalidated when admission flips to APPROVED_LIVE
+  writeDailyBrief(join(briefDir, `s5-${prevDate}.json`), livePostGlide);
+  recordS5AdmissionAction({
+    action: 'GRANT',
+    accountId: 'real-main',
+    reason: 'flip SHADOW_ONLY -> APPROVED_LIVE invalidation test',
+    operator: 'tester',
+    validFrom: '2026-01-01T00:00:00.000Z',
+    validUntil: '2099-01-01T00:00:00.000Z',
+    admissionDbPath,
+  });
+  const resAdmissionFlip = await buildIntradayMiddayCheck({
+    portfolioDb,
+    marketDb,
+    researchDb,
+    accountId: 'real-main',
+    briefDir,
+    nowMs,
+    strategy: 's5',
+    fetchQuotes: async () => quotes,
+  });
+  assert.equal(resAdmissionFlip.brief_stale_invalidated, true);
+  assert.equal(resAdmissionFlip.brief_source, 'recomputed');
+  assert.equal(resAdmissionFlip.admission_status, 'APPROVED_LIVE');
 });

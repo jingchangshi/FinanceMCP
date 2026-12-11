@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
 import { ashareDbPath, ashareResearchDbPath, openResearchDb } from '../ashare/db.js';
 import { isFinalAshareClose } from '../ashare/freeProviderRouter.js';
 import { addDays, latestTradeDay, previousTradeDay, shanghaiToday } from '../ashare/ingest.js';
@@ -26,7 +27,7 @@ import { listConfiguredAccounts, resolveAccountId, resolveAccountSnapshot, resol
 import { evaluateAccountStatus } from './decision.js';
 import { buildDailyReport } from './dailyReport.js';
 import {
-  buildDailyBrief, DAILY_BRIEF_SCHEMA, dailyBriefPath, latestDailyBriefDate,
+  buildDailyBrief, DAILY_BRIEF_SCHEMA, dailyBriefDir, dailyBriefPath, latestDailyBriefDate,
   readDailyBrief, readPriorDecisionSummary, writeAtomicPrivateFile, writeDailyBrief,
 } from './dailyBrief.js';
 import { describeBriefReadiness } from './briefReadiness.js';
@@ -328,6 +329,34 @@ function refreshDailyBriefCache(options: {
     return { refreshedDate: target, path: targetPath, error: null, brief };
   } catch (err) {
     return { refreshedDate: null, path: targetPath, error: err instanceof Error ? err.message : String(err), brief: null };
+  }
+}
+
+function refreshS5BriefCache(
+  portfolioDb: DatabaseSync | null,
+  marketDb: DatabaseSync | null,
+  researchDb: DatabaseSync | null,
+  accountId: string,
+  asOf: string,
+  portfolioPath: string,
+  admissionDbPath?: string,
+): boolean {
+  if (!portfolioDb || !marketDb) return false;
+  const targetPath = join(dailyBriefDir(portfolioPath), `s5-${asOf}.json`);
+  if (!existsSync(targetPath)) return false;
+  try {
+    const refreshed = buildS5DomHrpReport({
+      portfolioDb,
+      ashareDb: marketDb,
+      researchDb,
+      accountId,
+      asOf,
+      admissionDbPath,
+    });
+    writeAtomicPrivateFile(targetPath, `${JSON.stringify(refreshed, null, 2)}\n`);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -1476,8 +1505,11 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
         }
 
         const note = requireArg(h, 'note');
+        const admissionDbPath = h.arg('admission-db');
         const researchDb = openResearchDb(researchPath, marketPath);
+        const pDb = existsSync(portfolioPath) ? openReadOnly(portfolioPath, marketPath) : null;
         try {
+          let result;
           if (sub === 'start') {
             const tranches = intArg(h.arg('tranches'), '--tranches') ?? 3;
             const datesRaw = requireArg(h, 'dates');
@@ -1487,43 +1519,38 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
               : undefined;
 
             const legacyPositions: Array<{ ts_code: string; market_value_cents: number }> = [];
-            if (existsSync(portfolioPath)) {
-              const pDb = openReadOnly(portfolioPath, marketPath);
-              try {
-                const resolvedAcc = resolveAccountId(pDb, accountId).account_id;
-                const resolvedSnap = resolveAccountSnapshot(pDb, resolvedAcc);
-                const calendar = market ? settlementCalendarFromDb(market) : undefined;
-                const replay = replayAccount(pDb, resolvedAcc, { asOf, calendar });
-                const snapPriceByCode = new Map(resolvedSnap.snapshot.positions.map(p => [p.ts_code, p.ref_price_milli]));
-                for (const pos of replay.positions) {
-                  if (pos.quantity <= 0) continue;
-                  let priceMilli = snapPriceByCode.get(pos.ts_code) ?? Math.round(pos.cost_milli_avg);
-                  if (market) {
-                    const fundRow = market.prepare(
-                      'SELECT close FROM fund_daily WHERE ts_code = ? AND trade_date <= ? AND close > 0 ORDER BY trade_date DESC LIMIT 1',
+            if (pDb) {
+              const resolvedAcc = resolveAccountId(pDb, accountId).account_id;
+              const resolvedSnap = resolveAccountSnapshot(pDb, resolvedAcc);
+              const calendar = market ? settlementCalendarFromDb(market) : undefined;
+              const replay = replayAccount(pDb, resolvedAcc, { asOf, calendar });
+              const snapPriceByCode = new Map(resolvedSnap.snapshot.positions.map(p => [p.ts_code, p.ref_price_milli]));
+              for (const pos of replay.positions) {
+                if (pos.quantity <= 0) continue;
+                let priceMilli = snapPriceByCode.get(pos.ts_code) ?? Math.round(pos.cost_milli_avg);
+                if (market) {
+                  const fundRow = market.prepare(
+                    'SELECT close FROM fund_daily WHERE ts_code = ? AND trade_date <= ? AND close > 0 ORDER BY trade_date DESC LIMIT 1',
+                  ).get(pos.ts_code, asOf) as { close?: number } | undefined;
+                  if (fundRow?.close) {
+                    priceMilli = Math.round(Number(fundRow.close) * 1000);
+                  } else {
+                    const stockRow = market.prepare(
+                      'SELECT close FROM daily WHERE ts_code = ? AND trade_date <= ? AND close > 0 ORDER BY trade_date DESC LIMIT 1',
                     ).get(pos.ts_code, asOf) as { close?: number } | undefined;
-                    if (fundRow?.close) {
-                      priceMilli = Math.round(Number(fundRow.close) * 1000);
-                    } else {
-                      const stockRow = market.prepare(
-                        'SELECT close FROM daily WHERE ts_code = ? AND trade_date <= ? AND close > 0 ORDER BY trade_date DESC LIMIT 1',
-                      ).get(pos.ts_code, asOf) as { close?: number } | undefined;
-                      if (stockRow?.close) priceMilli = Math.round(Number(stockRow.close) * 1000);
-                    }
-                  }
-                  if (priceMilli > 0) {
-                    legacyPositions.push({
-                      ts_code: pos.ts_code,
-                      market_value_cents: valueCents(pos.quantity, priceMilli),
-                    });
+                    if (stockRow?.close) priceMilli = Math.round(Number(stockRow.close) * 1000);
                   }
                 }
-              } finally {
-                pDb.close();
+                if (priceMilli > 0) {
+                  legacyPositions.push({
+                    ts_code: pos.ts_code,
+                    market_value_cents: valueCents(pos.quantity, priceMilli),
+                  });
+                }
               }
             }
 
-            const result = startS5Transition(researchDb, {
+            result = startS5Transition(researchDb, {
               accountId,
               tranches,
               dates,
@@ -1531,34 +1558,40 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
               unmanagedCodes,
               note,
             });
-            h.print({ ...result, research_db: researchPath });
-            return true;
-          }
-
-          if (sub === 'advance') {
-            const result = advanceS5Transition(researchDb, {
+          } else if (sub === 'advance') {
+            result = advanceS5Transition(researchDb, {
               accountId,
               note,
               asOf: h.arg('date') ? asOf : undefined,
             });
-            h.print({ ...result, research_db: researchPath });
-            return true;
-          }
-
-          if (sub === 'accelerate') {
-            const result = accelerateS5Transition(researchDb, {
+          } else if (sub === 'accelerate') {
+            result = accelerateS5Transition(researchDb, {
               accountId,
               note,
               asOf: h.arg('date') ? asOf : undefined,
             });
-            h.print({ ...result, research_db: researchPath });
-            return true;
+          } else {
+            result = abortS5Transition(researchDb, { accountId, note });
           }
 
-          const result = abortS5Transition(researchDb, { accountId, note });
-          h.print({ ...result, research_db: researchPath });
+          const briefCacheRefreshed = refreshS5BriefCache(
+            pDb,
+            market,
+            researchDb,
+            accountId,
+            asOf,
+            portfolioPath,
+            admissionDbPath,
+          );
+          h.print({
+            ...result,
+            research_db: researchPath,
+            brief_cache_refreshed: briefCacheRefreshed,
+            refreshed_brief_date: asOf,
+          });
           return true;
         } finally {
+          pDb?.close();
           researchDb.close();
         }
       } finally {

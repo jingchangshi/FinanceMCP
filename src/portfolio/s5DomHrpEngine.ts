@@ -5,6 +5,7 @@ import { resolveFundNavPremium, type FundNavPremium } from '../ashare/etf.js';
 import { S5_DOM_HRP_RISK_CODES } from '../ashare/etfDeclarations.js';
 import { loadCausalEtfAdjustedReturns, type CausalEtfReturnPanel } from '../ashare/etfReturns.js';
 import {
+  S5_EXECUTION_OVERLAY_SHA256,
   S5_EXECUTION_OVERLAY_THRESHOLDS,
   S5_EXECUTION_SUBSTITUTES,
   S5_OVERLAY_EXTRA_CODES,
@@ -133,6 +134,7 @@ export interface S5DomHrpReport {
     version: string;
     content_hash: string;
     implementation_sha256: string;
+    overlay_sha256: string;
     admission_reason: string;
     release_production_admission: 'NOT_APPROVED' | 'APPROVED_FOR_ACCOUNT';
     live_override: boolean;
@@ -199,6 +201,7 @@ export interface S5DomHrpReport {
     rebalance_triggered: boolean;
   };
   substitute_diagnostics: S5SubstituteDiagnostic[];
+  transition_state_hash: string;
   transition_glide: (S5TransitionState & { tranche_target_weights?: Record<string, number> }) | null;
   holdings: S5HoldingValuation[];
   legs: S5OrderLeg[];
@@ -266,6 +269,36 @@ export function computeS5AccountStateHash(payload: {
     .digest('hex');
 }
 
+function canonicalSortJson(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalSortJson);
+  if (value && typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([k, v]) => [k, canonicalSortJson(v)] as const);
+    return Object.fromEntries(entries);
+  }
+  return value;
+}
+
+export function computeS5TransitionStateHash(glideState: S5TransitionState | null): string {
+  if (!glideState) {
+    return createHash('sha256').update(JSON.stringify(null), 'utf8').digest('hex');
+  }
+  const canonicalPayload = canonicalSortJson({
+    transition_id: glideState.transition_id,
+    status: glideState.status,
+    tranche_index: glideState.tranche_index,
+    total_tranches: glideState.total_tranches,
+    is_tranche_due: glideState.is_tranche_due,
+    scheduled_date: glideState.scheduled_date,
+    last_action: glideState.last_action,
+    dates: glideState.dates,
+    proxy_map: glideState.proxy_map,
+    legacy_schedule: glideState.legacy_schedule,
+  });
+  return createHash('sha256').update(JSON.stringify(canonicalPayload), 'utf8').digest('hex');
+}
+
 function lookupExpectedNextTradeDate(db: DatabaseSync, asOf: string): string | null {
   const hasCal = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trade_cal'").get();
   if (!hasCal) return null;
@@ -279,6 +312,8 @@ function computeS5ReportId(payload: {
   as_of: string;
   account_id: string | null;
   content_hash: string;
+  overlay_sha256: string;
+  transition_state_hash: string;
   rebalance_decision: S5DomHrpReport['cadence']['rebalance_decision'];
   target_weights: Record<string, number>;
   legs: S5OrderLeg[];
@@ -290,6 +325,8 @@ function computeS5ReportId(payload: {
     as_of: payload.as_of,
     account_id: payload.account_id,
     content_hash: payload.content_hash,
+    overlay_sha256: payload.overlay_sha256,
+    transition_state_hash: payload.transition_state_hash,
     rebalance_decision: payload.rebalance_decision,
     target_weights: canonicalTargetWeights,
     legs: payload.legs,
@@ -665,6 +702,7 @@ export function buildS5DomHrpReport(input: {
     version: policy.version,
     content_hash: policy.contentHash,
     implementation_sha256: policy.implementationSha256,
+    overlay_sha256: S5_EXECUTION_OVERLAY_SHA256,
     admission_reason: policy.admissionReason,
     release_production_admission: policy.releaseProductionAdmission,
     live_override: policy.liveOverride,
@@ -701,6 +739,7 @@ export function buildS5DomHrpReport(input: {
   ): S5DomHrpReport => {
     const failHoldings = extra.holdings ?? [];
     const failAlloc = emptyAllocation();
+    const failTransitionStateHash = computeS5TransitionStateHash(null);
     const failSecMv = extra.account?.securities_mv_cents
       ?? failHoldings.reduce((s, h) => s + (h.market_value_cents ?? 0), 0);
     return {
@@ -710,6 +749,8 @@ export function buildS5DomHrpReport(input: {
         as_of: asOf,
         account_id: accountId,
         content_hash: strategyBlock.content_hash,
+        overlay_sha256: strategyBlock.overlay_sha256,
+        transition_state_hash: failTransitionStateHash,
         rebalance_decision: 'FAIL_CLOSED',
         target_weights: failAlloc.target_weights,
         legs: [],
@@ -754,6 +795,7 @@ export function buildS5DomHrpReport(input: {
       returns_panel: panelSummary,
       allocation: failAlloc,
       substitute_diagnostics: [],
+      transition_state_hash: failTransitionStateHash,
       transition_glide: glideState,
       holdings: failHoldings,
       legs: [],
@@ -1605,12 +1647,15 @@ export function buildS5DomHrpReport(input: {
   const canPresentAsExecutable =
     status === 'OK' && policy.admissionStatus === 'APPROVED_LIVE' && !brokerBlocked;
   const summary = computeS5Summary(holdingsRaw, legs, securitiesMvCents);
+  const transitionStateHash = computeS5TransitionStateHash(glideState);
   const reportId = computeS5ReportId({
     as_of: asOf,
     account_id: accountId,
     content_hash: strategyBlock.content_hash,
+    overlay_sha256: strategyBlock.overlay_sha256,
+    transition_state_hash: transitionStateHash,
     rebalance_decision: rebalanceDecision,
-    target_weights: finalTargetWeights,
+    target_weights: effectiveTargetWeights,
     legs,
   });
 
@@ -1656,6 +1701,7 @@ export function buildS5DomHrpReport(input: {
       rebalance_triggered: rebalanceTriggered,
     },
     substitute_diagnostics: substituteDiagnostics,
+    transition_state_hash: transitionStateHash,
     transition_glide: transitionGlideOut,
     holdings: holdingsRaw,
     legs,
@@ -1765,6 +1811,8 @@ export function renderS5DomHrpMarkdown(report: S5DomHrpReport): string {
 export type S5ShadowSupersedeReason =
   | 'prior_observation_not_ok'
   | 'admission_status_changed'
+  | 'transition_state_changed'
+  | 'overlay_contract_upgraded'
   | 'explicit_supersede';
 
 export interface S5ShadowObservationRecord {
@@ -1828,6 +1876,16 @@ CREATE TABLE IF NOT EXISTS s5_shadow_observation_revisions (
 );
 `;
 
+function safeJsonParse(raw: string | null | undefined): Record<string, unknown> | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
 export function recordS5ShadowObservation(
   researchDb: DatabaseSync,
   report: S5DomHrpReport,
@@ -1844,7 +1902,7 @@ export function recordS5ShadowObservation(
     .digest('hex');
 
   const existing = researchDb.prepare(
-    `SELECT observation_id, report_sha256, status, admission_status, recorded_at
+    `SELECT observation_id, report_sha256, status, admission_status, report_json, recorded_at
      FROM s5_shadow_observations
      WHERE account_id = ? AND as_of = ? AND strategy_id = ? AND strategy_version = ? AND content_hash = ?`,
   ).get(
@@ -1858,6 +1916,7 @@ export function recordS5ShadowObservation(
     report_sha256: string;
     status: S5ReportStatus;
     admission_status: S5AdmissionStatus;
+    report_json: string;
     recorded_at: string;
   } | undefined;
 
@@ -1915,14 +1974,46 @@ export function recordS5ShadowObservation(
       };
     }
 
+    const latestRev = researchDb.prepare(
+      `SELECT report_json
+       FROM s5_shadow_observation_revisions
+       WHERE account_id = ? AND as_of = ? AND strategy_id = ? AND strategy_version = ? AND content_hash = ?
+       ORDER BY rowid DESC
+       LIMIT 1`,
+    ).get(
+      report.account_id,
+      report.as_of,
+      report.strategy.id,
+      report.strategy.version,
+      report.strategy.content_hash,
+    ) as { report_json: string } | undefined;
+
+    const existingParsed = safeJsonParse(latestRev?.report_json ?? existing.report_json);
+    const prevTransitionHash =
+      typeof existingParsed?.transition_state_hash === 'string'
+        ? existingParsed.transition_state_hash
+        : null;
+    const prevStrategy =
+      existingParsed?.strategy && typeof existingParsed.strategy === 'object'
+        ? (existingParsed.strategy as Record<string, unknown>)
+        : null;
+    const prevOverlaySha =
+      typeof prevStrategy?.overlay_sha256 === 'string' ? prevStrategy.overlay_sha256 : null;
+    const nextTransitionHash = report.transition_state_hash ?? null;
+    const nextOverlaySha = report.strategy.overlay_sha256 ?? null;
+
     const supersedeReason: S5ShadowSupersedeReason | null =
       existing.status !== 'OK'
         ? 'prior_observation_not_ok'
         : existing.admission_status !== report.admission_status
           ? 'admission_status_changed'
-          : options?.allowSupersede === true
-            ? 'explicit_supersede'
-            : null;
+          : prevTransitionHash !== nextTransitionHash
+            ? 'transition_state_changed'
+            : prevOverlaySha !== nextOverlaySha
+              ? 'overlay_contract_upgraded'
+              : options?.allowSupersede === true
+                ? 'explicit_supersede'
+                : null;
 
     if (!supersedeReason) {
       throw new Error(

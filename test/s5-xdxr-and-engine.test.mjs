@@ -46,9 +46,11 @@ const { defaultS5AdmissionDbPath, loadS5DomHrpPolicy, recordS5AdmissionAction } 
 const { StrategyAdmissionStore } = await import('../build/ashare/strategyAdmission.js');
 const {
   buildS5DomHrpReport,
+  computeS5TransitionStateHash,
   recordS5ShadowObservation,
   renderS5DomHrpMarkdown,
 } = await import('../build/portfolio/s5DomHrpEngine.js');
+const { writeDailyBrief } = await import('../build/portfolio/dailyBrief.js');
 const {
   abortS5Transition,
   accelerateS5Transition,
@@ -438,6 +440,8 @@ test('E2E S5 engine on ¥69,052 portfolio: Scheme B, legacy exit, T+1 lock, +3.0
     // New S5DomHrpReport metadata & summary fields
     assert.equal(shadowReport.expected_next_trade_date, days[days.indexOf(asOf) + 1]);
     assert.match(shadowReport.report_id, /^[0-9a-f]{64}$/);
+    assert.equal(shadowReport.strategy.overlay_sha256, S5_EXECUTION_OVERLAY_SHA256);
+    assert.equal(shadowReport.transition_state_hash, computeS5TransitionStateHash(null));
     assert.ok(!Number.isNaN(Date.parse(shadowReport.generated_at)), 'generated_at must be valid ISO timestamp');
     assert.match(shadowReport.generated_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
     const expectedSellGross = shadowReport.legs.filter(l => l.side === 'SELL').reduce((s, l) => s + l.gross_cents, 0);
@@ -903,6 +907,39 @@ test('recordS5ShadowObservation revisions & strict conflict guard', () => {
     assert.equal(explicitRev.superseded, true);
     assert.equal(explicitRev.inserted, true);
     assert.equal(explicitRev.supersede_reason, 'explicit_supersede');
+
+    // 5) Overlay contract upgrade (overlay_sha256 changed, transition_state_hash unchanged) supersedes cleanly;
+    //    subsequent conflict with same overlay_sha256 & transition_state_hash still throws s5_shadow_observation_conflict
+    const overlayBase = {
+      ...makeReport({ asOf: '20261213', status: 'OK', admissionStatus: 'APPROVED_LIVE' }),
+      transition_state_hash: 'h-state-0',
+      strategy: {
+        id: 'S5_DOM_HRP_CAP35_CASH',
+        version: '1.0.0',
+        content_hash: S5_DOM_HRP_CONTENT_HASH,
+        overlay_sha256: 'overlay-v1',
+      },
+    };
+    const overlayObs = recordS5ShadowObservation(rdb, overlayBase);
+    assert.equal(overlayObs.inserted, true);
+
+    const overlayUpgraded = {
+      ...overlayBase,
+      strategy: {
+        ...overlayBase.strategy,
+        overlay_sha256: 'overlay-v2',
+      },
+    };
+    const overlayRev = recordS5ShadowObservation(rdb, overlayUpgraded);
+    assert.equal(overlayRev.superseded, true);
+    assert.equal(overlayRev.inserted, true);
+    assert.equal(overlayRev.supersede_reason, 'overlay_contract_upgraded');
+    assert.equal(overlayRev.parent_observation_id, overlayObs.observation_id);
+
+    assert.throws(
+      () => recordS5ShadowObservation(rdb, { ...overlayUpgraded, account: { total_assets_cents: 7_100_000 } }),
+      /s5_shadow_observation_conflict/,
+    );
   } finally {
     rdb.close();
   }
@@ -1190,8 +1227,31 @@ test('P0-2 Transition glide: bin-packing, 3-tranche w_k monotonicity, proxy offs
     initBaseline(pDb, 'real-main', { asOf: baselineDate, snapshotId: 'snap-p02', cashCents });
     confirmRealAccount(pDb, 'real-main', { confirm: true, note: 'test' });
 
-    // CLI start
+    // Pre-glide report hashes before CLI start
+    const beforeStartReport = buildS5DomHrpReport({
+      portfolioDb: pDb,
+      ashareDb: aDb,
+      researchDb: rDb,
+      accountId: 'real-main',
+      asOf: d1,
+      admissionDbPath: admissionPath,
+    });
+    assert.equal(beforeStartReport.strategy.overlay_sha256, S5_EXECUTION_OVERLAY_SHA256);
+    assert.equal(beforeStartReport.transition_state_hash, computeS5TransitionStateHash(null));
+
+    // Pre-glide shadow observation recorded BEFORE portfolio-s5-glide start
+    const obsBeforeStart = recordS5ShadowObservation(rDb, beforeStartReport);
+    assert.equal(obsBeforeStart.inserted, true);
+    assert.equal(obsBeforeStart.superseded, false);
+
+    // Pre-seed cached daily-briefs/s5-<d1>.json in dirname(gPort)/daily-briefs (with ASHARE_DAILY_BRIEF_DIR unset)
+    const glideBriefPath = join(dir, 'daily-briefs', `s5-${d1}.json`);
+    writeDailyBrief(glideBriefPath, beforeStartReport);
+
+    // CLI start: automatically refreshes existing s5-<d1>.json
     const cliEntry = join(REPO_ROOT, 'build', 'cli', 'ashareCli.js');
+    const cliEnv = { ...process.env };
+    delete cliEnv.ASHARE_DAILY_BRIEF_DIR;
     const cliStart = spawnSync(process.execPath, [
       cliEntry,
       'portfolio-s5-glide',
@@ -1204,12 +1264,20 @@ test('P0-2 Transition glide: bin-packing, 3-tranche w_k monotonicity, proxy offs
       '--db', gPort,
       '--market-db', gAshare,
       '--research-db', gResearch,
-    ], { encoding: 'utf8' });
+      '--admission-db', admissionPath,
+    ], { encoding: 'utf8', env: cliEnv });
     assert.equal(cliStart.status, 0, cliStart.stderr);
     const started = JSON.parse(cliStart.stdout);
     assert.equal(started.action, 'START');
     assert.equal(started.tranche_index, 1);
     assert.equal(started.total_tranches, 3);
+    assert.equal(started.brief_cache_refreshed, true);
+    assert.equal(started.refreshed_brief_date, d1);
+
+    const refreshedAfterStart = JSON.parse(readFileSync(glideBriefPath, 'utf8'));
+    assert.equal(refreshedAfterStart.transition_glide?.tranche_index, 1);
+    assert.notEqual(refreshedAfterStart.transition_state_hash, beforeStartReport.transition_state_hash);
+    assert.notEqual(refreshedAfterStart.report_id, beforeStartReport.report_id);
 
     // Before d1 -> HOLD_OFF_CADENCE (no auto-execution early!)
     const preReport = buildS5DomHrpReport({
@@ -1234,6 +1302,11 @@ test('P0-2 Transition glide: bin-packing, 3-tranche w_k monotonicity, proxy offs
       admissionDbPath: admissionPath,
     });
     assert.equal(r1.cadence.rebalance_decision, 'REBALANCE');
+    assert.equal(r1.strategy.overlay_sha256, S5_EXECUTION_OVERLAY_SHA256);
+    assert.notEqual(r1.transition_state_hash, beforeStartReport.transition_state_hash);
+    assert.notEqual(r1.report_id, beforeStartReport.report_id);
+    assert.equal(r1.transition_state_hash, refreshedAfterStart.transition_state_hash);
+    assert.equal(r1.report_id, refreshedAfterStart.report_id);
     assert.ok(r1.legs.length <= 10, 'tranche leg count must be <= 10');
     assert.equal(r1.legs.some(l => l.action === 'EXIT_LEGACY' && l.ts_code === '159558.SZ'), true);
     assert.equal(r1.legs.some(l => l.ts_code === '516080.SH'), false, 'deferred legacy must stay untouched in tranche 1');
@@ -1251,8 +1324,20 @@ test('P0-2 Transition glide: bin-packing, 3-tranche w_k monotonicity, proxy offs
       else assert.ok(wk <= wCur + 1e-9 && wk >= wStar - 1e-9);
     }
 
-    // Record shadow observation -> prospective_oos_days increments
-    recordS5ShadowObservation(rDb, r1);
+    // Record shadow observation after startS5Transition -> appends transition_state_changed revision without conflict,
+    // while identical status + admission_status + transition_state_hash + overlay_sha256 still throws conflict
+    const obsAfterStart = recordS5ShadowObservation(rDb, r1);
+    assert.equal(obsAfterStart.superseded, true);
+    assert.equal(obsAfterStart.inserted, true);
+    assert.equal(obsAfterStart.supersede_reason, 'transition_state_changed');
+    assert.equal(obsAfterStart.parent_observation_id, obsBeforeStart.observation_id);
+    assert.throws(
+      () => recordS5ShadowObservation(rDb, {
+        ...r1,
+        account: { ...r1.account, total_assets_cents: r1.account.total_assets_cents + 10_000 },
+      }),
+      /s5_shadow_observation_conflict/,
+    );
 
     // Accelerate to final tranche K=3 -> exits 159549.SZ proxy + remaining legacy cleanly
     const accRes = accelerateS5Transition(rDb, { accountId: 'real-main', asOf: d2, note: 'accelerate to final' });
@@ -1271,9 +1356,30 @@ test('P0-2 Transition glide: bin-packing, 3-tranche w_k monotonicity, proxy offs
     assert.equal(rFinal.legs.some(l => l.action === 'EXIT_LEGACY' && l.ts_code === '159549.SZ'), true, 'proxy must exit at final tranche K');
     assert.equal(rFinal.legs.some(l => l.action === 'EXIT_LEGACY' && l.ts_code === '516080.SH'), true, 'remaining legacy must exit at final tranche K');
 
-    // Advance past K=3 -> COMPLETED; abort tested on fresh cycle
-    const done = advanceS5Transition(rDb, { accountId: 'real-main', asOf: d2, note: 'completed' });
-    assert.equal(done.state.status, 'COMPLETED');
+    // Advance past K=3 via CLI -> refreshes existing s5-<d2>.json, and advance/abort with no file returns brief_cache_refreshed: false
+    const d2BriefPath = join(dir, 'daily-briefs', `s5-${d2}.json`);
+    writeDailyBrief(d2BriefPath, rFinal);
+    const cliAdvance = spawnSync(process.execPath, [
+      cliEntry,
+      'portfolio-s5-glide',
+      'advance',
+      '--account', 'real-main',
+      '--date', d2,
+      '--note', 'completed',
+      '--db', gPort,
+      '--market-db', gAshare,
+      '--research-db', gResearch,
+      '--admission-db', admissionPath,
+    ], { encoding: 'utf8', env: cliEnv });
+    assert.equal(cliAdvance.status, 0, cliAdvance.stderr);
+    const advOut = JSON.parse(cliAdvance.stdout);
+    assert.equal(advOut.state.status, 'COMPLETED');
+    assert.equal(advOut.brief_cache_refreshed, true);
+    assert.equal(advOut.refreshed_brief_date, d2);
+    const refreshedAfterAdv = JSON.parse(readFileSync(d2BriefPath, 'utf8'));
+    assert.equal(refreshedAfterAdv.transition_glide?.status, 'COMPLETED');
+    assert.notEqual(refreshedAfterAdv.transition_state_hash, rFinal.transition_state_hash);
+    assert.notEqual(refreshedAfterAdv.report_id, rFinal.report_id);
     assert.equal(evaluateActiveS5Transition(rDb, 'real-main', d3).status, 'COMPLETED');
 
     startS5Transition(rDb, { accountId: 'real-main', tranches: 3, dates: [d1, d2, d3], note: 'second cycle' });

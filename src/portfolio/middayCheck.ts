@@ -1,8 +1,14 @@
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import { S5_DOM_HRP_CONTENT_HASH } from '../contracts/s5DomHrpRelease.js';
-import { S5_EXECUTION_SUBSTITUTES } from '../contracts/s5ExecutionOverlay.js';
+import {
+  S5_DOM_HRP_CONTENT_HASH,
+  S5_DOM_HRP_IMPLEMENTATION_SHA256,
+} from '../contracts/s5DomHrpRelease.js';
+import {
+  S5_EXECUTION_OVERLAY_SHA256,
+  S5_EXECUTION_SUBSTITUTES,
+} from '../contracts/s5ExecutionOverlay.js';
 import { ashareDbPath, ashareResearchDbPath, getAshareDb } from '../ashare/db.js';
 import { S5_DOM_HRP_RISK_CODES } from '../ashare/etfDeclarations.js';
 import { previousTradeDay } from '../ashare/ingest.js';
@@ -40,9 +46,11 @@ import {
 import {
   buildS5DomHrpReport,
   computeS5AccountStateHash,
+  computeS5TransitionStateHash,
   type S5DomHrpReport,
 } from './s5DomHrpEngine.js';
-import { loadS5DomHrpPolicy } from './s5Policy.js';
+import { loadS5DomHrpPolicy, type S5DomHrpPolicy } from './s5Policy.js';
+import { evaluateActiveS5Transition } from './s5TransitionGlide.js';
 import { readRiskAnchor, resolveIntradayHwm } from './strategyRouter.js';
 import { buildInstrumentTechnicalContext } from './technicalContext.js';
 import { loadApprovedV3Policy, resolveV3RiskBasisPolicy, type ApprovedV3Policy } from './v3Policy.js';
@@ -311,6 +319,34 @@ function readOnlyDistinctResearchDb(): { db: DatabaseSync | null; owned: boolean
   }
 }
 
+function buildS5StrategyBlock(policy: S5DomHrpPolicy) {
+  return {
+    id: S5_MIDDAY_STRATEGY_ID,
+    version: policy.version,
+    content_hash: policy.contentHash,
+    implementation_sha256: policy.implementationSha256,
+    overlay_sha256: S5_EXECUTION_OVERLAY_SHA256,
+    release_production_admission: policy.releaseProductionAdmission,
+    live_override: policy.liveOverride,
+  };
+}
+
+function loadEarlyS5Policy(
+  portfolioDb: DatabaseSync,
+  accountId: string | undefined,
+  asOf: string,
+): S5DomHrpPolicy {
+  let resolvedAccountId = accountId;
+  if (!resolvedAccountId) {
+    try {
+      resolvedAccountId = resolveAccountId(portfolioDb, accountId).account_id;
+    } catch {
+      resolvedAccountId = undefined;
+    }
+  }
+  return loadS5DomHrpPolicy({ accountId: resolvedAccountId, asOf });
+}
+
 function readPriorS5Brief(
   previousOpenDate: string | null,
   tradeDate: string,
@@ -326,7 +362,6 @@ function readPriorS5Brief(
     if (parsed.schema !== 's5-dom-hrp-report/1.0') return null;
     if (parsed.as_of !== previousOpenDate || parsed.account_id !== accountId) return null;
     if (parsed.expected_next_trade_date != null && parsed.expected_next_trade_date !== tradeDate) return null;
-    if (parsed.strategy?.content_hash !== S5_DOM_HRP_CONTENT_HASH) return null;
     return parsed as S5DomHrpReport;
   } catch {
     return null;
@@ -351,9 +386,11 @@ async function buildS5IntradayMiddayCheckInner(
   const cal = readTradeDayStatus(opts.marketDb, clock.date_ymd);
 
   if (cal.isOpen === false) {
+    const earlyPolicy = loadEarlyS5Policy(opts.portfolioDb, opts.accountId, clock.date_ymd);
     return {
       schema: S5_MIDDAY_CHECK_SCHEMA,
       strategy_id: S5_MIDDAY_STRATEGY_ID,
+      strategy: buildS5StrategyBlock(earlyPolicy),
       as_of_date: clock.date_ymd,
       prior_signal_date: null,
       session_phase: 'CLOSED_HOLIDAY' as SessionPhase,
@@ -370,12 +407,14 @@ async function buildS5IntradayMiddayCheckInner(
   }
 
   if (sessionPhase === 'POST_CLOSE') {
+    const earlyPolicy = loadEarlyS5Policy(opts.portfolioDb, opts.accountId, clock.date_ymd);
     const nextTradeDay = cal.isOpen === true && opts.marketDb
       ? ((opts.marketDb.prepare('SELECT MIN(cal_date) AS d FROM trade_cal WHERE cal_date > ? AND is_open = 1').get(clock.date_ymd) as { d?: string } | undefined)?.d ?? null)
       : cal.nextTradeDay;
     return {
       schema: S5_MIDDAY_CHECK_SCHEMA,
       strategy_id: S5_MIDDAY_STRATEGY_ID,
+      strategy: buildS5StrategyBlock(earlyPolicy),
       as_of_date: clock.date_ymd,
       prior_signal_date: cal.isOpen === true && opts.marketDb ? (previousTradeDay(opts.marketDb, clock.date_ymd) ?? null) : null,
       session_phase: 'POST_CLOSE' as SessionPhase,
@@ -421,9 +460,26 @@ async function buildS5IntradayMiddayCheckInner(
     }
   }
 
+  const priorTransitionStateHash = previousOpenDate
+    ? computeS5TransitionStateHash(evaluateActiveS5Transition(researchDb, account.account_id, previousOpenDate))
+    : null;
+
   let s5Report = readPriorS5Brief(previousOpenDate, clock.date_ymd, account.account_id, opts.briefDir);
   let briefStaleInvalidated = false;
-  if (s5Report && (!s5Report.account?.account_state_hash || !priorAccountStateHash || s5Report.account.account_state_hash !== priorAccountStateHash)) {
+  if (
+    s5Report && (
+      s5Report.strategy?.content_hash !== S5_DOM_HRP_CONTENT_HASH
+      || s5Report.strategy?.implementation_sha256 !== S5_DOM_HRP_IMPLEMENTATION_SHA256
+      || s5Report.strategy?.overlay_sha256 !== S5_EXECUTION_OVERLAY_SHA256
+      || !s5Report.account?.account_state_hash
+      || !priorAccountStateHash
+      || s5Report.account.account_state_hash !== priorAccountStateHash
+      || !s5Report.transition_state_hash
+      || !priorTransitionStateHash
+      || s5Report.transition_state_hash !== priorTransitionStateHash
+      || s5Report.admission_status !== liveS5Policy.admissionStatus
+    )
+  ) {
     s5Report = null;
     briefStaleInvalidated = true;
   }
@@ -461,6 +517,7 @@ async function buildS5IntradayMiddayCheckInner(
     return {
       schema: S5_MIDDAY_CHECK_SCHEMA,
       strategy_id: S5_MIDDAY_STRATEGY_ID,
+      strategy: buildS5StrategyBlock(liveS5Policy),
       as_of_date: clock.date_ymd,
       prior_signal_date: previousOpenDate,
       session_phase: sessionPhase,
@@ -474,6 +531,10 @@ async function buildS5IntradayMiddayCheckInner(
       can_execute: false,
       rebalance_decision: s5Report?.cadence.rebalance_decision ?? 'FAIL_CLOSED',
       brief_source: briefSource,
+      prior_report_id: s5Report?.report_id ?? null,
+      account_state_hash: priorAccountStateHash,
+      transition_state_hash: priorTransitionStateHash,
+      brief_stale_invalidated: briefStaleInvalidated,
       warnings: ['quote_fetch_failed'],
       error: String(err?.message ?? err),
       message_zh: '实时行情拉取失败，未伪造盘中价格，请稍后重试。',
@@ -774,6 +835,7 @@ async function buildS5IntradayMiddayCheckInner(
   return {
     schema: S5_MIDDAY_CHECK_SCHEMA,
     strategy_id: S5_MIDDAY_STRATEGY_ID,
+    strategy: buildS5StrategyBlock(liveS5Policy),
     read_only: true,
     account_id: account.account_id,
     as_of_date: clock.date_ymd,
@@ -788,6 +850,13 @@ async function buildS5IntradayMiddayCheckInner(
     can_execute: canExecute,
     rebalance_decision: rebalanceDecision,
     brief_source: briefSource,
+    prior_report_id: s5Report?.report_id ?? null,
+    account_state_hash: priorAccountStateHash,
+    prior_brief_account_state_hash: s5Report?.account?.account_state_hash ?? null,
+    transition_state_hash: priorTransitionStateHash,
+    prior_brief_transition_state_hash: s5Report?.transition_state_hash ?? null,
+    transition_glide: s5Report?.transition_glide ?? null,
+    brief_stale_invalidated: briefStaleInvalidated,
     market_anchors: marketAnchors,
     live_account: {
       live_nav_cents: liveNavCents,
