@@ -46,10 +46,10 @@ REPORT_ERR="$LOG_DIR/s5-report-$STAMP.log"
 obs_code=0
 if [ -n "$obs_date" ]; then
   docker exec "$CONTAINER" timeout -s KILL 300 node build/cli/ashareCli.js portfolio-s5-shadow-observe \
-    --account "$ACCOUNT_ID" --date "$obs_date" >"$OBS_OUT" 2>"$OBS_ERR" || obs_code=$?
+    --account "$ACCOUNT_ID" --date "$obs_date" --allow-supersede >"$OBS_OUT" 2>"$OBS_ERR" || obs_code=$?
 else
   docker exec "$CONTAINER" timeout -s KILL 300 node build/cli/ashareCli.js portfolio-s5-shadow-observe \
-    --account "$ACCOUNT_ID" >"$OBS_OUT" 2>"$OBS_ERR" || obs_code=$?
+    --account "$ACCOUNT_ID" --allow-supersede >"$OBS_OUT" 2>"$OBS_ERR" || obs_code=$?
 fi
 if [ "$obs_code" -ne 0 ]; then
   printf 'finance-ashare s5-shadow-observe FAILED (exit %s); see %s\n' "$obs_code" "$OBS_ERR" >&2

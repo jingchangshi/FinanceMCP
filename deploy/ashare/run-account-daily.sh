@@ -47,7 +47,7 @@ if [ "${ASHARE_PRIMARY_STRATEGY:-v3}" = "s5" ]; then
 
   obs_date="${ASHARE_EXPECTED_TRADE_DATE:-}"
   if [ -z "$obs_date" ] && [ -s "$OBS_OUT" ]; then
-    obs_date="$(jq -r '.as_of // empty' "$OBS_OUT" 2>/dev/null || true)"
+    obs_date="$(jq -r '.report_summary.as_of // .observation.as_of // .as_of // empty' "$OBS_OUT" 2>/dev/null || true)"
   fi
 
   rep_rc=0

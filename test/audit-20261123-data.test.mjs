@@ -315,7 +315,7 @@ test('P1-4: ETF 1% distribution now moves fund_adj (0.1% threshold instead of 2%
   try {
     const rows = await fetchFreeDataset('fund_adj', { ts_code: '159999.SZ', start_date: '20261118', end_date: '20261118' }, db);
     assert.equal(rows.length, 1);
-    assert.equal(rows[0].adj_factor, 1.0101, 'factor = 2.00 / 1.98, above the new 0.1% floor');
+    assert.equal(rows[0].adj_factor, 1.010101, 'factor = 2.00 / 1.98, above the new 0.1% floor');
     assert.ok(rows[0].adj_factor !== 1, 'a 1% distribution must not be ignored');
   } finally {
     db.close();

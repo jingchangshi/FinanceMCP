@@ -1039,9 +1039,12 @@ _S5_TEXT_REPLACEMENTS: List[tuple] = [
     ("RETROSPECTIVE_RESEARCH_DIAGNOSTIC_NOT_QUALIFIED_PIT_NOT_PROSPECTIVE_OOS", _S5_PROVENANCE_ZH),
     ("TRANCHE_EXECUTED_PENDING_ADVANCE", _S5_GLIDE_TRANCHE_STATUS_ZH["TRANCHE_EXECUTED_PENDING_ADVANCE"]),
     ("TRANCHE_DUE", _S5_GLIDE_TRANCHE_STATUS_ZH["TRANCHE_DUE"]),
+    ("GLIDE_TRANCHE_OVERDUE", "过渡期分批推进已逾期"),
     ("glide_tranche_executed_pending_advance: ", "过渡期分批进度："),
     ("glide_tranche_executed_pending_advance", "过渡期分批进度"),
+    ("glide_anchor_target_unavailable", "过渡期分批目标权重基准不可用"),
     ("glide_anchor_unavailable", "过渡期分批基准回放不可用"),
+    ("pending_settlement_settles_by_next_open", "待交割资金将于下一开盘前到账"),
     ("运行 portfolio-s5-glide advance 推进下一批", "确认推进下一批"),
     ("portfolio-s5-glide advance", "过渡期分批推进确认"),
     ("S5_DOM_HRP_CAP35_CASH", "国内多资产分层风险平价策略"),
@@ -1125,14 +1128,24 @@ def s5_glide_tranche_line(glide: Any) -> str:
         return ""
     status = str(glide.get("tranche_status") or "")
     status_zh = _S5_GLIDE_TRANCHE_STATUS_ZH.get(status)
-    if not status_zh:
+    is_overdue = bool(glide.get("is_tranche_overdue"))
+    if not status_zh and not is_overdue:
         return ""
     k = glide.get("tranche_index")
     total = glide.get("total_tranches")
     progress = f"第 {int(k)}/{int(total)} 批，" if isinstance(k, (int, float)) and isinstance(total, (int, float)) else ""
     anchor = str(glide.get("anchor_date") or "")
     anchor_txt = f"（分批基准日 {_iso(anchor)}）" if re.fullmatch(r"\d{8}", anchor) else ""
-    return f"过渡期分批：{progress}{status_zh}{anchor_txt}。"
+    overdue_txt = ""
+    if is_overdue:
+        next_tranche = str(glide.get("next_tranche_date") or "").strip()
+        next_tranche_fmt = _iso(next_tranche) if re.fullmatch(r"\d{8}", next_tranche) else next_tranche
+        if next_tranche_fmt:
+            overdue_txt = f"；逾期提醒：下一批计划日（{next_tranche_fmt}）已逾期，请及时确认推进下一批"
+        else:
+            overdue_txt = "；逾期提醒：过渡期分批推进已逾期，请及时确认推进下一批"
+    body = f"{progress}{status_zh}{anchor_txt}{overdue_txt}" if status_zh else f"{progress}{overdue_txt.lstrip('；')}{anchor_txt}"
+    return f"过渡期分批：{body}。"
 
 
 def s5_clean_text(text: Any, *, preserve_markdown: bool = False) -> str:

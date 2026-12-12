@@ -17,7 +17,7 @@ import { fetchTencentQuotes, type TencentQuoteRow } from '../ashare/providers/te
 import { isExchangeFundCode, parseTsCode, roundTo } from '../ashare/providers/types.js';
 import { accountSummary, valueCents } from './account.js';
 import { resolveAccountId, resolveAccountSnapshot, resolveAccountState } from './accounts.js';
-import { evaluateAccountStatus } from './decision.js';
+import { evaluateAccountStatus, type AccountStatusEvaluation } from './decision.js';
 import { replayAccount, settlementCalendarFromDb } from './ledger.js';
 import {
   briefNeedsRiskEvidenceRefresh,
@@ -60,6 +60,10 @@ export const MIDDAY_CHECK_SCHEMA = 'ashare-intraday-midday-check/1.0';
 export const S5_MIDDAY_CHECK_SCHEMA = 'ashare-s5-intraday-midday-check/1.0';
 export const S5_MIDDAY_STRATEGY_ID = 'S5_DOM_HRP_CAP35_CASH';
 export const MIDDAY_CHECK_TOOL = 'ashare_intraday_midday_check';
+
+const S5_SUBSTITUTE_TO_CANONICAL: Readonly<Record<string, string>> = Object.fromEntries(
+  Object.entries(S5_EXECUTION_SUBSTITUTES).map(([canonical, sub]) => [sub, canonical]),
+);
 
 export type MiddayCheckStrategy = 'auto' | 's5' | 'v3';
 
@@ -445,10 +449,11 @@ async function buildS5IntradayMiddayCheckInner(
     : null;
 
   let priorAccountStateHash: string | null = null;
+  let priorEval: AccountStatusEvaluation | null = null;
   if (previousOpenDate) {
     try {
       const priorReplay = replayAccount(opts.portfolioDb, account.account_id, { asOf: previousOpenDate, calendar });
-      const priorEval = evaluateAccountStatus(opts.portfolioDb, resolved.snapshot, account.account_id, previousOpenDate, {
+      priorEval = evaluateAccountStatus(opts.portfolioDb, resolved.snapshot, account.account_id, previousOpenDate, {
         calendar,
         allowEventsThrough: clock.date_ymd,
         allowPendingSettlementThrough: clock.date_ymd,
@@ -462,6 +467,7 @@ async function buildS5IntradayMiddayCheckInner(
       });
     } catch {
       priorAccountStateHash = null;
+      priorEval = null;
     }
   }
 
@@ -475,7 +481,16 @@ async function buildS5IntradayMiddayCheckInner(
     )
     : null;
 
+  const liveSettlementCleared = liveReplay.cash.unsettled_cents === 0 && liveReplay.pending_settlement.length === 0;
   let s5Report = readPriorS5Brief(previousOpenDate, clock.date_ymd, account.account_id, opts.briefDir);
+  const cachedRawBlockers = s5Report?.broker_blockers ?? [];
+  const cachedEffectiveBrokerBlocked = s5Report?.broker_blocked === true
+    ? (cachedRawBlockers.length > 0
+      ? (liveSettlementCleared
+        ? cachedRawBlockers.filter(b => b.code !== 'account_settlement_pending').length > 0
+        : true)
+      : true)
+    : false;
   let briefStaleInvalidated = false;
   if (
     s5Report && (
@@ -484,7 +499,11 @@ async function buildS5IntradayMiddayCheckInner(
       || s5Report.strategy?.overlay_sha256 !== S5_EXECUTION_OVERLAY_SHA256
       || !s5Report.account?.account_state_hash
       || !priorAccountStateHash
+      || !priorEval
       || s5Report.account.account_state_hash !== priorAccountStateHash
+      || cachedEffectiveBrokerBlocked !== !priorEval.ok
+      || s5Report.account.unreported_trade_risk !== priorEval.unreported_trade_risk
+      || s5Report.account.account_verified !== priorEval.account_verified
       || !s5Report.transition_state_hash
       || !priorTransitionStateHash
       || s5Report.transition_state_hash !== priorTransitionStateHash
@@ -598,14 +617,27 @@ async function buildS5IntradayMiddayCheckInner(
 
   const admissionBlocked = liveS5Policy.admissionStatus !== 'APPROVED_LIVE';
   const rawBrokerBlockers = s5Report?.broker_blockers ?? [];
-  const liveSettlementCleared = liveReplay.cash.unsettled_cents === 0 && liveReplay.pending_settlement.length === 0;
-  const effectiveBrokerBlockers = liveSettlementCleared
+  const reportEffectiveBlockers = liveSettlementCleared
     ? rawBrokerBlockers.filter(b => b.code !== 'account_settlement_pending')
     : rawBrokerBlockers;
-  const staleSettlementCleared = rawBrokerBlockers.length !== effectiveBrokerBlockers.length;
-  const brokerBlocked = s5Report?.broker_blocked === true
-    ? (rawBrokerBlockers.length > 0 ? effectiveBrokerBlockers.length > 0 : true)
+  const staleSettlementCleared = rawBrokerBlockers.length !== reportEffectiveBlockers.length;
+  const livePriorBlockers = priorEval && !priorEval.ok
+    ? priorEval.reasons
+        .filter(r => !(liveSettlementCleared && r.code === 'account_settlement_pending'))
+        .map(r => ({ code: r.code, detail: r.detail }))
+    : [];
+  const effectiveBrokerBlockers = [...reportEffectiveBlockers];
+  for (const b of livePriorBlockers) {
+    if (!effectiveBrokerBlockers.some(existing => existing.code === b.code && existing.detail === b.detail)) {
+      effectiveBrokerBlockers.push(b);
+    }
+  }
+  const reportBrokerBlocked = s5Report?.broker_blocked === true
+    ? (rawBrokerBlockers.length > 0 ? reportEffectiveBlockers.length > 0 : true)
     : false;
+  const livePriorBlocked = priorEval !== null && !priorEval.ok
+    && (priorEval.reasons.length > 0 ? livePriorBlockers.length > 0 : true);
+  const brokerBlocked = reportBrokerBlocked || livePriorBlocked;
   const eodBlockedBuyMap = new Map((s5Report?.blocked_buys ?? []).map(b => [b.ts_code, b]));
   const buyGuard = buyExecutionGuard({
     max_ref_gap_pct: roundTo(liveS5Policy.buyChaseGuardBps / 100, 2),
@@ -802,7 +834,11 @@ async function buildS5IntradayMiddayCheckInner(
               : s5Pos?.is_deferred_legacy
                 ? 'DEFERRED_LEGACY'
                 : 'LEGACY';
-    const targetWeight = s5Pos?.target_weight ?? s5Report?.allocation.target_weights[pos.ts_code] ?? 0;
+    const canonicalCode = S5_SUBSTITUTE_TO_CANONICAL[pos.ts_code];
+    const targetWeight = s5Pos?.target_weight
+      ?? s5Report?.allocation.target_weights[pos.ts_code]
+      ?? (canonicalCode ? s5Report?.allocation.target_weights[canonicalCode] : undefined)
+      ?? 0;
     return {
       ts_code: pos.ts_code,
       name: q?.name || pos.name,

@@ -68,9 +68,12 @@ const ALIASES: Record<string, string[]> = {
 const TYPES: Record<string, string> = {
   BUY: 'TRADE_BUY', SELL: 'TRADE_SELL', CASH_IN: 'CASH_DEPOSIT', CASH_OUT: 'CASH_WITHDRAW', CORRECTION: 'REVERSE',
   TRADE_BUY: 'TRADE_BUY', TRADE_SELL: 'TRADE_SELL', CASH_DEPOSIT: 'CASH_DEPOSIT', CASH_WITHDRAW: 'CASH_WITHDRAW',
+  WEALTH_REDEEM: 'WEALTH_REDEEM', WEALTH_SUBSCRIBE: 'WEALTH_SUBSCRIBE',
   DIVIDEND: 'DIVIDEND', FEE: 'FEE', REVERSE: 'REVERSE',
   '证券买入': 'TRADE_BUY', '买入': 'TRADE_BUY', '证券卖出': 'TRADE_SELL', '卖出': 'TRADE_SELL',
   '银行转证券': 'CASH_DEPOSIT', '银行转入': 'CASH_DEPOSIT', '证券转银行': 'CASH_WITHDRAW', '银行转出': 'CASH_WITHDRAW',
+  '理财赎回': 'WEALTH_REDEEM', '天天宝赎回': 'WEALTH_REDEEM', '货基赎回': 'WEALTH_REDEEM',
+  '理财申购': 'WEALTH_SUBSCRIBE', '天天宝申购': 'WEALTH_SUBSCRIBE', '货基申购': 'WEALTH_SUBSCRIBE',
   '红利入账': 'DIVIDEND', '股息入账': 'DIVIDEND', '分红': 'DIVIDEND', '费用': 'FEE', '撤销': 'REVERSE',
 };
 function securityCode(raw: string, exchange: string): string {
@@ -143,8 +146,11 @@ export function parseTradeCsv(text: string, options: { accountId: string; broker
         event.reverses_event_id = `broker:${options.accountId}:${options.brokerId ?? 'unspecified'}:${reversesRaw}`;
       } else {
         event.cash_delta_cents = decimalToInteger(get('cash_delta'), 2, 'cash_delta');
-        if (type === 'CASH_WITHDRAW' || type === 'FEE') event.cash_delta_cents = -Math.abs(event.cash_delta_cents);
-        else event.cash_delta_cents = Math.abs(event.cash_delta_cents);
+        if (type === 'CASH_WITHDRAW' || type === 'FEE' || type === 'WEALTH_SUBSCRIBE') {
+          event.cash_delta_cents = -Math.abs(event.cash_delta_cents);
+        } else {
+          event.cash_delta_cents = Math.abs(event.cash_delta_cents);
+        }
       }
       if (get('cash_delta') && (type === 'TRADE_BUY' || type === 'TRADE_SELL')) event.cash_delta_cents = decimalToInteger(get('cash_delta'), 2, 'cash_delta');
       const rawId = get('event_id');

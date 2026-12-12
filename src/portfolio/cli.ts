@@ -734,8 +734,11 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
         }, { confirm: true, recordedBy });
         const skipRefresh = h.flag('no-refresh-brief');
         const outputPath = h.arg('output');
-        const refresh = skipRefresh
-          ? { refreshedDate: null, path: outputPath ?? dailyBriefPath(targetDate, dbPath), error: null, brief: null }
+        const legacyBriefPath = outputPath ?? dailyBriefPath(targetDate, dbPath);
+        const skipLegacyForS5 = !skipRefresh && s5Primary && !outputPath && !existsSync(legacyBriefPath);
+        const skipLegacyRefresh = skipRefresh || skipLegacyForS5;
+        const refresh = skipLegacyRefresh
+          ? { refreshedDate: null, path: legacyBriefPath, error: null, brief: null }
           : refreshDailyBriefCache({
               portfolioDb: db,
               dbPath,
@@ -764,7 +767,7 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
             { createIfMissing: s5Primary },
           );
         }
-        const effectiveBrief = refresh.brief ?? readDailyBrief(outputPath ?? dailyBriefPath(targetDate, dbPath));
+        const effectiveBrief = refresh.brief ?? readDailyBrief(legacyBriefPath);
         const executionReadiness = describeBriefReadiness({
           db,
           market,
@@ -777,8 +780,9 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
           date: targetDate,
           completeness: result.completeness,
           daily_brief_refresh: {
-            refreshed: !skipRefresh && refresh.error === null && refresh.refreshedDate !== null,
-            skipped: skipRefresh,
+            refreshed: !skipLegacyRefresh && refresh.error === null && refresh.refreshedDate !== null,
+            skipped: skipLegacyRefresh,
+            ...(skipLegacyForS5 ? { reason: 's5_primary_no_v3_brief' } : {}),
             date: refresh.refreshedDate,
             path: refresh.path,
             error: refresh.error,

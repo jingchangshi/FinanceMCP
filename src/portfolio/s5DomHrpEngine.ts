@@ -1740,6 +1740,7 @@ export function buildS5DomHrpReport(input: BuildS5DomHrpReportOptions): S5DomHrp
 
       // 3) REBALANCE_ADD: add S5 canonical (or eligible substitute) below target
       let remainingTotalCash = buyingPowerCents + wealthCents + projectedSellNetCents;
+      let remainingTotalLimitCash = buyingPowerCents + wealthCents + projectedSellNetCents;
 
       const addCandidates = activeManagedCanonical
         .map(canonicalCode => {
@@ -1825,11 +1826,17 @@ export function buildS5DomHrpReport(input: BuildS5DomHrpReportOptions): S5DomHrp
         let grossCents = lots * lotCostCents;
         let fees = calculateFees(grossCents, 'buy', feeRules);
         let totalRequired = grossCents + executionCostCents(fees);
-        while (lots > 0 && totalRequired > remainingTotalCash) {
+        let requiredCashAtLimitCents =
+          Math.ceil(grossCents * (1 + policy.buyChaseGuardBps / 10000)) + actualFeeCents(fees);
+        let fundingRequiredCents = Math.max(totalRequired, requiredCashAtLimitCents);
+        while (lots > 0 && (totalRequired > remainingTotalCash || fundingRequiredCents > remainingTotalLimitCash)) {
           lots -= 1;
           grossCents = lots * lotCostCents;
           fees = calculateFees(grossCents, 'buy', feeRules);
           totalRequired = grossCents + executionCostCents(fees);
+          requiredCashAtLimitCents =
+            Math.ceil(grossCents * (1 + policy.buyChaseGuardBps / 10000)) + actualFeeCents(fees);
+          fundingRequiredCents = Math.max(totalRequired, requiredCashAtLimitCents);
         }
 
         if (lots <= 0) {
@@ -1851,10 +1858,6 @@ export function buildS5DomHrpReport(input: BuildS5DomHrpReportOptions): S5DomHrp
           continue;
         }
 
-        const requiredCashAtLimitCents =
-          Math.ceil(grossCents * (1 + policy.buyChaseGuardBps / 10000)) + actualFeeCents(fees);
-        const fundingRequiredCents = Math.max(totalRequired, requiredCashAtLimitCents);
-
         let fundingStatus: S5FundingStatus;
         let executionWindow: S5ExecutionWindow;
         if (fundingRequiredCents <= remainingImmediateCash) {
@@ -1869,6 +1872,7 @@ export function buildS5DomHrpReport(input: BuildS5DomHrpReportOptions): S5DomHrp
         }
         remainingImmediateCash = Math.max(0, remainingImmediateCash - fundingRequiredCents);
         remainingRedemptionCash = Math.max(0, remainingRedemptionCash - fundingRequiredCents);
+        remainingTotalLimitCash -= fundingRequiredCents;
         remainingTotalCash -= totalRequired;
 
         const isSub = item.buyCode !== item.canonicalCode;
@@ -2197,7 +2201,12 @@ export function recordS5ShadowObservation(
     throw new Error('recordS5ShadowObservation: report.account_id is required');
   }
   researchDb.exec(S5_SHADOW_SCHEMA);
-  const { generated_at: _omitGeneratedAt, ...deterministicPayload } = report;
+  const { generated_at: _omitGeneratedAt, strategy, ...restReport } = report;
+  const { prospective_oos_days: _omitProspectiveOosDays, ...deterministicStrategy } = strategy;
+  const deterministicPayload = {
+    ...restReport,
+    strategy: deterministicStrategy,
+  };
   const reportJson = JSON.stringify(report);
   const reportSha256 = createHash('sha256')
     .update(JSON.stringify(deterministicPayload), 'utf8')

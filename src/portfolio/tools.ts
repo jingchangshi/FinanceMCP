@@ -81,6 +81,16 @@ function summaryTool(args: Record<string, any>): ToolResult {
     const summary = accountSummary(snapshot);
     const servedDate = unavailable || snapshotDateMismatch ? null : (replayed ? date : accountFields.baseline_as_of_trade_date);
     const declaration = isDemo ? null : readAccountCompleteness(db, account.account_id);
+    // 账本重放期间若存在截至当日的理财申购/赎回事件，则理财余额为动态重放值；
+    // 若从未发生理财事件，则仍等于基线快照的静态值（同时兼容既有未含理财事件的断言）。
+    const hasWealthLedgerEvents = Boolean(
+      replayed && date && db.prepare(
+        `SELECT 1 FROM account_event
+         WHERE account_id = ? AND occurred_on <= ?
+           AND event_type IN ('WEALTH_REDEEM', 'WEALTH_SUBSCRIBE')
+         LIMIT 1`,
+      ).get(account.account_id, date),
+    );
     const strategyRiskValue = summary.positions.reduce((value, position) => (
       value + (isRiskEquityHolding(position.ts_code) ? position.market_value_cents : 0)
     ), 0);
@@ -91,7 +101,7 @@ function summaryTool(args: Record<string, any>): ToolResult {
       as_of_trade_date: servedDate,
       account_state_basis: replayed ? 'ledger_reconstruction' : 'stored_snapshot',
       cash_basis: replayed ? 'ledger_balance' : 'stored_snapshot',
-      wealth_basis: 'stored_snapshot',
+      wealth_basis: hasWealthLedgerEvents ? 'ledger_replay' : 'stored_snapshot',
       reconstruction: state?.reconstruction ?? null,
       event_completeness: describeEventCoverage(declaration, servedDate),
       strategy_risk_exposure: {

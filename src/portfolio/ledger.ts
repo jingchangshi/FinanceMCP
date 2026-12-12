@@ -1149,6 +1149,8 @@ interface CashSettlement {
   /** 记录时/重放时推导的交收规则，用于输出标注。 */
   rule: SettlementRule;
   rule_assumed: boolean;
+  /** 该笔交收来源事件本身是否已被 REVERSE 撤销。 */
+  reversed?: boolean;
 }
 
 interface AppliedEffect {
@@ -1157,8 +1159,10 @@ interface AppliedEffect {
   qty_delta: number;
   cost_milli_delta: number;
   realized_cents_delta: number;
-  /** 本事件直接改动的可取现金（买为负、卖为已交收时为正）。 */
+  /** 本事件直接改动的可取现金（买/申购/费用为负、卖/赎回为已交收时为正）。 */
   settled_cash_delta: number;
+  /** 本事件从各未交收池消耗的金额明细；撤销时按是否已交收还原回未交收池或可取现金。 */
+  spent_settlements?: { event_id: string; amount: number }[] | null;
   /** 本事件改动的理财/天天宝余额（申购为正、赎回为负）。 */
   wealth_delta: number;
   /** 卖出资金进入未交收池时，对应 settlement 记录的事件 id。 */
@@ -1285,13 +1289,15 @@ class LedgerRunner {
     }
   }
 
-  /** 花钱：先用可取现金，再用当日卖出所得（可当日买入，不可当日取现）。 */
-  private spend(amount: number): void {
-    if (amount <= 0) return;
+  /** 花钱：先用可取现金，再用当日卖出所得（可当日买入/申购货币理财，不可当日取现）。 */
+  private spend(amount: number): { settled_delta: number; spent_settlements: { event_id: string; amount: number }[] } {
+    if (amount <= 0) return { settled_delta: 0, spent_settlements: [] };
     let rest = amount;
     const fromSettled = Math.min(Math.max(this.settled, 0), rest);
     this.settled -= fromSettled;
     rest -= fromSettled;
+    let totalFromSettled = fromSettled;
+    const spentSettlements: { event_id: string; amount: number }[] = [];
     if (rest > 0) {
       const items = [...this.settlements.values()]
         .filter(s => s.remaining > 0)
@@ -1300,10 +1306,15 @@ class LedgerRunner {
         if (rest <= 0) break;
         const take = Math.min(item.remaining, rest);
         item.remaining -= take;
+        spentSettlements.push({ event_id: item.event_id, amount: take });
         rest -= take;
       }
     }
-    if (rest > 0) this.settled -= rest; // 透支：余额转负，交给校验函数如实报出
+    if (rest > 0) {
+      this.settled -= rest; // 透支：余额转负，交给校验函数如实报出
+      totalFromSettled += rest;
+    }
+    return { settled_delta: -totalFromSettled, spent_settlements: spentSettlements };
   }
 
   private violation(code: string, detail: string, date: string | null, eventId: string | null, severity: 'error' | 'warning' = 'error'): void {
@@ -1346,12 +1357,14 @@ class LedgerRunner {
         p.cost_milli += costAdded;
         // 买入批次记录发生日：T+1 品种当日买入的份额不可卖（R2 A4）。
         p.lots.push({ date, quantity: q });
-        this.spend(cashOut);
+        const spent = this.spend(cashOut);
         this.totals.fees_cents += row.fee_cents;
         this.totals.taxes_cents += row.tax_cents;
         this.effects.set(row.event_id, {
           ts_code: code, qty_delta: q, cost_milli_delta: costAdded, realized_cents_delta: 0,
-          settled_cash_delta: -cashOut, wealth_delta: 0, settlement_id: null, split: null, restored_lots: null,
+          settled_cash_delta: spent.settled_delta,
+          spent_settlements: spent.spent_settlements.length > 0 ? spent.spent_settlements : null,
+          wealth_delta: 0, settlement_id: null, split: null, restored_lots: null,
           totals: { dividends: 0, fees: row.fee_cents, taxes: row.tax_cents, external_flow: 0 },
         });
         break;
@@ -1445,12 +1458,14 @@ class LedgerRunner {
       }
       case 'WEALTH_SUBSCRIBE': {
         const delta = row.cash_delta_cents;
-        this.settled += delta;
+        const spent = this.spend(-delta);
         this.wealth -= delta;
         this.wealthFlowByDate.set(date, (this.wealthFlowByDate.get(date) ?? 0) + delta);
         this.effects.set(row.event_id, {
           ts_code: null, qty_delta: 0, cost_milli_delta: 0, realized_cents_delta: 0,
-          settled_cash_delta: delta, wealth_delta: -delta, settlement_id: null, split: null, restored_lots: null,
+          settled_cash_delta: spent.settled_delta,
+          spent_settlements: spent.spent_settlements.length > 0 ? spent.spent_settlements : null,
+          wealth_delta: -delta, settlement_id: null, split: null, restored_lots: null,
           totals: { dividends: 0, fees: 0, taxes: 0, external_flow: 0 },
         });
         break;
@@ -1468,11 +1483,13 @@ class LedgerRunner {
       }
       case 'FEE': {
         const delta = row.cash_delta_cents;
-        this.spend(-delta);
+        const spent = this.spend(-delta);
         this.totals.fees_cents += -delta;
         this.effects.set(row.event_id, {
           ts_code: code, qty_delta: 0, cost_milli_delta: 0, realized_cents_delta: 0,
-          settled_cash_delta: delta, wealth_delta: 0, settlement_id: null, split: null, restored_lots: null,
+          settled_cash_delta: spent.settled_delta,
+          spent_settlements: spent.spent_settlements.length > 0 ? spent.spent_settlements : null,
+          wealth_delta: 0, settlement_id: null, split: null, restored_lots: null,
           totals: { dividends: 0, fees: -delta, taxes: 0, external_flow: 0 },
         });
         break;
@@ -1550,6 +1567,24 @@ class LedgerRunner {
             this.settled -= s.settled_part; // 已交收部分退回；未交收部分直接消失
             s.remaining = 0;
             s.released = true;
+            s.reversed = true;
+          }
+        }
+        if (eff.spent_settlements) {
+          for (const item of eff.spent_settlements) {
+            const s = this.settlements.get(item.event_id);
+            if (!s) {
+              this.settled += item.amount;
+            } else if (s.reversed) {
+              // 原卖出交收已被撤销且未扣回已消耗的未交收部分：撤销本次支出时不再额外补回现金。
+            } else if (s.released) {
+              // 该交收池已到期交收：恢复到可取现金，并同步计入 settled_part 保持后续撤销一致。
+              this.settled += item.amount;
+              s.settled_part += item.amount;
+            } else {
+              // 该交收池尚未到期交收：原样放回未交收池，保持 T+1 不可取现语义。
+              s.remaining += item.amount;
+            }
           }
         }
         this.settled -= eff.settled_cash_delta;

@@ -13,7 +13,11 @@ import { confirmRealAccount, initBaseline, recordEvent, validateLedger } from '.
 import { writeDailyBrief } from '../build/portfolio/dailyBrief.js';
 import { evaluateBuyExecutionGuard } from '../build/portfolio/executionGuard.js';
 import { buildIntradayMiddayCheck } from '../build/portfolio/middayCheck.js';
-import { buildS5DomHrpReport, renderS5DomHrpMarkdown } from '../build/portfolio/s5DomHrpEngine.js';
+import {
+  buildS5DomHrpReport,
+  recordS5ShadowObservation,
+  renderS5DomHrpMarkdown,
+} from '../build/portfolio/s5DomHrpEngine.js';
 import { recordS5AdmissionAction } from '../build/portfolio/s5Policy.js';
 import { startS5Transition } from '../build/portfolio/s5TransitionGlide.js';
 import { weekdays } from './ashare-fixture.mjs';
@@ -904,4 +908,228 @@ test('P1-4 & P2-5: execution cash buffer accounts for sell/buy slippage and +2% 
   const md = renderS5DomHrpMarkdown(tightReport);
   assert.ok(md.includes('已交收现金:'), 'markdown must show settled cash explicitly');
   assert.ok(md.includes('可用购买力（含未交收）:'), 'markdown must label buying_power_cents accurately');
+});
+
+test('R2 P0-2: repeated buildS5DomHrpReport -> recordS5ShadowObservation on same date produces identical report_sha256 despite prospective_oos_days incrementing 0 -> 1', t => {
+  const { marketDb, portfolioDb, researchDb, admissionDbPath, prevDate } = setupFixture(t);
+
+  const report1 = buildS5DomHrpReport({
+    portfolioDb,
+    ashareDb: marketDb,
+    researchDb,
+    accountId: 'real-main',
+    asOf: prevDate,
+    admissionDbPath,
+  });
+  assert.equal(report1.status, 'OK');
+  assert.equal(report1.strategy.prospective_oos_days, 0);
+
+  const obs1 = recordS5ShadowObservation(researchDb, report1);
+  assert.equal(obs1.inserted, true);
+  assert.equal(obs1.duplicate, false);
+  assert.equal(obs1.conflict, false);
+  assert.equal(obs1.superseded, false);
+
+  // Rebuild on the exact same trade date with zero data/ledger changes; prospective_oos_days increments to 1
+  const report2 = buildS5DomHrpReport({
+    portfolioDb,
+    ashareDb: marketDb,
+    researchDb,
+    accountId: 'real-main',
+    asOf: prevDate,
+    admissionDbPath,
+  });
+  assert.equal(report2.status, 'OK');
+  assert.equal(report2.strategy.prospective_oos_days, 1);
+
+  // Recording again WITHOUT allowSupersede must hash identically and return duplicate: true, conflict: false
+  const obs2 = recordS5ShadowObservation(researchDb, report2);
+  assert.equal(obs2.report_sha256, obs1.report_sha256);
+  assert.equal(obs2.observation_id, obs1.observation_id);
+  assert.equal(obs2.inserted, false);
+  assert.equal(obs2.duplicate, true);
+  assert.equal(obs2.conflict, false);
+  assert.equal(obs2.superseded, false);
+
+  const revCount = researchDb.prepare('SELECT COUNT(*) AS n FROM s5_shadow_observation_revisions').get().n;
+  assert.equal(revCount, 0, 'idempotent re-run must not pollute s5_shadow_observation_revisions');
+});
+
+test('R2 P1-2: BUY lot sizing respects +2% limit-price cash budget so zero-sell account never emits FUNDING_DEPENDENT_ON_SELLS', t => {
+  const buyingPowerCents = 6_900_000; // ¥69,000
+  const { marketDb, portfolioDb, researchDb, admissionDbPath, prevDate } = setupFixture(t, {
+    positions: [],
+    cashCents: buyingPowerCents,
+    wealthCents: 0,
+  });
+
+  const report = buildS5DomHrpReport({
+    portfolioDb,
+    ashareDb: marketDb,
+    researchDb,
+    accountId: 'real-main',
+    asOf: prevDate,
+    admissionDbPath,
+  });
+  assert.equal(report.status, 'OK');
+  assert.equal(report.account.buying_power_cents, buyingPowerCents);
+  assert.equal(report.account.wealth_cents, 0);
+
+  const sellLegs = report.legs.filter(l => l.side === 'SELL');
+  const buyLegs = report.legs.filter(l => l.side === 'BUY');
+  assert.equal(sellLegs.length, 0, 'expected zero sell legs');
+  assert.ok(buyLegs.length > 0, 'expected nonzero buy legs for initial entry');
+
+  const badFundingLegs = buyLegs.filter(l => l.funding_status === 'FUNDING_DEPENDENT_ON_SELLS');
+  assert.equal(
+    badFundingLegs.length,
+    0,
+    `zero-sell account must never emit FUNDING_DEPENDENT_ON_SELLS: ${JSON.stringify(badFundingLegs.map(l => l.ts_code))}`,
+  );
+  assert.ok(
+    buyLegs.every(l => l.funding_status === 'CASH_READY'),
+    `all buy legs with wealth=0 and zero sells must be CASH_READY, got ${JSON.stringify(buyLegs.map(l => `${l.ts_code}:${l.funding_status}`))}`,
+  );
+
+  const totalLimitCostCents = buyLegs.reduce(
+    (sum, leg) =>
+      sum + Math.ceil(leg.gross_cents * (1 + (leg.buy_chase_guard_bps ?? 0) / 10000)) + actualFeeCents(leg.fees),
+    0,
+  );
+  assert.ok(
+    totalLimitCostCents <= buyingPowerCents,
+    `sum of +2% limit-price buy costs + fees (${totalLimitCostCents}) must be <= buyingPower (${buyingPowerCents})`,
+  );
+});
+
+test('R2 P1-3: middayCheck invalidates cached broker_blocked=false brief and blocks execution on same-day wealth_negative violation', async t => {
+  const { marketDb, portfolioDb, researchDb, admissionDbPath, briefDir, prevDate, todayDate, closeOnPrev } = setupFixture(t, {
+    cashCents: 1_000_000,
+    wealthCents: 2_000_000,
+  });
+
+  const priorReport = buildS5DomHrpReport({
+    portfolioDb,
+    ashareDb: marketDb,
+    researchDb,
+    accountId: 'real-main',
+    asOf: prevDate,
+    admissionDbPath,
+  });
+  assert.equal(priorReport.status, 'OK');
+  assert.equal(priorReport.broker_blocked, false);
+  writeDailyBrief(join(briefDir, `s5-${prevDate}.json`), priorReport);
+
+  // Today user records an erroneous over-redemption exceeding ¥20,000 wealth -> wealth_negative!
+  recordEvent(portfolioDb, {
+    event_id: 'erroneous-over-redeem-r2-p13',
+    account_id: 'real-main',
+    event_type: 'WEALTH_REDEEM',
+    occurred_on: todayDate,
+    cash_delta_cents: 5_000_000,
+    source: 'synthetic',
+    note: 'erroneous over-redeem causing wealth_negative',
+  });
+  const validation = validateLedger(portfolioDb, 'real-main');
+  assert.equal(validation.ok, false);
+  assert.ok(validation.violations.some(v => v.code === 'wealth_negative'));
+
+  const quotes = buildQuotes(priorReport, todayDate, closeOnPrev);
+  const res = await buildIntradayMiddayCheck({
+    portfolioDb,
+    marketDb,
+    researchDb,
+    accountId: 'real-main',
+    briefDir,
+    nowMs: shanghaiMs(todayDate, 10, 30),
+    strategy: 's5',
+    fetchQuotes: async () => quotes,
+  });
+
+  assert.equal(res.brief_stale_invalidated, true, 'must invalidate cached brief when live priorEval.ok flips to false');
+  assert.equal(res.brief_source, 'recomputed');
+  assert.equal(res.can_execute, false, 'same-day ledger violation must force can_execute = false');
+  assert.ok(
+    res.warnings.some(w => w.startsWith('broker_blocked:')),
+    `expected broker_blocked warning, got ${JSON.stringify(res.warnings)}`,
+  );
+  assert.ok(res.planned_legs_check.length > 0, 'expected planned legs to be checked');
+  assert.ok(
+    res.planned_legs_check.every(l => l.verdict === 'BLOCKED_NOT_ADMITTED'),
+    'all planned legs must be blocked when broker_blocked is active',
+  );
+});
+
+test('R2 P2-3c: same-day bought substitute ETF (159330.SZ) displays canonical 510300.SH target_weight in middayCheck.holdings_live', async t => {
+  const { marketDb, portfolioDb, researchDb, admissionDbPath, briefDir, prevDate, todayDate, closeOnPrev } = setupFixture(t, {
+    extraCodes: ['516080.SH', '159330.SZ'],
+    cashCents: 10_000_000,
+  });
+
+  const priorReport = buildS5DomHrpReport({
+    portfolioDb,
+    ashareDb: marketDb,
+    researchDb,
+    accountId: 'real-main',
+    asOf: prevDate,
+    admissionDbPath,
+  });
+  const canonicalTargetWeight = priorReport.allocation.target_weights['510300.SH'] ?? 0;
+  assert.ok(canonicalTargetWeight > 0, `expected positive 510300.SH target_weight, got ${canonicalTargetWeight}`);
+  assert.equal(
+    priorReport.holdings.some(h => h.ts_code === '159330.SZ'),
+    false,
+    '159330.SZ must not be held on prevDate prior to same-day buy',
+  );
+  writeDailyBrief(join(briefDir, `s5-${prevDate}.json`), priorReport);
+
+  // Record same-day buy of substitute ETF 159330.SZ
+  const subPx = closeOnPrev.get('159330.SZ');
+  const subPxMilli = Math.round(subPx * 1000);
+  const qty = 2_000;
+  const grossCents = Math.round((qty * subPxMilli) / 10);
+  recordEvent(portfolioDb, {
+    event_id: 'same-day-sub-buy-159330',
+    account_id: 'real-main',
+    event_type: 'TRADE_BUY',
+    occurred_on: todayDate,
+    ts_code: '159330.SZ',
+    quantity: qty,
+    price_milli: subPxMilli,
+    gross_cents: grossCents,
+    fee_cents: 100,
+    tax_cents: 0,
+    source: 'synthetic',
+    note: 'same-day buy of 159330.SZ substitute for 510300.SH',
+  });
+
+  const quotes = buildQuotes(
+    priorReport,
+    todayDate,
+    closeOnPrev,
+    new Map([
+      ['159330.SZ', quoteRow({ ts_code: '159330.SZ', name: '沪深300ETF华夏', trade_date: todayDate, close: subPx, pre_close: subPx, pct_chg: 0 })],
+    ]),
+  );
+  const res = await buildIntradayMiddayCheck({
+    portfolioDb,
+    marketDb,
+    researchDb,
+    accountId: 'real-main',
+    briefDir,
+    nowMs: shanghaiMs(todayDate, 10, 30),
+    strategy: 's5',
+    fetchQuotes: async () => quotes,
+  });
+
+  assert.equal(res.status, 'OK');
+  const subHolding = res.holdings_live.find(h => h.ts_code === '159330.SZ');
+  assert.ok(subHolding, '159330.SZ should appear in holdings_live');
+  assert.equal(subHolding.role, 'S5_SUBSTITUTE');
+  assert.ok(subHolding.target_weight > 0, `substitute ETF target_weight must be > 0, got ${subHolding.target_weight}`);
+  assert.equal(
+    subHolding.target_weight,
+    canonicalTargetWeight,
+    'substitute ETF 159330.SZ must display canonical 510300.SH target_weight',
+  );
 });

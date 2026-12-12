@@ -141,20 +141,35 @@ etf_readiness() {
         | select(($e | startswith("fund_daily_history")) | not)
         | select(($e | contains($date)) or ([$codes[] as $c | select($e | contains($c))] | length > 0))
         | $e ];
+    def check_entry($c; $prefix):
+      items($c.expected) as $expected
+      | items($c.ready) as $ready
+      | items($c.no_upstream_bar) as $confirmed
+      | if ($expected | length) == 0 then ($prefix + "expected_set_missing")
+        elif ((($ready + $confirmed) | sort) != ($expected | sort)) then ($prefix + "verified_set_incomplete")
+        elif (items($c.missing) | length) > 0 then ($prefix + "coverage_missing_items")
+        elif (items($c.errors) | length) > 0 then ($prefix + "coverage_errors")
+        elif (relevant_errors($d; $expected) | length) > 0 then ($prefix + "etf_errors")
+        elif ($confirmed | length) > 0 then "ready_with_suspended"
+        else "ready"
+        end;
     if (.etf | type) != "object" then "etf_section_missing"
     elif (.etf.coverage | type) != "object" then "coverage_missing"
     elif (.etf.coverage[$d] | type) != "object" then "coverage_entry_missing"
-    else .etf.coverage[$d] as $c
-      | items($c.expected) as $expected
-      | items($c.ready) as $ready
-      | items($c.no_upstream_bar) as $confirmed
-      | if ($expected | length) == 0 then "expected_set_missing"
-        elif ((($ready + $confirmed) | sort) != ($expected | sort)) then "verified_set_incomplete"
-        elif (items($c.missing) | length) > 0 then "coverage_missing_items"
-        elif (items($c.errors) | length) > 0 then "coverage_errors"
-        elif (relevant_errors($d; $expected) | length) > 0 then "etf_errors"
-        elif ($confirmed | length) > 0 then "ready_with_suspended"
-        else "ready"
+    else
+      check_entry(.etf.coverage[$d]; "") as $v3_state
+      | if ($v3_state != "ready" and $v3_state != "ready_with_suspended") then $v3_state
+        elif (.etf | has("s5_coverage") and .s5_coverage != null) then
+          if (.etf.s5_coverage | type) != "object" then "s5_coverage_missing"
+          elif (.etf.s5_coverage[$d] | type) != "object" then "s5_coverage_entry_missing"
+          else
+            check_entry(.etf.s5_coverage[$d]; "s5_") as $s5_state
+            | if ($s5_state != "ready" and $s5_state != "ready_with_suspended") then $s5_state
+              elif ($v3_state == "ready_with_suspended" or $s5_state == "ready_with_suspended") then "ready_with_suspended"
+              else "ready"
+              end
+          end
+        else $v3_state
         end
     end' "$1" 2>/dev/null
 }
@@ -215,7 +230,7 @@ while :; do
     if [ "$daily_accepted" = "1" ] && [ "$REPORT_DATE" = "$EXPECTED_DATE" ] \
       && [ "$report_ok" = "1" ] && [ "$etf_ok" = "1" ]; then
       if [ "$ETF_STATE" = "ready_with_suspended" ]; then
-        echo "finance-ashare unified WARNING: confirmed no upstream bar (suspended/not listed): $(jq -r --arg d "$REPORT_DATE" '.etf.coverage[$d].no_upstream_bar | join(",")' "$DAILY_JSON" 2>/dev/null || echo "?") - treated as verified" >&2
+        echo "finance-ashare unified WARNING: confirmed no upstream bar (suspended/not listed): $(jq -r --arg d "$REPORT_DATE" '((.etf.coverage[$d].no_upstream_bar // []) + (.etf.s5_coverage[$d].no_upstream_bar // [])) | unique | join(",")' "$DAILY_JSON" 2>/dev/null || echo "?") - treated as verified" >&2
       fi
       nav_errs="$(jq -r '.etf.fund_nav.errors // [] | length' "$DAILY_JSON" 2>/dev/null || echo 0)"
       if [ "${nav_errs:-0}" != "0" ]; then

@@ -439,3 +439,200 @@ test('P1-5 Test 3: all 15 S5 ETFs (including 6 core non-candidate ETFs) are cove
     db.close();
   }
 });
+
+test('P1-5 Test 4: 120d windowed resolveFundAdj, backfillS5EtfHistory, and syncEtfForDaily heal a 400-day discontinuity at D_350 across ALL 400 rows without shifting cliff to startDate-1', async () => {
+  const db = openAshareDb(join(tempDir, 'p15-windowed-heal.sqlite'));
+  const originalFetch = globalThis.fetch;
+  try {
+    const { days, calRows } = buildTradingCalendar('20250102', 400);
+    upsertRows(db, 'trade_cal', ['cal_date', 'is_open', 'pretrade_date'], calRows);
+
+    const dividendIdx = 120;
+    const cliffIdx = 350;
+    const windowStartIdx = 315; // ~120 calendar days before days[399]
+    const { divBars } = generateTwinSeries(days, { dividendIdx, dividendFactor: 0.96 });
+    const allCodes = [...new Set([...ETF_UNIVERSE, ...S5_DOM_HRP_ALL_CODES])];
+
+    upsertRows(
+      db,
+      'fund_basic',
+      ['ts_code', 'name', 'market', 'status'],
+      allCodes.map(ts_code => ({ ts_code, name: `测试ETF${ts_code}`, market: 'E', status: 'L' })),
+    );
+    db.prepare("INSERT OR REPLACE INTO fund_sync_log(dataset, key, rows, status, message, synced_at) VALUES ('fund_basic','market=E',20,'ok','',?)")
+      .run(new Date().toISOString());
+
+    upsertRows(
+      db,
+      'fund_daily',
+      ['ts_code', 'trade_date', 'open', 'high', 'low', 'close', 'pre_close', 'change', 'pct_chg', 'vol', 'amount'],
+      divBars,
+    );
+
+    const seedCorruptedCliffAt350 = () => {
+      const corrupted = days.map((d, i) => ({
+        ts_code: '510300.SH',
+        trade_date: d,
+        adj_factor: i < dividendIdx ? 1.0 : i < cliffIdx ? 1.0417 : 1.0,
+      }));
+      upsertRows(db, 'fund_adj', ['ts_code', 'trade_date', 'adj_factor'], corrupted);
+    };
+
+    // (1) Historical query strictly before D_350 must NOT be perturbed by the future discontinuity at D_350.
+    seedCorruptedCliffAt350();
+    const preCliffHistorical = await resolveFundAdj(db, '510300.SH', days[200], days[340]);
+    assert.equal(preCliffHistorical.length, 340 - 200 + 1, 'future cliff at D_350 must not trigger discontinuity for endDate=D_340');
+    assert.equal(preCliffHistorical[0].trade_date, days[200]);
+    assert.equal(preCliffHistorical.at(-1).trade_date, days[340]);
+
+    // (2) Windowed resolveFundAdj(D_315..D_399) detects the cliff at D_350 and returns ALL 400 rows <= endDate.
+    const healedWindow = await resolveFundAdj(db, '510300.SH', days[windowStartIdx], days[399]);
+    assert.equal(healedWindow.length, 400, 'discontinuity heal must emit all 400 rows <= endDate, not truncate at startDate');
+    assert.equal(healedWindow[0].trade_date, days[0]);
+    assert.equal(healedWindow.at(-1).trade_date, days[399]);
+    const directMap = new Map(healedWindow.map(r => [r.trade_date, r.adj_factor]));
+    const directCheck = maxAdjReturnDiscrepancy(divBars, directMap);
+    assert.ok(directCheck.maxErr < 1e-6, `windowed resolveFundAdj heal failed: maxErr=${directCheck.maxErr} on ${directCheck.worstDate}`);
+
+    // (3) Windowed backfillS5EtfHistory(startDate=D_315, endDate=D_399) must persist ALL 400 self-healed rows
+    // (must NOT filter out r.trade_date < startDate and shift the cliff to D_314 -> D_315).
+    seedCorruptedCliffAt350();
+    const asOf = days[399];
+    const postCloseMs = Date.parse(`${asOf.slice(0, 4)}-${asOf.slice(4, 6)}-${asOf.slice(6, 8)}T16:00:00+08:00`);
+    const bfSummary = await backfillS5EtfHistory(
+      db,
+      async (api, params, activeDb) => {
+        if (api === 'fund_daily') return divBars.slice(windowStartIdx);
+        if (api === 'fund_adj') return fetchFreeDataset('fund_adj', params, activeDb);
+        return [];
+      },
+      { codes: ['510300.SH'], startDate: days[windowStartIdx], endDate: asOf, nowMs: postCloseMs },
+    );
+    assert.equal(bfSummary.errors.length, 0, JSON.stringify(bfSummary.errors));
+    assert.equal(bfSummary.fund_adj_rows['510300.SH'], 400);
+    const bfPersisted = new Map(
+      db.prepare('SELECT trade_date, adj_factor FROM fund_adj WHERE ts_code = ? ORDER BY trade_date')
+        .all('510300.SH')
+        .map(r => [r.trade_date, Number(r.adj_factor)]),
+    );
+    const bfCheck = maxAdjReturnDiscrepancy(divBars, bfPersisted);
+    assert.ok(bfCheck.maxErr < 1e-6, `windowed backfillS5EtfHistory shifted cliff: maxErr=${bfCheck.maxErr} on ${bfCheck.worstDate}`);
+    assert.equal(bfPersisted.get(days[windowStartIdx - 1]), 1.0);
+    assert.equal(bfPersisted.get(days[windowStartIdx]), 1.0);
+    assert.equal(bfPersisted.get(days[0]), 0.96);
+
+    // (4) 120-day syncEtfForDaily on asOf heals ALL 400 rows in SQLite with zero cliff at D_314 -> D_315.
+    seedCorruptedCliffAt350();
+    const targetBar = divBars[399];
+    const tsSec = Math.floor(Date.parse(`${asOf.slice(0, 4)}-${asOf.slice(4, 6)}-${asOf.slice(6, 8)}T15:00:00+08:00`) / 1000);
+    clearFreeProviderCache();
+    globalThis.fetch = async url => {
+      const u = String(url);
+      if (u.startsWith('https://push2.eastmoney.com/api/qt/clist/get')) {
+        const pn = Number(new URL(u).searchParams.get('pn') || '1');
+        if (pn > 1) return new Response(JSON.stringify({ data: { total: allCodes.length, diff: [] } }), { status: 200 });
+        const diff = allCodes.map(tsCode => {
+          const [code, suffix] = tsCode.split('.');
+          const bar = tsCode === '510300.SH' ? targetBar : { close: 2.0, open: 1.99, high: 2.02, low: 1.98, pre_close: 1.99, pct_chg: 0.5, change: 0.01 };
+          return {
+            f2: bar.close, f3: bar.pct_chg, f4: bar.change, f5: 50000, f6: 100000000,
+            f12: code, f13: suffix === 'SH' ? 1 : 0, f14: `测试${tsCode}`,
+            f15: bar.high, f16: bar.low, f17: bar.open, f18: bar.pre_close, f124: tsSec,
+          };
+        });
+        return new Response(JSON.stringify({ data: { total: diff.length, diff } }), { status: 200 });
+      }
+      if (u.startsWith('https://qt.gtimg.cn/q=')) {
+        const syms = u.slice('https://qt.gtimg.cn/q='.length).split(',');
+        const lines = [];
+        for (const sym of syms) {
+          const tsCode = `${sym.slice(2)}.${sym.slice(0, 2).toUpperCase()}`;
+          if (!allCodes.includes(tsCode)) continue;
+          const bar = tsCode === '510300.SH' ? targetBar : { close: 2.0, open: 1.99, high: 2.02, low: 1.98, pre_close: 1.99 };
+          const f = new Array(55).fill('0');
+          f[1] = `测试${tsCode}`; f[2] = tsCode.slice(0, 6);
+          f[3] = String(bar.close); f[4] = String(bar.pre_close); f[5] = String(bar.open); f[6] = '50000';
+          f[30] = `${asOf}150000`; f[33] = String(bar.high); f[34] = String(bar.low); f[44] = '10';
+          lines.push(`v_${sym}="${f.join('~')}";`);
+        }
+        return new Response(lines.join('\n'), { status: 200 });
+      }
+      if (u.startsWith('https://api.fund.eastmoney.com/f10/lsjz')) {
+        const iso = `${asOf.slice(0, 4)}-${asOf.slice(4, 6)}-${asOf.slice(6, 8)}`;
+        return new Response(JSON.stringify({ Data: { LSJZList: [{ FSRQ: iso, DWJZ: '2.01', LJJZ: '2.01' }] } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ data: {} }), { status: 200 });
+    };
+
+    const dailySummary = await syncEtfForDaily(db, asOf, { refreshFrom: asOf, days: 1 });
+    assert.equal(dailySummary.fund_adj['510300.SH'], 400, '120d syncEtfForDaily must write all 400 healed fund_adj rows');
+    const syncedMap = new Map(
+      db.prepare('SELECT trade_date, adj_factor FROM fund_adj WHERE ts_code = ? ORDER BY trade_date')
+        .all('510300.SH')
+        .map(r => [r.trade_date, Number(r.adj_factor)]),
+    );
+    assert.equal(syncedMap.size, 400);
+    const syncedCheck = maxAdjReturnDiscrepancy(divBars, syncedMap);
+    assert.ok(syncedCheck.maxErr < 1e-6, `syncEtfForDaily left cliff: maxErr=${syncedCheck.maxErr} on ${syncedCheck.worstDate}`);
+    assert.equal(syncedMap.get(days[0]), 0.96);
+    assert.equal(syncedMap.get(days[windowStartIdx - 1]), 1.0);
+    assert.equal(syncedMap.get(days[windowStartIdx]), 1.0);
+    assert.equal(syncedMap.get(days[cliffIdx - 1]), 1.0);
+    assert.equal(syncedMap.get(days[cliffIdx]), 1.0);
+  } finally {
+    clearFreeProviderCache();
+    globalThis.fetch = originalFetch;
+    db.close();
+  }
+});
+
+test('P1-5 Test 5: adj_factor < 1.0 (e.g. 0.45 and 0.20) with 6-decimal rounding does not falsely re-trigger discontinuity on repeated calls', async () => {
+  const db = openAshareDb(join(tempDir, 'p15-sub1-precision.sqlite'));
+  try {
+    const { days, calRows } = buildTradingCalendar('20250102', 200);
+    upsertRows(db, 'trade_cal', ['cal_date', 'is_open', 'pretrade_date'], calRows);
+
+    for (const { tsCode, anchor, dividendFactor } of [
+      { tsCode: '510300.SH', anchor: 0.45, dividendFactor: 1 / 1.07 },
+      { tsCode: '510500.SH', anchor: 0.2, dividendFactor: 1 / 1.037 },
+    ]) {
+      const dividendIdx = 60;
+      const { divBars } = generateTwinSeries(days, { dividendIdx, dividendFactor });
+      const codeBars = divBars.map(b => ({ ...b, ts_code: tsCode }));
+      upsertRows(
+        db,
+        'fund_daily',
+        ['ts_code', 'trade_date', 'open', 'high', 'low', 'close', 'pre_close', 'change', 'pct_chg', 'vol', 'amount'],
+        codeBars,
+      );
+      // Seed recent anchor strictly below 1.0.
+      upsertRows(
+        db,
+        'fund_adj',
+        ['ts_code', 'trade_date', 'adj_factor'],
+        days.slice(180).map(d => ({ ts_code: tsCode, trade_date: d, adj_factor: anchor })),
+      );
+
+      // First full-range call computes 6-decimal rounded prefix and persists it.
+      const firstRows = await resolveFundAdj(db, tsCode, days[0], days[199]);
+      assert.equal(firstRows.length, 200);
+      const expectedPrefix = Number((anchor * dividendFactor).toFixed(6));
+      assert.equal(firstRows[0].adj_factor, expectedPrefix, `${tsCode} must round to 6 decimals`);
+      assert.equal(firstRows[dividendIdx].adj_factor, anchor);
+      upsertRows(db, 'fund_adj', ['ts_code', 'trade_date', 'adj_factor'], firstRows);
+
+      // Repeated windowed call must NOT falsely trigger hasExistingDiscontinuity (must return only the 50-day window).
+      const secondRows = await resolveFundAdj(db, tsCode, days[150], days[199]);
+      assert.equal(
+        secondRows.length,
+        50,
+        `${tsCode} (anchor=${anchor}) falsely re-triggered discontinuity on repeated call (got ${secondRows.length} rows instead of 50)`,
+      );
+      assert.equal(secondRows[0].trade_date, days[150]);
+      assert.equal(secondRows.at(-1).trade_date, days[199]);
+      assert.equal(secondRows[0].adj_factor, anchor);
+    }
+  } finally {
+    db.close();
+  }
+});

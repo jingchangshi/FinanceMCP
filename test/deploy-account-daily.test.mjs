@@ -131,7 +131,7 @@ test('single-track S5 mode skips V3 record/brief/review and writes S5 handoff JS
 if [ "$1" = info ]; then exit 0; fi
 printf '%s\\n' "$*" >> "$CALLS"
 case "$*" in
-  *portfolio-s5-shadow-observe*) printf '%s\\n' '{"as_of":"20261113","inserted":true}'; exit \${MOCK_OBS_RC:-0} ;;
+  *portfolio-s5-shadow-observe*) printf '%s\\n' "\${MOCK_OBS_JSON:-{\\"observation\\":{\\"as_of\\":\\"20261113\\"},\\"report_summary\\":{\\"as_of\\":\\"20261113\\"},\\"inserted\\":true}}"; exit \${MOCK_OBS_RC:-0} ;;
   *portfolio-s5-report*) printf '%s\\n' '{"ok":true,"as_of":"20261113"}'; exit \${MOCK_REP_RC:-0} ;;
 esac
 exit 99
@@ -139,11 +139,14 @@ exit 99
   );
   chmodSync(join(dir, 'docker'), 0o755);
 
-  // Without explicit date: reads .as_of from observe output
+  const baseEnv = { ...process.env };
+  delete baseEnv.ASHARE_EXPECTED_TRADE_DATE;
+
+  // Without explicit date: extracts obs_date from nested report_summary.as_of / observation.as_of (no top-level .as_of)
   const res1 = spawnSync('/bin/sh', [join(process.cwd(), 'deploy/ashare/run-account-daily.sh')], {
     encoding: 'utf8',
     env: {
-      ...process.env,
+      ...baseEnv,
       PATH: `${dir}:${process.env.PATH}`,
       CALLS: calls,
       ASHARE_PRIVATE_HOST_DIR: dir,
@@ -167,12 +170,38 @@ exit 99
     strategy_mode: 's5',
   });
 
+  // Without explicit date and without report_summary: falls back to nested observation.as_of
+  writeFileSync(calls, '');
+  const resObsOnly = spawnSync('/bin/sh', [join(process.cwd(), 'deploy/ashare/run-account-daily.sh')], {
+    encoding: 'utf8',
+    env: {
+      ...baseEnv,
+      PATH: `${dir}:${process.env.PATH}`,
+      CALLS: calls,
+      ASHARE_PRIVATE_HOST_DIR: dir,
+      ASHARE_SG_REEXEC: '1',
+      ASHARE_PRIMARY_STRATEGY: 's5',
+      MOCK_OBS_JSON: '{"observation":{"as_of":"20261115"},"inserted":true}',
+    },
+  });
+  assert.equal(resObsOnly.status, 0, resObsOnly.stderr);
+  const cObsOnly = readFileSync(calls, 'utf8').trim().split('\n');
+  assert.equal(cObsOnly.length, 2);
+  assert.match(cObsOnly[1], /portfolio-s5-report --account real-main --date 20261115 --format json --output \/private\/daily-briefs\/s5-20261115\.json/);
+  const obsOutMatch = resObsOnly.stdout.match(/^ACCOUNT_OUT=(.+)$/m);
+  assert.ok(obsOutMatch);
+  assert.deepEqual(JSON.parse(readFileSync(obsOutMatch[1], 'utf8')), {
+    as_of_trade_date: '20261115',
+    private_output: '/private/daily-briefs/s5-20261115.json',
+    strategy_mode: 's5',
+  });
+
   // With explicit date and observe failure: still runs report and exits with obs_rc
   writeFileSync(calls, '');
   const res2 = spawnSync('/bin/sh', [join(process.cwd(), 'deploy/ashare/run-account-daily.sh')], {
     encoding: 'utf8',
     env: {
-      ...process.env,
+      ...baseEnv,
       PATH: `${dir}:${process.env.PATH}`,
       CALLS: calls,
       ASHARE_PRIVATE_HOST_DIR: dir,

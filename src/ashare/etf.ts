@@ -1785,10 +1785,11 @@ export async function backfillS5EtfHistory(
       }
 
       try {
+        // Keep all self-healed rows with trade_date <= closedAdjEndDate (do not drop rows
+        // before startDate when resolveFundAdj emits a full-history healing curve).
         const adjRows = (await router('fund_adj', { ts_code: code, start_date: startDate, end_date: closedAdjEndDate }, db))
           .filter(
             r => r.trade_date
-              && r.trade_date >= startDate
               && r.trade_date <= closedAdjEndDate
               && isFinalAshareClose(r.trade_date, nowMs)
               && r.adj_factor != null

@@ -1159,10 +1159,10 @@ export async function resolveFundAdj(
     if (bar.close > 0) prevClose = bar.close;
   }
 
-  // 2) Detect any internal stitch/scale discontinuity in existing fund_adj vs rawFactors,
-  // and locate the latest existing anchor (preferring trade_date <= endDate so future rows
-  // never perturb past queries; falling back to the latest post-endDate existing bar when
-  // backfilling a prefix strictly before existing data).
+  // 2) Detect any internal stitch/scale discontinuity in existing fund_adj vs rawFactors
+  // strictly for trade_date <= endDate (so future rows never perturb historical queries),
+  // and locate the latest existing anchor (preferring trade_date <= endDate; falling back to
+  // the latest post-endDate existing bar when backfilling a prefix strictly before existing data).
   let hasExistingDiscontinuity = false;
   let prevExistingIdx = -1;
   let anchorIdx = -1;
@@ -1171,17 +1171,21 @@ export async function resolveFundAdj(
     const d = dailyBars[i].trade_date;
     const existing = existingByDate.get(d);
     if (existing && existing > 0) {
-      if (d <= endDate) anchorIdx = i;
-      else postEndAnchorIdx = i;
-      if (prevExistingIdx >= 0) {
-        const prevExisting = existingByDate.get(dailyBars[prevExistingIdx].trade_date)!;
-        const existingRatio = existing / prevExisting;
-        const rawRatio = rawFactors[i] / rawFactors[prevExistingIdx];
-        if (rawRatio > 0 && Math.abs(existingRatio / rawRatio - 1) > 1e-4) {
-          hasExistingDiscontinuity = true;
+      if (d <= endDate) {
+        anchorIdx = i;
+        if (prevExistingIdx >= 0) {
+          const prevExisting = existingByDate.get(dailyBars[prevExistingIdx].trade_date)!;
+          const existingRatio = existing / prevExisting;
+          const rawRatio = rawFactors[i] / rawFactors[prevExistingIdx];
+          const relTol = Math.max(1e-4, 2e-4 / Math.max(1e-6, Math.min(existing, prevExisting)));
+          if (rawRatio > 0 && Math.abs(existingRatio / rawRatio - 1) > relTol) {
+            hasExistingDiscontinuity = true;
+          }
         }
+        prevExistingIdx = i;
+      } else {
+        postEndAnchorIdx = i;
       }
-      prevExistingIdx = i;
     }
   }
 
@@ -1202,19 +1206,22 @@ export async function resolveFundAdj(
   }
 
   // 3) Emit continuous adjusted factors for [startDate, endDate]. When existing rows have any
-  // internal discontinuity (e.g. a prior prefix-backfill stitch jump), re-emit the entire
-  // continuous curve anchored at the latest existing factor so re-running heals all rows.
+  // internal discontinuity (e.g. a prior prefix-backfill stitch jump), re-emit ALL continuous
+  // rows with trade_date <= endDate (not truncated at startDate) anchored at the latest
+  // existing factor so even a windowed daily sync heals the full history without shifting the
+  // cliff to startDate - 1.
   const out: Record<string, any>[] = [];
   for (let i = 0; i < dailyBars.length; i++) {
     const bar = dailyBars[i];
-    if (bar.trade_date < startDate || bar.trade_date > endDate) continue;
+    if (bar.trade_date > endDate) continue;
+    if (!hasExistingDiscontinuity && bar.trade_date < startDate) continue;
     const existing = existingByDate.get(bar.trade_date);
     let factor: number;
     if (existing && existing > 0 && !hasExistingDiscontinuity) {
       factor = existing;
     } else {
       const scaled = rawFactors[i] * scale;
-      const rounded = roundTo(scaled, 4);
+      const rounded = roundTo(scaled, 6);
       factor = rounded > 0 ? rounded : scaled;
     }
     out.push({ ts_code: tsCode, trade_date: bar.trade_date, adj_factor: factor });

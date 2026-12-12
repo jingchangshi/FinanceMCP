@@ -23,7 +23,7 @@ from feishu_render import (  # noqa: E402
     validate_sections,
 )
 from publish_and_notify import run_publish_and_notify  # noqa: E402
-from sections_from_bundle import build_sections  # noqa: E402
+from sections_from_bundle import build_sections, s5_clean_text, s5_glide_tranche_line  # noqa: E402
 
 _URL_RE = re.compile(r"https?://\S+")
 
@@ -792,6 +792,62 @@ class TestS5Feishu(unittest.TestCase):
             "本批过渡委托已执行完毕，等待推进至下一批次。",
         )
         self.assertIn("本批过渡委托已执行完毕，等待推进至下一批次", md_am)
+
+    def test_p2_2_glide_overdue_alert_survives_warnings_truncation_and_new_tokens_humanized(self):
+        # Verify explicit Chinese mappings in _S5_TEXT_REPLACEMENTS
+        self.assertEqual(s5_clean_text("GLIDE_TRANCHE_OVERDUE"), "过渡期分批推进已逾期")
+        self.assertEqual(s5_clean_text("glide_anchor_target_unavailable"), "过渡期分批目标权重基准不可用")
+        self.assertEqual(s5_clean_text("pending_settlement_settles_by_next_open"), "待交割资金将于下一开盘前到账")
+
+        report = _s5_rebalance_report()
+        report["legs"] = []
+        report["transition_glide"] = {
+            "transition_id": "S5TR-real-main-20261208-overdue",
+            "account_id": "real-main",
+            "status": "ACTIVE",
+            "tranche_index": 1,
+            "total_tranches": 3,
+            "is_tranche_due": True,
+            "is_tranche_overdue": True,
+            "next_tranche_date": "20261215",
+            "scheduled_date": "20261208",
+            "dates": ["20261208", "20261215", "20261222"],
+            "anchor_date": "20261208",
+            "tranche_status": "TRANCHE_EXECUTED_PENDING_ADVANCE",
+        }
+        # Put 4 warnings ahead of GLIDE_TRANCHE_OVERDUE so warnings[:4] drops index 4.
+        report["warnings"] = [
+            "glide_anchor_target_unavailable:20261208: 已回退为当日目标权重",
+            "pending_settlement_settles_by_next_open:516080.SH",
+            "t1_locked_legacy:516080.SH",
+            "month_end_unverified:20261210",
+            "GLIDE_TRANCHE_OVERDUE: next_tranche_date=20261215",
+        ]
+
+        sections, xml_text, md = self._assert_clean_s5_render_and_notify(report, label="GLIDE_OVERDUE")
+        vis = strip_tags(xml_text)
+
+        # Overdue alert with next_tranche_date must be present in both Docx and IM via s5_glide_tranche_line
+        # even though the 5th warning was truncated by warnings[:4].
+        glide_line = s5_glide_tranche_line(report["transition_glide"])
+        self.assertIn("逾期提醒", glide_line)
+        self.assertIn("2026-12-15", glide_line)
+        self.assertIn("2026-12-15", vis)
+        self.assertIn("逾期提醒", vis)
+        self.assertIn("2026-12-15", md)
+        self.assertIn("逾期提醒", md)
+
+        # Translated warning tokens in notes
+        notes_text = "\n".join(sections["sections"]["数据说明与参考来源"]["notes"])
+        self.assertIn("过渡期分批目标权重基准不可用", notes_text)
+        self.assertIn("待交割资金将于下一开盘前到账", notes_text)
+
+        # Also verify GLIDE_TRANCHE_OVERDUE inside warnings[:4] renders cleanly in Chinese
+        report["warnings"] = ["GLIDE_TRANCHE_OVERDUE: 请确认推进"]
+        sections_w, xml_w, _ = self._assert_clean_s5_render_and_notify(report, label="GLIDE_OVERDUE_IN_WARNINGS")
+        self.assertIn("过渡期分批推进已逾期", strip_tags(xml_w))
+        self.assertNotIn("GLIDE_TRANCHE_OVERDUE", strip_tags(xml_w))
+        self.assertIn("过渡期分批推进已逾期", "\n".join(sections_w["sections"]["数据说明与参考来源"]["notes"]))
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { openAshareDb, upsertRows } from '../build/ashare/db.js';
+import { closeAshareDb, openAshareDb, upsertRows } from '../build/ashare/db.js';
 import { lastTradingDayOfMonth } from '../build/ashare/calendar.js';
 import { S5_DOM_HRP_DEFENSIVE_CODES, S5_DOM_HRP_RISK_CODES } from '../build/ashare/etfDeclarations.js';
 import { importSnapshot } from '../build/portfolio/account.js';
@@ -19,6 +19,7 @@ import {
   LEDGER_EVENT_TYPES,
   buildNavSeries,
   confirmRealAccount,
+  importEvents,
   initBaseline,
   recordEvent,
   replayAccount,
@@ -26,6 +27,8 @@ import {
   validateLedger,
 } from '../build/portfolio/ledger.js';
 import { buildS5DomHrpReport } from '../build/portfolio/s5DomHrpEngine.js';
+import { runPortfolioTool } from '../build/portfolio/tools.js';
+import { parseTradeCsv } from '../build/portfolio/tradeImport.js';
 import { weekdays } from './ashare-fixture.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -626,4 +629,359 @@ test('P2-1: portfolio-confirm-no-trades refreshes cached s5-<asOf>.json so accou
     staleReport.account.account_state_hash,
     'refreshed s5 brief must carry updated account_state_hash after completeness confirmation',
   );
+});
+
+test('P1-4: same-day WEALTH_SUBSCRIBE consumes unsettled ETF sell proceeds and REVERSE restores cash/settlements cleanly', t => {
+  const baselineWealth = 500_000;
+  const { db, accountId } = seedVerifiedAccount(t, {
+    asOf: '2026-12-01',
+    cashCents: 0,
+    wealthCents: baselineWealth,
+    positions: [
+      {
+        ts_code: '510300.SH',
+        name: '沪深300ETF',
+        quantity: 10_000,
+        ref_price_milli: 4000,
+        ref_cost_milli: 4000,
+        market_value_cents: 4_000_000,
+      },
+    ],
+  });
+
+  // Sell ¥20,000 (2_000_000 cents) of T+1 ETF on day T = 20261202 (settles T+1 = 20261203).
+  const sell = recordEvent(db, {
+    event_id: 'sell-etf-t',
+    account_id: accountId,
+    event_type: 'TRADE_SELL',
+    occurred_on: '20261202',
+    settled_on: '20261203',
+    ts_code: '510300.SH',
+    quantity: 5000,
+    price_milli: 4000,
+    fee_cents: 0,
+    tax_cents: 0,
+  });
+  assert.equal(sell.status, 'RECORDED');
+
+  // Same-day WEALTH_SUBSCRIBE of ¥20,000 (-2_000_000 cents) using unsettled ETF sell proceeds.
+  const sub = recordEvent(db, {
+    event_id: 'wealth-sub-same-day',
+    account_id: accountId,
+    event_type: 'WEALTH_SUBSCRIBE',
+    occurred_on: '20261202',
+    cash_delta_cents: -2_000_000,
+    note: 'subscribe Tiantianbao with same-day ETF sell proceeds',
+  });
+  assert.equal(sub.status, 'RECORDED');
+
+  const onDayT = replayAccount(db, accountId, { asOf: '20261202' });
+  assert.equal(onDayT.cash.settled_cents, 0);
+  assert.equal(onDayT.cash.withdrawable_cents, 0);
+  assert.equal(onDayT.cash.unsettled_cents, 0);
+  assert.equal(onDayT.cash.balance_cents, 0);
+  assert.equal(onDayT.pending_settlement.length, 0);
+  assert.equal(onDayT.cash.wealth_cents, baselineWealth + 2_000_000);
+  assert.equal(validateLedger(db, accountId).ok, true);
+
+  // Same-day REVERSE restores both wealth_cents and unsettled_cents (pending T+1 settlement).
+  const revSameDay = recordEvent(db, {
+    event_id: 'rev-wealth-sub-same-day',
+    account_id: accountId,
+    event_type: 'REVERSE',
+    occurred_on: '20261202',
+    reverses_event_id: 'wealth-sub-same-day',
+  });
+  assert.equal(revSameDay.status, 'RECORDED');
+
+  const afterSameDayRev = replayAccount(db, accountId, { asOf: '20261202' });
+  assert.equal(afterSameDayRev.cash.wealth_cents, baselineWealth);
+  assert.equal(afterSameDayRev.cash.settled_cents, 0);
+  assert.equal(afterSameDayRev.cash.withdrawable_cents, 0);
+  assert.equal(afterSameDayRev.cash.unsettled_cents, 2_000_000);
+  assert.equal(afterSameDayRev.pending_settlement.length, 1);
+  assert.equal(afterSameDayRev.pending_settlement[0].settles_on, '20261203');
+  assert.equal(afterSameDayRev.pending_settlement[0].cents, 2_000_000);
+  assert.equal(validateLedger(db, accountId).ok, true);
+
+  // On T+1 (20261203), restored unsettled proceeds settle cleanly into settled_cents.
+  const onDayTPlus1 = replayAccount(db, accountId, { asOf: '20261203' });
+  assert.equal(onDayTPlus1.cash.wealth_cents, baselineWealth);
+  assert.equal(onDayTPlus1.cash.settled_cents, 2_000_000);
+  assert.equal(onDayTPlus1.cash.unsettled_cents, 0);
+  assert.equal(onDayTPlus1.pending_settlement.length, 0);
+
+  // Also verify reversing a same-day WEALTH_SUBSCRIBE on T+1 (after settlement date) restores settled_cents.
+  const { db: db2, accountId: acc2 } = seedVerifiedAccount(t, {
+    asOf: '2026-12-01',
+    cashCents: 0,
+    wealthCents: baselineWealth,
+    positions: [
+      {
+        ts_code: '510300.SH',
+        name: '沪深300ETF',
+        quantity: 10_000,
+        ref_price_milli: 4000,
+        ref_cost_milli: 4000,
+        market_value_cents: 4_000_000,
+      },
+    ],
+  });
+  recordEvent(db2, {
+    event_id: 'sell-etf-t2',
+    account_id: acc2,
+    event_type: 'TRADE_SELL',
+    occurred_on: '20261202',
+    settled_on: '20261203',
+    ts_code: '510300.SH',
+    quantity: 5000,
+    price_milli: 4000,
+    fee_cents: 0,
+    tax_cents: 0,
+  });
+  recordEvent(db2, {
+    event_id: 'wealth-sub-t2',
+    account_id: acc2,
+    event_type: 'WEALTH_SUBSCRIBE',
+    occurred_on: '20261202',
+    cash_delta_cents: -2_000_000,
+  });
+  recordEvent(db2, {
+    event_id: 'rev-wealth-sub-tplus1',
+    account_id: acc2,
+    event_type: 'REVERSE',
+    occurred_on: '20261203',
+    reverses_event_id: 'wealth-sub-t2',
+  });
+  const afterNextDayRev = replayAccount(db2, acc2, { asOf: '20261203' });
+  assert.equal(afterNextDayRev.cash.wealth_cents, baselineWealth);
+  assert.equal(afterNextDayRev.cash.settled_cents, 2_000_000);
+  assert.equal(afterNextDayRev.cash.unsettled_cents, 0);
+  assert.equal(afterNextDayRev.pending_settlement.length, 0);
+  assert.equal(validateLedger(db2, acc2).ok, true);
+});
+
+test('P2-1: parseTradeCsv parses WEALTH_REDEEM / WEALTH_SUBSCRIBE and Chinese aliases with exact signs', t => {
+  const csv = [
+    '流水号,成交日期,业务名称,资金发生额',
+    'w-1,2026-12-02,WEALTH_REDEEM,1000.00',
+    'w-2,2026-12-02,WEALTH_SUBSCRIBE,500.50',
+    'w-3,2026-12-02,天天宝赎回,-2000.00',
+    'w-4,2026-12-02,天天宝申购,1500.25',
+    'w-5,2026-12-02,理财赎回,300.00',
+    'w-6,2026-12-02,理财申购,-200.00',
+    'w-7,2026-12-02,货基赎回,100.00',
+    'w-8,2026-12-02,货基申购,50.00',
+  ].join('\n');
+
+  const { events } = parseTradeCsv(csv, { accountId: 'real-main', brokerId: 'eastmoney' });
+  assert.equal(events.length, 8);
+  assert.deepEqual(
+    events.map(e => ({ type: e.event_type, cash_delta_cents: e.cash_delta_cents })),
+    [
+      { type: 'WEALTH_REDEEM', cash_delta_cents: 100_000 },
+      { type: 'WEALTH_SUBSCRIBE', cash_delta_cents: -50_050 },
+      { type: 'WEALTH_REDEEM', cash_delta_cents: 200_000 },
+      { type: 'WEALTH_SUBSCRIBE', cash_delta_cents: -150_025 },
+      { type: 'WEALTH_REDEEM', cash_delta_cents: 30_000 },
+      { type: 'WEALTH_SUBSCRIBE', cash_delta_cents: -20_000 },
+      { type: 'WEALTH_REDEEM', cash_delta_cents: 10_000 },
+      { type: 'WEALTH_SUBSCRIBE', cash_delta_cents: -5_000 },
+    ],
+  );
+
+  // Verify parsed CSV wealth events import cleanly into the ledger and conserve cash + wealth.
+  const { db, accountId } = seedVerifiedAccount(t, {
+    asOf: '2026-12-01',
+    cashCents: 100_000,
+    wealthCents: 500_000,
+  });
+  const imported = importEvents(db, accountId, events);
+  assert.equal(imported.aborted, false);
+  assert.equal(imported.counts.recorded, 8);
+  const replayed = replayAccount(db, accountId, { asOf: '20261202' });
+  // Net cash delta = (+1000 - 500.50 + 2000 - 1500.25 + 300 - 200 + 100 - 50) = +1149.25 = +114_925 cents.
+  assert.equal(replayed.cash.settled_cents, 100_000 + 114_925);
+  assert.equal(replayed.cash.wealth_cents, 500_000 - 114_925);
+  assert.equal(replayed.cash.balance_cents + replayed.cash.wealth_cents, 600_000);
+  assert.equal(validateLedger(db, accountId).ok, true);
+});
+
+test('P2-3a: ashare_portfolio_summary reports wealth_basis ledger_replay once wealth ledger events exist', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-03T12:00:00Z') });
+  const { dir, dbPath, marketPath, db, accountId } = seedVerifiedAccount(t, {
+    asOf: '2026-12-01',
+    cashCents: 200_000,
+    wealthCents: 500_000,
+  });
+  const market = openAshareDb(marketPath);
+  try {
+    upsertRows(market, 'trade_cal', ['cal_date', 'is_open', 'pretrade_date'], [
+      { cal_date: '20261201', is_open: 1, pretrade_date: null },
+      { cal_date: '20261202', is_open: 1, pretrade_date: '20261201' },
+      { cal_date: '20261203', is_open: 1, pretrade_date: '20261202' },
+    ]);
+  } finally {
+    market.close();
+  }
+
+  const env = {
+    ASHARE_PORTFOLIO_ENABLED: '1',
+    ASHARE_DATA_DIR: dir,
+    ASHARE_DB_PATH: marketPath,
+    ASHARE_PORTFOLIO_DB_PATH: dbPath,
+  };
+  const saved = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  t.after(() => {
+    closeAshareDb();
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  // Before any WEALTH_REDEEM/WEALTH_SUBSCRIBE event, wealth_basis stays stored_snapshot.
+  const before = JSON.parse((await runPortfolioTool('ashare_portfolio_summary', {
+    account_id: accountId,
+    as_of_trade_date: '20261202',
+  })).content[0].text);
+  assert.equal(before.status, 'OK');
+  assert.equal(before.account_state_basis, 'ledger_reconstruction');
+  assert.equal(before.wealth_basis, 'stored_snapshot');
+  assert.equal(before.summary.totals.wealth_cents, 500_000);
+
+  // After recording WEALTH_REDEEM on 20261202, wealth_basis switches to ledger_replay.
+  recordEvent(db, {
+    event_id: 'summary-wealth-redeem',
+    account_id: accountId,
+    event_type: 'WEALTH_REDEEM',
+    occurred_on: '20261202',
+    cash_delta_cents: 100_000,
+  });
+  const after = JSON.parse((await runPortfolioTool('ashare_portfolio_summary', {
+    account_id: accountId,
+    as_of_trade_date: '20261202',
+  })).content[0].text);
+  assert.equal(after.status, 'OK');
+  assert.equal(after.account_state_basis, 'ledger_reconstruction');
+  assert.equal(after.wealth_basis, 'ledger_replay');
+  assert.equal(after.summary.totals.wealth_cents, 400_000);
+});
+
+test('P2-3b: portfolio-confirm-no-trades skips legacy V3 refresh when s5 primary has no V3 brief', t => {
+  const dir = mkdtempSync(join(tmpdir(), 's5-confirm-skip-v3-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const marketPath = join(dir, 'ashare.sqlite');
+  const portfolioPath = join(dir, 'portfolio.sqlite');
+  const admissionDir = join(dir, 'admission');
+  mkdirSync(admissionDir, { recursive: true, mode: 0o700 });
+  chmodSync(admissionDir, 0o700);
+  const admissionPath = join(admissionDir, 'strategy-admission.sqlite');
+
+  const market = openAshareDb(marketPath);
+  t.after(() => market.close());
+
+  const days = weekdays('20260701', 90);
+  const firstMonth = days[0].slice(0, 6);
+  const lastMonth = days.at(-1).slice(0, 6);
+  const d0 = new Date(Date.UTC(+firstMonth.slice(0, 4), +firstMonth.slice(4, 6) - 1, 1));
+  const dEnd = new Date(Date.UTC(+lastMonth.slice(0, 4), +lastMonth.slice(4, 6), 0));
+  const openSet = new Set(days);
+  const calRows = [];
+  let prevOpen = null;
+  for (let cur = new Date(d0); cur <= dEnd; cur.setUTCDate(cur.getUTCDate() + 1)) {
+    const ymd = cur.toISOString().slice(0, 10).replace(/-/g, '');
+    const isOpen = openSet.has(ymd) ? 1 : 0;
+    calRows.push({ cal_date: ymd, is_open: isOpen, pretrade_date: prevOpen });
+    if (isOpen === 1) prevOpen = ymd;
+  }
+  upsertRows(market, 'trade_cal', ['cal_date', 'is_open', 'pretrade_date'], calRows);
+
+  let asOf = null;
+  for (let i = 66; i < days.length - 2; i++) {
+    if (lastTradingDayOfMonth(market, days[i])?.last) {
+      asOf = days[i];
+      break;
+    }
+  }
+  assert.ok(asOf);
+  const asOfIdx = days.indexOf(asOf);
+
+  const allCodes = [...S5_DOM_HRP_RISK_CODES, ...S5_DOM_HRP_DEFENSIVE_CODES];
+  const barRows = [];
+  const adjRows = [];
+  const navRows = [];
+  const idxRows = [];
+  for (let idx = 0; idx < allCodes.length; idx++) {
+    const code = allCodes[idx];
+    let px = code === '511010.SH' || code === '511880.SH' ? 100.0 : 1.0 + idx * 0.1;
+    for (let tIdx = 0; tIdx <= asOfIdx; tIdx++) {
+      const d = days[tIdx];
+      const ret = code === '511010.SH' || code === '511880.SH'
+        ? 0.0001
+        : Math.sin((tIdx + 1) * (idx + 2) * 0.23) * 0.01 + 0.0002;
+      px = Number((px * (1 + ret)).toFixed(4));
+      barRows.push({
+        ts_code: code, trade_date: d, open: px,
+        high: Number((px * 1.01).toFixed(4)), low: Number((px * 0.99).toFixed(4)),
+        close: px, pre_close: px, change: 0, pct_chg: Number((ret * 100).toFixed(4)),
+        vol: 50000, amount: 20000,
+      });
+      adjRows.push({ ts_code: code, trade_date: d, adj_factor: 1.0 });
+      navRows.push({ ts_code: code, ann_date: d, nav_date: d, unit_nav: px, accum_nav: px, adj_nav: px });
+    }
+  }
+  for (let tIdx = 0; tIdx <= asOfIdx; tIdx++) {
+    const d = days[tIdx];
+    idxRows.push({ ts_code: '000300.SH', trade_date: d, open: 3900, high: 3920, low: 3880, close: 3900, pre_close: 3900, pct_chg: 0, vol: 100000, amount: 50000000 });
+    idxRows.push({ ts_code: '000905.SH', trade_date: d, open: 5900, high: 5920, low: 5880, close: 5900, pre_close: 5900, pct_chg: 0, vol: 100000, amount: 40000000 });
+    idxRows.push({ ts_code: '399006.SZ', trade_date: d, open: 2200, high: 2220, low: 2180, close: 2200, pre_close: 2200, pct_chg: 0, vol: 100000, amount: 30000000 });
+  }
+  upsertRows(market, 'fund_daily', ['ts_code', 'trade_date', 'open', 'high', 'low', 'close', 'pre_close', 'change', 'pct_chg', 'vol', 'amount'], barRows);
+  upsertRows(market, 'fund_adj', ['ts_code', 'trade_date', 'adj_factor'], adjRows);
+  upsertRows(market, 'fund_nav', ['ts_code', 'ann_date', 'nav_date', 'unit_nav', 'accum_nav', 'adj_nav'], navRows);
+  upsertRows(market, 'index_daily', ['ts_code', 'trade_date', 'open', 'high', 'low', 'close', 'pre_close', 'pct_chg', 'vol', 'amount'], idxRows);
+
+  const db = openPortfolioDb(portfolioPath, { writable: true, marketPath });
+  t.after(() => db.close());
+  const baselineDate = days[10];
+  const baselineDash = `${baselineDate.slice(0, 4)}-${baselineDate.slice(4, 6)}-${baselineDate.slice(6, 8)}`;
+  importSnapshot(db, makeSnapshot({
+    snapshotId: 's5-skip-v3-snap',
+    asOf: baselineDash,
+    cashCents: 9_600_000,
+    wealthCents: 0,
+  }), { confirmCurrent: true, confirmedBy: 'tester' });
+  initBaseline(db, 'real-main', { asOf: baselineDate, snapshotId: 's5-skip-v3-snap', cashCents: 9_600_000 });
+  confirmRealAccount(db, 'real-main', { confirm: true, note: 'verify' });
+
+  const legacyBriefPath = join(dir, 'daily-briefs', `${asOf}.json`);
+  const s5BriefPath = join(dir, 'daily-briefs', `s5-${asOf}.json`);
+  assert.equal(existsSync(legacyBriefPath), false);
+
+  const confirmed = runCli([
+    'portfolio-confirm-no-trades',
+    '--account', 'real-main',
+    '--date', asOf,
+    '--recorded-by', 'operator',
+    '--confirm',
+    '--db', portfolioPath,
+    '--market-db', marketPath,
+    '--admission-db', admissionPath,
+  ], {
+    ASHARE_PRIMARY_STRATEGY: 's5',
+    ASHARE_S5_ADMISSION_DB: admissionPath,
+  });
+
+  assert.equal(confirmed.daily_brief_refresh.refreshed, false);
+  assert.equal(confirmed.daily_brief_refresh.skipped, true);
+  assert.equal(confirmed.daily_brief_refresh.reason, 's5_primary_no_v3_brief');
+  assert.equal(confirmed.daily_brief_refresh.error, null);
+  assert.equal(existsSync(legacyBriefPath), false, 'legacy V3 brief must not be generated when skipped');
+  assert.equal(confirmed.s5_brief_refresh.refreshed, true);
+  assert.equal(confirmed.s5_brief_refresh.date, asOf);
+  assert.equal(confirmed.s5_brief_refresh.error, null);
+  assert.equal(existsSync(s5BriefPath), true);
 });
