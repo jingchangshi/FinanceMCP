@@ -1,5 +1,7 @@
 # S5 国内 8-ETF Ward HRP 策略部署与运维指南
 
+> **完整策略与算法规范（SSOT）**：参见 [S5_STRATEGY_SPEC.md](S5_STRATEGY_SPEC.md)（涵盖版本/溯源指纹、资产池与 P0 执行层覆盖、Ward HRP 算法、执行护栏、`TRANSITION_GLIDE_K3` 三批过渡、RQAlpha 6.3.0 回测与 P1 `S5.1` 评估结论及风险披露）。
+
 ## 0. 一键单轨完全切换至 S5 指南
 
 本节提供在生产宿主机上从 V3/双轨直接切换为**单轨 S5 (`S5_DOM_HRP_CAP35_CASH v1.0.0`)** 的受控步骤，以及对应的快速回滚方式。
