@@ -159,6 +159,10 @@ docker exec finance-mcp-ashare node build/cli/ashareCli.js etf-backfill-s5
 ```
 
 > 说明：`fetchFreeDataset` 已支持 TDX 日线自动翻页（`offset 0..3200`，上限 4000 根）以及除权除息 `category=1` 与拆分/缩股 `category=11/12` 连续因果复权链。日常 `finance-ashare daily` 亦已将 `S5_DOM_HRP_ALL_CODES` 纳入 `ETF_PIPELINE_CODES`。
+>
+> **净值日更**：日常 `finance-ashare daily` 的 `syncEtfForDaily → syncFundNav` 会对 `S5_DOM_HRP_ALL_CODES` 中每一只代码（含执行替代与过渡期因子代理）**无条件逐只**刷新 `fund_nav`，保留 `end-10 天 ≤ nav_date ≤ end` 的行（upsert，绝不写入未来日期），汇总见 `fund_nav.s5_refresh`。此前仅 V3 持仓（`ETF_UNIVERSE`）与跨境 ETF 走逐只兜底，S5 非候选池代码只能依赖全市场 nav_date 批次（候选池 + 成交额前 80），导致净值滞后并触发 3 个交易日陈旧拦截。
+>
+> **按代码净值请求**：免费路由在 `end_date` 早于今日时，会按自然日滞后自动扩大东方财富历史净值分页（上限 500 行），保证 `etf-backfill-s5 --end <历史日期>` 依然能取到 `end_date` 及之前的 `limit` 条净值；`limit > 20` 或历史 `end_date` 不再复用 45 秒内的 20 行缓存。
 
 ### 3.3 前瞻逐日 PIT 快照归档 (`collect-forward-pit-snapshot.mjs`)
 

@@ -17,7 +17,11 @@ import { calculateFees, resolveFeeRules, type FeeBreakdown } from './fees.js';
 import { computeHrpCap35Allocation } from './hrpAllocator.js';
 import { replayAccount, settlementCalendarFromDb } from './ledger.js';
 import { loadS5DomHrpPolicy, type S5AdmissionStatus, type S5DefensiveReservoirMode } from './s5Policy.js';
-import { evaluateActiveS5Transition, type S5TransitionState } from './s5TransitionGlide.js';
+import {
+  evaluateActiveS5Transition,
+  lookupS5TransitionStartDate,
+  type S5TransitionState,
+} from './s5TransitionGlide.js';
 
 export type S5ReportStatus = 'OK' | 'DEGRADED' | 'NOT_READY';
 export type S5LegAction = 'EXIT_LEGACY' | 'REBALANCE_TRIM' | 'REBALANCE_ADD';
@@ -202,7 +206,7 @@ export interface S5DomHrpReport {
   };
   substitute_diagnostics: S5SubstituteDiagnostic[];
   transition_state_hash: string;
-  transition_glide: (S5TransitionState & { tranche_target_weights?: Record<string, number> }) | null;
+  transition_glide: S5TransitionGlideOutput | null;
   holdings: S5HoldingValuation[];
   legs: S5OrderLeg[];
   blocked_buys: S5BlockedBuy[];
@@ -218,6 +222,24 @@ export interface S5DomHrpReport {
   warnings: string[];
   reasons: string[];
 }
+
+/**
+ * Execution status of the current glide tranche (derived, never persisted):
+ * - `WAITING`: tranche scheduled date not reached yet;
+ * - `TRANCHE_DUE`: tranche due and still has executable / blocked legs or pending legacy exits;
+ * - `TRANCHE_EXECUTED_PENDING_ADVANCE`: tranche due, zero executable legs, legacy exits done —
+ *   operator should run `portfolio-s5-glide advance` (manual; never auto-advanced).
+ */
+export type S5GlideTrancheStatus = 'WAITING' | 'TRANCHE_DUE' | 'TRANCHE_EXECUTED_PENDING_ADVANCE';
+
+export type S5TransitionGlideOutput = S5TransitionState & {
+  tranche_target_weights?: Record<string, number>;
+  /** Last open trading day <= tranche scheduled_date (fallback: START event date); null when not due. */
+  anchor_date?: string | null;
+  /** Managed canonical weights replayed at `anchor_date` (diagnostic only; not hashed). */
+  base_weights?: Record<string, number>;
+  tranche_status?: S5GlideTrancheStatus;
+};
 
 const MAX_GLIDE_LEGS_PER_TRANCHE = 10;
 const HYSTERESIS_UNLOCK_MAX_PREMIUM_BPS = 100;
@@ -280,11 +302,45 @@ function canonicalSortJson(value: unknown): unknown {
   return value;
 }
 
-export function computeS5TransitionStateHash(glideState: S5TransitionState | null): string {
+/**
+ * Deterministic glide tranche anchor date: last open trading day `<=` the due tranche's
+ * `scheduled_date` (from `trade_cal`), falling back to the START event's recorded date.
+ * Returns null when no ACTIVE tranche is due.
+ */
+export function resolveS5GlideAnchorDate(
+  ashareDb: DatabaseSync | null | undefined,
+  researchDb: DatabaseSync | null | undefined,
+  glideState: S5TransitionState | null,
+): string | null {
+  if (!glideState || glideState.status !== 'ACTIVE' || !glideState.is_tranche_due || !glideState.scheduled_date) {
+    return null;
+  }
+  const scheduled = glideState.scheduled_date;
+  if (ashareDb) {
+    try {
+      const hasCal = !!ashareDb.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trade_cal'").get();
+      if (hasCal) {
+        const row = ashareDb.prepare(
+          'SELECT MAX(cal_date) AS d FROM trade_cal WHERE cal_date <= ? AND is_open = 1',
+        ).get(scheduled) as { d?: string | null } | undefined;
+        if (row?.d) return String(row.d);
+      }
+    } catch {
+      /* fall through to START-date fallback */
+    }
+  }
+  return lookupS5TransitionStartDate(researchDb, glideState.account_id, glideState.transition_id) ?? scheduled;
+}
+
+export function computeS5TransitionStateHash(
+  glideState: S5TransitionState | null,
+  anchorDate: string | null = null,
+): string {
   if (!glideState) {
     return createHash('sha256').update(JSON.stringify(null), 'utf8').digest('hex');
   }
   const canonicalPayload = canonicalSortJson({
+    ...(anchorDate ? { anchor_date: anchorDate } : {}),
     transition_id: glideState.transition_id,
     status: glideState.status,
     tranche_index: glideState.tranche_index,
@@ -413,6 +469,60 @@ function lookupLatestPriorClose(
     }
   }
   return null;
+}
+
+/**
+ * Replay the account at the glide anchor date and value it at anchor-date closes using the
+ * same classification as today's valuation (substitutes / non-final-tranche proxies merged
+ * onto their canonical signal asset, unmanaged excluded). Pure derivation; nothing persisted.
+ */
+function computeGlideAnchorBaseWeights(args: {
+  portfolioDb: DatabaseSync;
+  ashareDb: DatabaseSync;
+  accountId: string;
+  anchorDate: string;
+  calendar: ReturnType<typeof settlementCalendarFromDb>;
+  wealthCents: number;
+  unmanagedSet: ReadonlySet<string>;
+  proxyMap: Readonly<Record<string, string>>;
+  isFinalGlideTranche: boolean;
+  defensiveMode: S5DefensiveReservoirMode;
+  defensiveKey: string;
+}): { weights: Record<string, number> } | { error: string } {
+  let replay: ReturnType<typeof replayAccount>;
+  try {
+    replay = replayAccount(args.portfolioDb, args.accountId, { asOf: args.anchorDate, calendar: args.calendar });
+  } catch (err) {
+    return { error: `replay_failed:${err instanceof Error ? err.message : String(err)}` };
+  }
+  const s5RiskSet = new Set<string>(S5_DOM_HRP_RISK_CODES);
+  const mvByKey = new Map<string, number>();
+  let managedMv = 0;
+  for (const pos of replay.positions) {
+    if (pos.quantity <= 0 || args.unmanagedSet.has(pos.ts_code)) continue;
+    const close = lookupAsOfClose(args.ashareDb, pos.ts_code, args.anchorDate)
+      ?? lookupLatestPriorClose(args.ashareDb, pos.ts_code, args.anchorDate)?.close
+      ?? null;
+    if (close === null) return { error: `missing_anchor_price:${pos.ts_code}` };
+    const mv = valueCents(pos.quantity, Math.round(close * 1000));
+    let key = pos.ts_code;
+    if (s5RiskSet.has(pos.ts_code)) key = pos.ts_code;
+    else if (SUBSTITUTE_TO_CANONICAL[pos.ts_code]) key = SUBSTITUTE_TO_CANONICAL[pos.ts_code];
+    else if (args.proxyMap[pos.ts_code] && !args.isFinalGlideTranche) key = args.proxyMap[pos.ts_code];
+    mvByKey.set(key, (mvByKey.get(key) ?? 0) + mv);
+    managedMv += mv;
+  }
+  const cashEquiv = replay.cash.balance_cents + args.wealthCents;
+  const managed = managedMv + cashEquiv;
+  if (!(managed > 0)) return { error: 'non_positive_anchor_managed_assets' };
+  const weights: Record<string, number> = {};
+  for (const [k, mv] of mvByKey) weights[k] = mv / managed;
+  if (args.defensiveMode === 'CASH_EQUIVALENT') {
+    weights[args.defensiveKey] = cashEquiv / managed;
+  } else if (weights[args.defensiveKey] === undefined) {
+    weights[args.defensiveKey] = 0;
+  }
+  return { weights };
 }
 
 function trailingOpenSessions(db: DatabaseSync, tsCode: string, asOf: string, limit: number): string[] {
@@ -732,6 +842,7 @@ export function buildS5DomHrpReport(input: {
   const glideState = accountId
     ? evaluateActiveS5Transition(input.researchDb, accountId, asOf)
     : null;
+  const glideAnchorDate = resolveS5GlideAnchorDate(input.ashareDb, input.researchDb, glideState);
 
   const failClosedReport = (
     status: S5ReportStatus,
@@ -814,9 +925,10 @@ export function buildS5DomHrpReport(input: {
   let replay: ReturnType<typeof replayAccount>;
   let accountEval: AccountStatusEvaluation;
   let wealthCents = 0;
+  let calendar: ReturnType<typeof settlementCalendarFromDb>;
 
   try {
-    const calendar = settlementCalendarFromDb(input.ashareDb);
+    calendar = settlementCalendarFromDb(input.ashareDb);
     const resolvedSnap = resolveAccountSnapshot(input.portfolioDb, accountId);
     wealthCents = resolvedSnap.snapshot.totals.wealth_cents ?? 0;
     replay = replayAccount(input.portfolioDb, accountId, { asOf, calendar });
@@ -1107,25 +1219,54 @@ export function buildS5DomHrpReport(input: {
   const rebalanceTriggered = l1Distance >= deadband - 1e-12;
   const defensiveOverflowWeight = finalTargetWeights[defensiveKey] ?? 0;
 
-  // Apply transition glide w_k[i] if active glide tranche is due
+  // Apply transition glide w_k[i] if active glide tranche is due.
+  // Base weights are anchored to the account replayed at the tranche's anchor date (last open
+  // trading day <= scheduled_date) so recorded tranche fills do not trigger a fresh 1/(K-k+1)
+  // step on every subsequent day before `portfolio-s5-glide advance`.
   let trancheTargetWeights: Record<string, number> | undefined;
+  let glideBaseWeights: Record<string, number> | undefined;
   if (activeGlide && activeGlide.is_tranche_due) {
     const k = activeGlide.tranche_index;
     const K = activeGlide.total_tranches;
     const step = 1 / (K - k + 1);
+    let baseWeights: Record<string, number> = currentWeights;
+    if (glideAnchorDate && glideAnchorDate < asOf) {
+      const anchored = computeGlideAnchorBaseWeights({
+        portfolioDb: input.portfolioDb,
+        ashareDb: input.ashareDb,
+        accountId,
+        anchorDate: glideAnchorDate,
+        calendar,
+        wealthCents,
+        unmanagedSet,
+        proxyMap: glideProxyMap,
+        isFinalGlideTranche,
+        defensiveMode,
+        defensiveKey,
+      });
+      if ('weights' in anchored) {
+        baseWeights = anchored.weights;
+      } else {
+        warnings.push(`glide_anchor_unavailable:${glideAnchorDate}:${anchored.error}: 已回退为当日持仓权重作为分批基准`);
+      }
+    }
+    glideBaseWeights = {};
     trancheTargetWeights = {};
     let riskSum = 0;
     for (const code of S5_DOM_HRP_RISK_CODES) {
       const wStar = finalTargetWeights[code] ?? 0;
       const wCur = currentWeights[code] ?? 0;
-      const wk = suspendedRiskCodes.has(code) ? wCur : wCur + (wStar - wCur) * step;
+      const wBase = baseWeights[code] ?? 0;
+      glideBaseWeights[code] = wBase;
+      const wk = suspendedRiskCodes.has(code) ? wCur : wBase + (wStar - wBase) * step;
       trancheTargetWeights[code] = wk;
       riskSum += wk;
     }
+    glideBaseWeights[defensiveKey] = baseWeights[defensiveKey] ?? 0;
     if (defensiveMode === 'TREASURY_ETF') {
       const wDefStar = finalTargetWeights[defensiveKey] ?? 0;
-      const wDefCur = currentWeights[defensiveKey] ?? 0;
-      trancheTargetWeights[defensiveKey] = wDefCur + (wDefStar - wDefCur) * step;
+      const wDefBase = baseWeights[defensiveKey] ?? 0;
+      trancheTargetWeights[defensiveKey] = wDefBase + (wDefStar - wDefBase) * step;
     } else {
       trancheTargetWeights[defensiveKey] = Math.max(0, 1 - riskSum);
     }
@@ -1410,6 +1551,16 @@ export function buildS5DomHrpReport(input: {
           const desiredLots = Math.floor(remainingExcessCents / lotCostCents);
           const sellableLots = Math.floor(pos.sellable_quantity / 100);
           const lots = Math.min(desiredLots, sellableLots);
+          if (desiredLots > 0 && valueCents(desiredLots * 100, priceMilli) < minLegCents) {
+            // Below the minimum leg notional regardless of T+1 lock: not an executable trim.
+            skippedLegs.push({
+              ts_code: pos.ts_code,
+              intended_action: 'REBALANCE_TRIM',
+              reason: 'SKIPPED_BELOW_MIN_LEG_NOTIONAL',
+              intended_notional_cents: valueCents(desiredLots * 100, priceMilli),
+            });
+            continue;
+          }
           if (desiredLots > 0 && sellableLots === 0) {
             warnings.push(`t1_locked_trim:${pos.ts_code} 需减持但可用份额受 T+1 锁仓限制`);
             skippedLegs.push({
@@ -1647,7 +1798,7 @@ export function buildS5DomHrpReport(input: {
   const canPresentAsExecutable =
     status === 'OK' && policy.admissionStatus === 'APPROVED_LIVE' && !brokerBlocked;
   const summary = computeS5Summary(holdingsRaw, legs, securitiesMvCents);
-  const transitionStateHash = computeS5TransitionStateHash(glideState);
+  const transitionStateHash = computeS5TransitionStateHash(glideState, glideAnchorDate);
   const reportId = computeS5ReportId({
     as_of: asOf,
     account_id: accountId,
@@ -1659,10 +1810,37 @@ export function buildS5DomHrpReport(input: {
     legs,
   });
 
-  const transitionGlideOut = glideState
+  let glideTrancheStatus: S5GlideTrancheStatus | undefined;
+  if (activeGlide) {
+    if (!activeGlide.is_tranche_due) {
+      glideTrancheStatus = 'WAITING';
+    } else {
+      const trancheExitCodes = new Set(activeGlide.legacy_exits_this_tranche);
+      const legacyExitsDone = !holdingsRaw.some(
+        h => h.quantity > 0
+          && !h.is_unmanaged
+          && (trancheExitCodes.has(h.ts_code) || (h.is_transition_proxy && isFinalGlideTranche)),
+      );
+      const nothingBlocked = blockedBuys.length === 0
+        && skippedLegs.every(s => s.reason === 'SKIPPED_BELOW_MIN_LEG_NOTIONAL');
+      glideTrancheStatus = legs.length === 0 && legacyExitsDone && nothingBlocked
+        ? 'TRANCHE_EXECUTED_PENDING_ADVANCE'
+        : 'TRANCHE_DUE';
+    }
+    if (glideTrancheStatus === 'TRANCHE_EXECUTED_PENDING_ADVANCE') {
+      warnings.push(
+        `glide_tranche_executed_pending_advance: 第 ${activeGlide.tranche_index}/${activeGlide.total_tranches} 批已执行完毕（无待执行订单），请人工运行 portfolio-s5-glide advance 推进下一批`,
+      );
+    }
+  }
+
+  const transitionGlideOut: S5TransitionGlideOutput | null = glideState
     ? {
         ...glideState,
         ...(trancheTargetWeights ? { tranche_target_weights: trancheTargetWeights } : {}),
+        ...(activeGlide ? { anchor_date: glideAnchorDate } : {}),
+        ...(glideBaseWeights ? { base_weights: glideBaseWeights } : {}),
+        ...(glideTrancheStatus ? { tranche_status: glideTrancheStatus } : {}),
       }
     : null;
 
@@ -1734,7 +1912,7 @@ export function renderS5DomHrpMarkdown(report: S5DomHrpReport): string {
   lines.push(`- **防御模式**: \`${report.config.defensive_reservoir_mode}\` (\`${report.config.defensive_key}\`) | **回溯声明**: \`${report.provenance_tag}\``);
   if (report.transition_glide) {
     const g = report.transition_glide;
-    lines.push(`- **过渡期分批滑道**: \`${g.status}\` 第 ${g.tranche_index}/${g.total_tranches} 批 (计划日 ${g.scheduled_date ?? 'N/A'}, 到期=${g.is_tranche_due})`);
+    lines.push(`- **过渡期分批滑道**: \`${g.status}\` 第 ${g.tranche_index}/${g.total_tranches} 批 (计划日 ${g.scheduled_date ?? 'N/A'}, 到期=${g.is_tranche_due}${g.tranche_status ? `, 批次状态=${g.tranche_status}` : ''}${g.anchor_date ? `, 基准日=${g.anchor_date}` : ''})`);
   }
   lines.push('');
 

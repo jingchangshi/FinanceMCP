@@ -1392,6 +1392,144 @@ test('P0-2 Transition glide: bin-packing, 3-tranche w_k monotonicity, proxy offs
   }
 });
 
+test('Glide tranche anchored to scheduled-date replay: no daily re-step after fills, pending-advance status, tranche 2 uses its own anchor', () => {
+  const gAshare = join(dir, 'ashare-glide-anchor.sqlite');
+  const gPort = join(dir, 'portfolio-glide-anchor.sqlite');
+  const gResearch = join(dir, 'research-glide-anchor.sqlite');
+  const aDb = openAshareDb(gAshare);
+  const pDb = openPortfolioDb(gPort, { marketPath: gAshare });
+  const rDb = openResearchDb(gResearch, gAshare);
+  const build = (asOf) => buildS5DomHrpReport({
+    portfolioDb: pDb,
+    ashareDb: aDb,
+    researchDb: rDb,
+    accountId: 'real-main',
+    asOf,
+    admissionDbPath: admissionPath,
+  });
+  const legKey = (l) => `${l.action}|${l.side}|${l.ts_code}`;
+
+  try {
+    const { days, calRows } = buildFullMonthCalendar('20260701', 90);
+    upsertRows(aDb, 'trade_cal', ['cal_date', 'is_open', 'pretrade_date'], calRows);
+    const d1 = days[72];
+    const d2 = days[76];
+    const d3 = days[80];
+    const dPlus1 = days[73];
+    const dFill = days[74];
+    const baselineDate = days[10];
+    const baselineDash = `${baselineDate.slice(0, 4)}-${baselineDate.slice(4, 6)}-${baselineDate.slice(6, 8)}`;
+
+    const closeD1 = seedFullS5MarketFixture(aDb, { days, asOf: d1, extraCodes: ['159558.SZ'] });
+    const pxLegacy = Math.round(closeD1.get('159558.SZ') * 1000);
+    const mvLegacy = Math.round((5000 * pxLegacy) / 10);
+    const cashCents = 20_000_000 - mvLegacy;
+    importSnapshot(pDb, {
+      snapshot_id: 'snap-glide-anchor',
+      as_of: baselineDash,
+      source: 'test_fixture',
+      note: 'glide anchor',
+      warnings: [],
+      is_current: true,
+      positions: [
+        { ts_code: '159558.SZ', name: '半导体设备ETF', quantity: 5000, ref_price_milli: pxLegacy, ref_cost_milli: pxLegacy, market_value_cents: mvLegacy },
+      ],
+      totals: { total_assets_cents: 20_000_000, securities_mv_cents: mvLegacy, cash_cents: cashCents, wealth_cents: 0, unrealized_pnl_cents: 0 },
+    }, { confirmCurrent: true, confirmedBy: 'tester' });
+    initBaseline(pDb, 'real-main', { asOf: baselineDate, snapshotId: 'snap-glide-anchor', cashCents });
+    confirmRealAccount(pDb, 'real-main', { confirm: true, note: 'test' });
+
+    startS5Transition(rDb, {
+      accountId: 'real-main',
+      tranches: 3,
+      dates: [d1, d2, d3],
+      legacyPositions: [{ ts_code: '159558.SZ', market_value_cents: mvLegacy }],
+      note: 'anchor glide',
+    });
+
+    // On the anchor date itself, w_base == today's weights -> identical to the classic 1/(K-k+1) step.
+    const rD1 = build(d1);
+    assert.equal(rD1.cadence.rebalance_decision, 'REBALANCE');
+    assert.equal(rD1.transition_glide.anchor_date, d1);
+    assert.equal(rD1.transition_glide.tranche_status, 'TRANCHE_DUE');
+    for (const c of S5_DOM_HRP_RISK_CODES) {
+      const wCur = rD1.allocation.current_weights[c] ?? 0;
+      const wStar = rD1.allocation.target_weights[c] ?? 0;
+      const expected = wCur + (wStar - wCur) / 3;
+      assert.ok(Math.abs(rD1.transition_glide.tranche_target_weights[c] - expected) < 1e-9, `${c} anchor-day step`);
+      assert.ok(Math.abs((rD1.transition_glide.base_weights[c] ?? 0) - wCur) < 1e-9, `${c} anchor-day w_base`);
+    }
+
+    // d1+1, before execution: same tranche-1 legs (same set of actions/codes).
+    const rBefore = build(dPlus1);
+    assert.equal(rBefore.cadence.rebalance_decision, 'REBALANCE');
+    assert.equal(rBefore.transition_glide.anchor_date, d1);
+    const tranche1Buys = rBefore.legs.filter(l => l.side === 'BUY');
+    assert.ok(tranche1Buys.length >= 2, 'tranche 1 must buy several S5 legs');
+    assert.deepEqual(rBefore.legs.map(legKey).sort(), rD1.legs.map(legKey).sort());
+    assert.ok(rBefore.legs.some(l => l.action === 'EXIT_LEGACY' && l.ts_code === '159558.SZ'));
+
+    // Record fills matching tranche-1 legs (executed on the next trading day).
+    let n = 0;
+    for (const leg of rBefore.legs) {
+      const tax = leg.fees.stamp_duty_cents ?? 0;
+      const fee = actualFeeCentsForTest(leg.fees) - tax;
+      recordEvent(pDb, {
+        event_id: `glide-anchor-fill-${n++}`,
+        account_id: 'real-main',
+        event_type: leg.side === 'BUY' ? 'TRADE_BUY' : 'TRADE_SELL',
+        occurred_on: dFill,
+        ts_code: leg.ts_code,
+        quantity: leg.shares,
+        price_milli: leg.ref_price_milli,
+        gross_cents: leg.gross_cents,
+        fee_cents: fee,
+        tax_cents: tax,
+        source: 'synthetic',
+      });
+    }
+
+    // Next day without `advance`: must NOT compute another 1/3 step.
+    const rAfter = build(dFill);
+    assert.equal(rAfter.transition_glide.tranche_index, 1);
+    assert.equal(rAfter.transition_glide.anchor_date, d1);
+    const reBuys = rAfter.legs.filter(l => l.side === 'BUY');
+    assert.deepEqual(reBuys.map(l => `${l.ts_code}:${l.gross_cents}`), [], 'executed tranche must not re-step buys daily');
+    assert.equal(rAfter.legs.length, 0);
+    assert.equal(rAfter.transition_glide.tranche_status, 'TRANCHE_EXECUTED_PENDING_ADVANCE');
+    assert.ok(rAfter.warnings.some(w => w.includes('portfolio-s5-glide advance')));
+    assert.equal(rAfter.transition_state_hash, rBefore.transition_state_hash, 'hash depends on events (anchor date), not weights');
+
+    // Advance -> tranche 2 computes from its own anchor (d2), base = post-fill state.
+    advanceS5Transition(rDb, { accountId: 'real-main', note: 'tranche 1 done', asOf: d2 });
+    const preD2 = build(days[75]);
+    assert.equal(preD2.transition_glide.tranche_index, 2);
+    assert.equal(preD2.transition_glide.tranche_status, 'WAITING');
+    assert.equal(preD2.legs.length, 0);
+    const rD2 = build(d2);
+    assert.equal(rD2.transition_glide.tranche_index, 2);
+    assert.equal(rD2.transition_glide.anchor_date, d2);
+    assert.equal(rD2.transition_glide.tranche_status, 'TRANCHE_DUE');
+    assert.notEqual(rD2.transition_state_hash, rAfter.transition_state_hash);
+    for (const c of S5_DOM_HRP_RISK_CODES) {
+      const wCur = rD2.allocation.current_weights[c] ?? 0;
+      const wStar = rD2.allocation.target_weights[c] ?? 0;
+      assert.ok(Math.abs((rD2.transition_glide.base_weights[c] ?? 0) - wCur) < 1e-9, `${c} tranche-2 w_base`);
+      assert.ok(Math.abs(rD2.transition_glide.tranche_target_weights[c] - (wCur + (wStar - wCur) / 2)) < 1e-9, `${c} tranche-2 step`);
+    }
+    assert.ok(rD2.legs.some(l => l.side === 'BUY'), 'tranche 2 must produce new buys');
+  } finally {
+    rDb.close();
+    pDb.close();
+    aDb.close();
+  }
+});
+
+function actualFeeCentsForTest(fees) {
+  return fees.actual_fee_estimate_cents
+    ?? (fees.commission_cents + fees.transfer_fee_cents + fees.stamp_duty_cents);
+}
+
 test('P0-3, P0-4, P0-5, P0-7, P0-8: EXIT_LEGACY_ONLY, odd-lot liquidation, unmanaged codes, domestic_etf same-date NAV & hysteresis, B2 partial freeze, B3 incomplete cal, wealth redemption & live_override', () => {
   const aPath = join(dir, 'ashare-p03-p08.sqlite');
   const pPath = join(dir, 'portfolio-p03-p08.sqlite');

@@ -1197,8 +1197,21 @@ async function resolveFundNav(
   const reqCode = typeof params.ts_code === 'string' && params.ts_code.trim() ? params.ts_code.trim().toUpperCase() : null;
   if (reqCode) {
     const endDate = params.end_date ? String(params.end_date) : shanghaiTodayYmd();
-    const cachedList = isFresh(cachedNavByCode) ? cachedNavByCode!.map.get(reqCode) : undefined;
-    const rows = cachedList ?? await fetchEastmoneyFundNav(reqCode, Number(params.limit || 20));
+    const limit = Math.max(1, Number(params.limit || 20));
+    // Eastmoney lsjz pages newest-first from *today*; when `end_date` is in the past, widen the
+    // page by the calendar-day lag so `limit` rows at/before `end_date` are still covered.
+    const todayYmd = shanghaiTodayYmd();
+    const lagDays = /^\d{8}$/.test(endDate) && endDate < todayYmd
+      ? Math.round(
+        (Date.UTC(+todayYmd.slice(0, 4), +todayYmd.slice(4, 6) - 1, +todayYmd.slice(6, 8))
+          - Date.UTC(+endDate.slice(0, 4), +endDate.slice(4, 6) - 1, +endDate.slice(6, 8))) / 86_400_000,
+      )
+      : 0;
+    const pageSize = Math.min(limit + Math.max(0, lagDays), 500);
+    const cachedList = lagDays <= 0 && limit <= 20 && isFresh(cachedNavByCode)
+      ? cachedNavByCode!.map.get(reqCode)
+      : undefined;
+    const rows = cachedList ?? await fetchEastmoneyFundNav(reqCode, pageSize);
     return rows.filter(r => r.nav_date <= endDate);
   }
 

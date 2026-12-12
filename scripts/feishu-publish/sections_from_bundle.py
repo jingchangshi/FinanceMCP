@@ -1025,10 +1025,23 @@ _S5_STATE_BASIS_ZH: Dict[str, str] = {
     "snapshot_only": "快照估值",
 }
 
+_S5_GLIDE_TRANCHE_STATUS_ZH: Dict[str, str] = {
+    "WAITING": "本批尚未到计划日，等待中",
+    "TRANCHE_DUE": "本批分批调仓已到期待执行",
+    "TRANCHE_EXECUTED_PENDING_ADVANCE": "本批已执行完毕，待人工确认推进下一批",
+}
+
 _S5_PROVENANCE_ZH = "历史样本回溯参考口径，实盘请以当日准入与账本核对状态为准"
 
 _S5_TEXT_REPLACEMENTS: List[tuple] = [
     ("RETROSPECTIVE_RESEARCH_DIAGNOSTIC_NOT_QUALIFIED_PIT_NOT_PROSPECTIVE_OOS", _S5_PROVENANCE_ZH),
+    ("TRANCHE_EXECUTED_PENDING_ADVANCE", _S5_GLIDE_TRANCHE_STATUS_ZH["TRANCHE_EXECUTED_PENDING_ADVANCE"]),
+    ("TRANCHE_DUE", _S5_GLIDE_TRANCHE_STATUS_ZH["TRANCHE_DUE"]),
+    ("glide_tranche_executed_pending_advance: ", "过渡期分批进度："),
+    ("glide_tranche_executed_pending_advance", "过渡期分批进度"),
+    ("glide_anchor_unavailable", "过渡期分批基准回放不可用"),
+    ("运行 portfolio-s5-glide advance 推进下一批", "确认推进下一批"),
+    ("portfolio-s5-glide advance", "过渡期分批推进确认"),
     ("S5_DOM_HRP_CAP35_CASH", "国内多资产分层风险平价策略"),
     ("FUNDING_DEPENDENT_ON_REDEMPTION", "需先赎回天天宝货基后买入"),
     ("FUNDING_DEPENDENT_ON_SELLS", "需待卖出回笼资金后执行"),
@@ -1100,6 +1113,22 @@ def s5_asset_label(ts_code: Any) -> str:
         return _S5_ASSET_NAMES["CASH_EQUIVALENT"]
     name = _S5_ASSET_NAMES.get(code)
     return f"{code}（{name}）" if name else code
+
+
+def s5_glide_tranche_line(glide: Any) -> str:
+    """Human-readable transition-glide tranche progress (empty when no active glide status)."""
+    if not isinstance(glide, dict):
+        return ""
+    status = str(glide.get("tranche_status") or "")
+    status_zh = _S5_GLIDE_TRANCHE_STATUS_ZH.get(status)
+    if not status_zh:
+        return ""
+    k = glide.get("tranche_index")
+    total = glide.get("total_tranches")
+    progress = f"第 {int(k)}/{int(total)} 批，" if isinstance(k, (int, float)) and isinstance(total, (int, float)) else ""
+    anchor = str(glide.get("anchor_date") or "")
+    anchor_txt = f"（分批基准日 {_iso(anchor)}）" if re.fullmatch(r"\d{8}", anchor) else ""
+    return f"过渡期分批：{progress}{status_zh}{anchor_txt}。"
 
 
 def s5_clean_text(text: Any, *, preserve_markdown: bool = False) -> str:
@@ -1483,6 +1512,9 @@ def _build_s5_sections(bundle: Dict[str, Any], *, generated_at: str = "") -> Dic
     adm_reason = str(strategy.get("admission_reason") or "").strip()
     if adm_reason:
         notes.append(f"准入说明：{s5_clean_text(adm_reason)}。")
+    glide_line = s5_glide_tranche_line(bundle.get("transition_glide"))
+    if glide_line:
+        notes.append(glide_line)
     for w in (bundle.get("warnings") or [])[:4]:
         cleaned_w = s5_clean_text(w)
         if cleaned_w:

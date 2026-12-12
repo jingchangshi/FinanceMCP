@@ -608,6 +608,65 @@ class TestS5Feishu(unittest.TestCase):
         self.assertIn("盘间仅清退非策略存量持仓", md)
         self.assertEqual(len(sections["sections"]["持仓判断"]["holdings"]), 5)
 
+    def test_glide_tranche_executed_pending_advance_status_is_humanized(self):
+        report = _s5_rebalance_report()
+        report["legs"] = []
+        report["blocked_buys"] = []
+        report["skipped_legs"] = [
+            {
+                "ts_code": "510300.SH",
+                "intended_action": "REBALANCE_ADD",
+                "reason": "SKIPPED_BELOW_MIN_LEG_NOTIONAL",
+                "intended_notional_cents": 40_000,
+            }
+        ]
+        report["transition_glide"] = {
+            "transition_id": "S5TR-real-main-20261208-abcdef012345",
+            "account_id": "real-main",
+            "status": "ACTIVE",
+            "tranche_index": 1,
+            "total_tranches": 3,
+            "is_tranche_due": True,
+            "scheduled_date": "20261208",
+            "dates": ["20261208", "20261215", "20261222"],
+            "proxy_map": {"159549.SZ": "512890.SH"},
+            "legacy_schedule": {"1": ["159558.SZ"], "2": [], "3": []},
+            "legacy_exits_this_tranche": ["159558.SZ"],
+            "deferred_legacy_codes": [],
+            "last_action": "START",
+            "recorded_at": "2026-12-08T10:00:00.000Z",
+            "note": "start",
+            "tranche_target_weights": {"510300.SH": 0.08},
+            "anchor_date": "20261208",
+            "base_weights": {"510300.SH": 0.0},
+            "tranche_status": "TRANCHE_EXECUTED_PENDING_ADVANCE",
+        }
+        report["warnings"] = [
+            "glide_tranche_executed_pending_advance: 第 1/3 批已执行完毕（无待执行订单），请人工运行 portfolio-s5-glide advance 推进下一批",
+            "glide_anchor_unavailable:20261208:missing_anchor_price:159558.SZ: 已回退为当日持仓权重作为分批基准",
+            "tranche_status=TRANCHE_EXECUTED_PENDING_ADVANCE; prior=TRANCHE_DUE",
+        ]
+
+        _, xml_text, md = self._assert_clean_s5_render_and_notify(report, label="GLIDE_PENDING_ADVANCE")
+        vis = strip_tags(xml_text)
+        for text, label in ((vis, "xml"), (_URL_RE.sub("", md), "md")):
+            self.assertNotIn("TRANCHE_", text, f"{label}: raw tranche status token leaked")
+            self.assertNotIn("glide_", text, f"{label}: raw glide warning token leaked")
+            self.assertNotIn("portfolio-s5-glide", text, f"{label}: raw CLI command leaked")
+            self.assertNotRegex(text, r"\b[a-z]+(?:_[a-z0-9]+)+\b", f"{label}: snake_case leaked")
+        self.assertIn("本批已执行完毕，待人工确认推进下一批", vis)
+        self.assertIn("过渡期分批：第 1/3 批", vis)
+        self.assertIn("2026-12-08", vis)
+        self.assertIn("确认推进下一批", vis)
+        self.assertIn("过渡期分批", md)
+        self.assertIn("本批已执行完毕，待人工确认推进下一批", md)
+
+        report["transition_glide"]["tranche_status"] = "TRANCHE_DUE"
+        report["warnings"] = []
+        _, xml_due, md_due = self._assert_clean_s5_render_and_notify(report, label="GLIDE_DUE")
+        self.assertIn("本批分批调仓已到期待执行", strip_tags(xml_due))
+        self.assertIn("本批分批调仓已到期待执行", md_due)
+
 
 if __name__ == "__main__":
     unittest.main()

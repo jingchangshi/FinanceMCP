@@ -44,6 +44,7 @@ from sections_from_bundle import (  # noqa: E402
     humanize_text,
     s5_asset_label,
     s5_clean_text,
+    s5_glide_tranche_line,
 )
 
 NOTIFY_LEDGER_NAME = "account_notify_ledger.jsonl"
@@ -211,6 +212,10 @@ def _build_s5_notification_markdown(
     lines.append(
         f"- **准入状态**：{admission_zh}（{'可执行' if can_exec else '仅作研究观察，不授权直接下单'}）"
     )
+    glide_line = s5_glide_tranche_line(payload.get("transition_glide"))
+    if glide_line:
+        glide_body = glide_line.split("：", 1)[1] if "：" in glide_line else glide_line
+        lines.append(f"- **过渡期分批**：{glide_body}")
 
     legs = [l for l in (payload.get("legs") or []) if isinstance(l, dict)]
     blocked_buys = [b for b in (payload.get("blocked_buys") or []) if isinstance(b, dict)]

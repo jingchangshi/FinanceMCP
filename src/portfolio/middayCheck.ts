@@ -47,6 +47,7 @@ import {
   buildS5DomHrpReport,
   computeS5AccountStateHash,
   computeS5TransitionStateHash,
+  resolveS5GlideAnchorDate,
   type S5DomHrpReport,
 } from './s5DomHrpEngine.js';
 import { loadS5DomHrpPolicy, type S5DomHrpPolicy } from './s5Policy.js';
@@ -460,8 +461,14 @@ async function buildS5IntradayMiddayCheckInner(
     }
   }
 
+  const priorTransitionState = previousOpenDate
+    ? evaluateActiveS5Transition(researchDb, account.account_id, previousOpenDate)
+    : null;
   const priorTransitionStateHash = previousOpenDate
-    ? computeS5TransitionStateHash(evaluateActiveS5Transition(researchDb, account.account_id, previousOpenDate))
+    ? computeS5TransitionStateHash(
+      priorTransitionState,
+      resolveS5GlideAnchorDate(opts.marketDb, researchDb, priorTransitionState),
+    )
     : null;
 
   let s5Report = readPriorS5Brief(previousOpenDate, clock.date_ymd, account.account_id, opts.briefDir);

@@ -162,3 +162,66 @@ test('etfIdentity verifies free-source abbreviated ETFs via code+metadata while 
   assert.equal(etfIdentity({ ts_code: '508000.SH', name: '某基础设施REIT', fund_type: 'REITs', invest_type: null, benchmark: null, market: 'E' }), false);
   assert.equal(etfIdentity({ ts_code: '510300.SH', name: '未知' }), false);
 });
+
+test('daily ETF sync refreshes fund_nav for every S5 code over a trailing window without future-dated rows', async () => {
+  const { S5_DOM_HRP_ALL_CODES, ETF_UNIVERSE, ETF_CANDIDATE_DECLARATIONS } = await import(pathToFileURL(resolve(root, 'ashare/etfDeclarations.js')).href);
+  const dir = mkdtempSync(resolve(tmpdir(), 'upgrade-etf-s5nav-'));
+  const db = openAshareDb(resolve(dir, 'synthetic.sqlite'));
+  const original = globalThis.fetch;
+  const navRequests = [];
+  const END = '20261021';
+  try {
+    for (const date of ['20261012', '20261013', '20261014', '20261015', '20261016', '20261019', '20261020', '20261021']) {
+      db.prepare('INSERT INTO trade_cal(cal_date,is_open) VALUES (?,1)').run(date);
+    }
+    db.prepare("INSERT INTO fund_sync_log VALUES ('fund_basic','market=E',1,'ok','',?)").run(new Date().toISOString());
+    for (const code of ETF_UNIVERSE) {
+      db.prepare("INSERT INTO fund_basic(ts_code,name,market,status,list_date) VALUES (?,?,'E','L','20200101')").run(code, `测试ETF${code}`);
+      for (const date of ['20261020', '20261021']) db.prepare('INSERT INTO fund_daily(ts_code,trade_date,open,high,low,close,vol,amount) VALUES (?,?,1,1,1,1,10000,50000)').run(code, date);
+    }
+    // Stale NAV (lag 2) already cached for every S5 code, as after `etf-backfill-s5`.
+    for (const code of S5_DOM_HRP_ALL_CODES) {
+      db.prepare('INSERT INTO fund_nav(ts_code,ann_date,nav_date,unit_nav,accum_nav,adj_nav) VALUES (?,NULL,?,1,1,1)').run(code, '20261016');
+    }
+    db.prepare("INSERT INTO fund_sync_log VALUES ('fund_daily','20261021',1000,'ok','',?)").run(new Date().toISOString());
+    clearFreeProviderCache();
+    globalThis.fetch = async url => {
+      const u = String(url);
+      if (u.startsWith('https://api.fund.eastmoney.com/f10/lsjz')) {
+        const fundCode = new URL(u).searchParams.get('fundCode');
+        navRequests.push(fundCode);
+        // Eastmoney returns newest first; include a future-dated row (> END) that must never be written.
+        const list = ['2026-10-22', '2026-10-21', '2026-10-20', '2026-10-19', '2026-10-16']
+          .map((d, i) => ({ FSRQ: d, DWJZ: String(1.5 - i * 0.01), LJJZ: String(2.5 - i * 0.01) }));
+        return new Response(JSON.stringify({ Data: { LSJZList: list } }), { status: 200 });
+      }
+      if (u.startsWith('https://push2his.eastmoney.com/api/qt/stock/kline/get')) {
+        return new Response(JSON.stringify({ data: { klines: [] } }), { status: 200 });
+      }
+      if (u.startsWith('https://web.ifzq.gtimg.cn/appstock/app/fqkline/get')) {
+        return new Response(JSON.stringify({ data: {} }), { status: 200 });
+      }
+      if (u.startsWith('https://qt.gtimg.cn/q=')) return new Response('', { status: 200 });
+      if (u.startsWith('https://push2.eastmoney.com/api/qt/clist/get')) {
+        return new Response(JSON.stringify({ data: { total: 0, diff: [] } }), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch: ${u}`);
+    };
+    const summary = await syncEtfForDaily(db, END, { days: 1 });
+    const candidateSet = new Set(ETF_CANDIDATE_DECLARATIONS.map(d => d.ts_code));
+    const nonCandidateS5 = S5_DOM_HRP_ALL_CODES.filter(c => !candidateSet.has(c) && !ETF_UNIVERSE.includes(c));
+    assert.ok(nonCandidateS5.length > 0, 'fixture must cover S5 codes outside the V3 candidate pool');
+    const latestStmt = db.prepare('SELECT MAX(nav_date) d FROM fund_nav WHERE ts_code = ?');
+    for (const code of S5_DOM_HRP_ALL_CODES) {
+      assert.equal(latestStmt.get(code).d, END, `${code} must have fund_nav refreshed to ${END}`);
+      const row = db.prepare('SELECT unit_nav FROM fund_nav WHERE ts_code = ? AND nav_date = ?').get(code, END);
+      assert.equal(row.unit_nav, 1.49);
+    }
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM fund_nav WHERE nav_date > ?').get(END).n, 0, 'never write future-dated NAV rows');
+    for (const code of nonCandidateS5) assert.ok(navRequests.includes(code.slice(0, 6)), `${code} must be requested per-code`);
+    assert.ok(summary.fund_nav, 'fund_nav summary present');
+    for (const code of S5_DOM_HRP_ALL_CODES) {
+      assert.equal(summary.fund_nav.s5_refresh?.[code]?.latest_nav_date, END, `${code} s5_refresh summary`);
+    }
+  } finally { clearFreeProviderCache(); globalThis.fetch = original; db.close(); rmSync(dir, { recursive: true, force: true }); }
+});

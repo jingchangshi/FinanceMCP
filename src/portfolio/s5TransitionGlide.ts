@@ -312,6 +312,26 @@ export function evaluateActiveS5Transition(
   return rowToState(latest, cleanAsOf);
 }
 
+/**
+ * Shanghai calendar date (YYYYMMDD) of the START event of `transitionId`, used only as the
+ * fallback glide anchor when the trade calendar cannot resolve the scheduled date.
+ */
+export function lookupS5TransitionStartDate(
+  researchDb: DatabaseSync | null | undefined,
+  accountId: string,
+  transitionId: string,
+): string | null {
+  if (!researchDb || !hasTransitionTable(researchDb)) return null;
+  const row = researchDb.prepare(
+    `SELECT recorded_at FROM s5_transition_events
+     WHERE account_id = ? AND transition_id = ? AND action = 'START'
+     ORDER BY seq ASC LIMIT 1`,
+  ).get(accountId.trim(), transitionId) as { recorded_at?: string } | undefined;
+  const ms = row?.recorded_at ? Date.parse(row.recorded_at) : NaN;
+  if (!Number.isFinite(ms)) return null;
+  return new Date(ms + 8 * 3600_000).toISOString().slice(0, 10).replace(/-/g, '');
+}
+
 function insertTransitionEvent(
   researchDb: DatabaseSync,
   payload: {

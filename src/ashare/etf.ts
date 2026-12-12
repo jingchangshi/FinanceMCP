@@ -347,6 +347,8 @@ export async function syncFundShare(
 const FUND_NAV_COLS = FUND_NAV_FIELDS.split(',');
 const FUND_NAV_DEFAULT_INIT_DAYS = 15;
 const FUND_NAV_DEFAULT_DAILY_DAYS = 5;
+/** Trailing calendar-day window for the daily per-code S5 NAV refresh. */
+const FUND_NAV_REFRESH_WINDOW_DAYS = 10;
 
 function ensureFundNavTable(db: DatabaseSync): void {
   db.exec(`
@@ -379,6 +381,8 @@ export interface FundNavSync {
   per_date: Record<string, number>;
   fallback_codes: string[];
   errors: string[];
+  /** Per-code unconditional trailing-window refresh (S5 universe in the daily run). */
+  s5_refresh?: Record<string, { rows: number; latest_nav_date: string | null }>;
 }
 
 export interface ResolveFundNavPremiumOptions {
@@ -412,7 +416,18 @@ export interface FundNavPremium {
  */
 export async function syncFundNav(
   db: DatabaseSync,
-  opts: { end?: string; days?: number; fallbackCodes?: readonly string[] } = {},
+  opts: {
+    end?: string;
+    days?: number;
+    fallbackCodes?: readonly string[];
+    /**
+     * Codes whose NAV is ALWAYS re-fetched per code (independent of the whole-market
+     * nav_date pass and of the held/cross-border fallback gate), keeping rows with
+     * `end - refreshWindowDays <= nav_date <= end` (upsert; never future-dated).
+     */
+    refreshCodes?: readonly string[];
+    refreshWindowDays?: number;
+  } = {},
 ): Promise<FundNavSync> {
   return withSyncDb(db, async () => {
   assertEtfSchema(db);
@@ -447,11 +462,44 @@ export async function syncFundNav(
   const crossBorderCodes = ETF_CANDIDATE_DECLARATIONS
     .filter(d => d.category === 'cross_border')
     .map(d => d.ts_code);
-  const checkCodes = [...new Set([...crossBorderCodes, ...ETF_UNIVERSE, ...(opts.fallbackCodes ?? [])])];
-  const latestNeeded = dates[dates.length - 1];
   const latestStmt = db.prepare('SELECT MAX(nav_date) d FROM fund_nav WHERE ts_code = ? AND nav_date <= ? AND unit_nav > 0');
 
+  const refreshCodes = [...new Set((opts.refreshCodes ?? []).map(c => String(c).trim().toUpperCase()).filter(Boolean))];
+  const s5_refresh: Record<string, { rows: number; latest_nav_date: string | null }> = {};
+  if (refreshCodes.length) {
+    const windowStart = addDays(end, -Math.max(1, opts.refreshWindowDays ?? FUND_NAV_REFRESH_WINDOW_DAYS));
+    for (const code of refreshCodes) {
+      try {
+        const res = await callWithRetry('fund_nav', { ts_code: code, end_date: end, limit: 20 }, FUND_NAV_FIELDS);
+        const fetched = (res?.data ?? []).filter(
+          r => r.ts_code === code
+            && r.nav_date
+            && r.nav_date >= windowStart
+            && r.nav_date <= end
+            && r.unit_nav != null
+            && Number(r.unit_nav) > 0,
+        );
+        const written = upsertRows(db, 'fund_nav', FUND_NAV_COLS, fetched);
+        logFundSync(db, 'fund_nav_refresh', `${code}:${windowStart}-${end}`, written, written ? 'ok' : 'empty');
+        rows += written;
+        const latest = latestStmt.get(code, end) as { d?: string | null } | undefined;
+        s5_refresh[code] = { rows: written, latest_nav_date: latest?.d ?? null };
+      } catch (e: any) {
+        const msg = String(e?.message ?? e);
+        logFundSync(db, 'fund_nav_refresh', `${code}:${windowStart}-${end}`, 0, 'failed', msg);
+        errors.push(`fund_nav refresh ${code}: ${msg}`);
+        const latest = latestStmt.get(code, end) as { d?: string | null } | undefined;
+        s5_refresh[code] = { rows: 0, latest_nav_date: latest?.d ?? null };
+      }
+    }
+  }
+  const refreshedSet = new Set(refreshCodes);
+
+  const checkCodes = [...new Set([...crossBorderCodes, ...ETF_UNIVERSE, ...(opts.fallbackCodes ?? [])])];
+  const latestNeeded = dates[dates.length - 1];
+
   for (const code of checkCodes) {
+    if (refreshedSet.has(code)) continue;
     const latestRow = latestStmt.get(code, end) as { d?: string | null } | undefined;
     const isCrossBorder = crossBorderCodes.includes(code);
     const isHeld = (ETF_UNIVERSE as readonly string[]).includes(code);
@@ -475,7 +523,14 @@ export async function syncFundNav(
     }
   }
 
-  return { dates, rows, per_date, fallback_codes, errors };
+  return {
+    dates,
+    rows,
+    per_date,
+    fallback_codes,
+    errors,
+    ...(refreshCodes.length ? { s5_refresh } : {}),
+  };
   });
 }
 
@@ -976,6 +1031,9 @@ export async function syncEtfForDaily(
       end,
       days: opts.days,
       fallbackCodes: pipelineCodes,
+      // S5 buy legs require fresh NAV (staleness guard): always refresh the full S5 universe
+      // (risk + defensive + overlay substitutes / factor proxies) per code, not only when missing.
+      refreshCodes: S5_DOM_HRP_ALL_CODES,
     });
   } catch (e: any) {
     errors.push(`fund_nav: ${String(e?.message ?? e)}`);
