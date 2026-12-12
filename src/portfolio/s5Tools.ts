@@ -1,6 +1,8 @@
 import { existsSync, realpathSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { ashareDbPath, ashareResearchDbPath, getAshareDb } from '../ashare/db.js';
+import { isFinalAshareClose } from '../ashare/freeProviderRouter.js';
+import { addDays, latestTradeDay } from '../ashare/ingest.js';
 import { resolveResearchDate } from '../ashare/researchDate.js';
 import { openReadOnlyPortfolioDb } from './accounts.js';
 import { portfolioDbPath, portfolioEnabled } from './db.js';
@@ -48,6 +50,13 @@ function parseAsOf(raw: unknown): string | undefined {
   return cleaned;
 }
 
+function defaultClosedS5Date(market: DatabaseSync, session: ReturnType<typeof resolveResearchDate>): string | null {
+  const candidate = session.latest_closed_trade_date ?? session.as_of_trade_date;
+  if (!candidate) return null;
+  if (isFinalAshareClose(candidate)) return candidate;
+  return latestTradeDay(market, addDays(candidate, -1)) ?? addDays(candidate, -1);
+}
+
 export async function runS5ReportTool(args: Record<string, any> = {}): Promise<ToolResult> {
   if (!portfolioEnabled()) {
     return { content: [{ type: 'text', text: JSON.stringify(DISABLED, null, 2) }] };
@@ -69,7 +78,7 @@ export async function runS5ReportTool(args: Record<string, any> = {}): Promise<T
 
   const requestedAsOf = parseAsOf(args.as_of);
   const session = resolveResearchDate(market, requestedAsOf);
-  const asOf = requestedAsOf ?? session.as_of_trade_date;
+  const asOf = requestedAsOf ?? defaultClosedS5Date(market, session);
   if (!asOf) {
     return {
       content: [{

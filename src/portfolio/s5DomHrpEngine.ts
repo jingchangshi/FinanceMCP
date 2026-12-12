@@ -238,12 +238,27 @@ export type S5TransitionGlideOutput = S5TransitionState & {
   anchor_date?: string | null;
   /** Managed canonical weights replayed at `anchor_date` (diagnostic only; not hashed). */
   base_weights?: Record<string, number>;
+  /** Full HRP target weights frozen at `anchor_date` (diagnostic only; not hashed). */
+  anchor_target_weights?: Record<string, number>;
   tranche_status?: S5GlideTrancheStatus;
 };
 
 const MAX_GLIDE_LEGS_PER_TRANCHE = 10;
 const HYSTERESIS_UNLOCK_MAX_PREMIUM_BPS = 100;
 const HYSTERESIS_WINDOW_SESSIONS = 5;
+
+const NON_ACTIONABLE_BLOCKED_BUY_REASONS = new Set<S5BlockedBuy['reason']>([
+  'ETF_PREMIUM_ABOVE_250BPS',
+  'ETF_PREMIUM_ABOVE_LIMIT',
+  'ETF_NAV_STALE_OR_MISSING',
+  'ETF_PREMIUM_HYSTERESIS_LOCKED',
+]);
+
+const NON_ACTIONABLE_SKIPPED_LEG_REASONS = new Set<S5SkippedLeg['reason']>([
+  'SKIPPED_BELOW_MIN_LEG_NOTIONAL',
+  'SKIPPED_T1_LOCKED',
+  'SKIPPED_SUSPENDED',
+]);
 
 const SUBSTITUTE_TO_CANONICAL: Readonly<Record<string, string>> = Object.fromEntries(
   Object.entries(S5_EXECUTION_SUBSTITUTES).map(([canonical, sub]) => [sub, canonical]),
@@ -256,6 +271,10 @@ function round4(v: number): number {
 function actualFeeCents(fees: FeeBreakdown): number {
   return fees.actual_fee_estimate_cents
     ?? (fees.commission_cents + fees.transfer_fee_cents + fees.stamp_duty_cents);
+}
+
+function executionCostCents(fees: FeeBreakdown): number {
+  return actualFeeCents(fees) + (fees.slippage_estimate_cents ?? 0);
 }
 
 function parseEnvCodes(raw: string | undefined): string[] {
@@ -482,7 +501,7 @@ function computeGlideAnchorBaseWeights(args: {
   accountId: string;
   anchorDate: string;
   calendar: ReturnType<typeof settlementCalendarFromDb>;
-  wealthCents: number;
+  fallbackWealthCents: number;
   unmanagedSet: ReadonlySet<string>;
   proxyMap: Readonly<Record<string, string>>;
   isFinalGlideTranche: boolean;
@@ -512,7 +531,8 @@ function computeGlideAnchorBaseWeights(args: {
     mvByKey.set(key, (mvByKey.get(key) ?? 0) + mv);
     managedMv += mv;
   }
-  const cashEquiv = replay.cash.balance_cents + args.wealthCents;
+  const anchorWealthCents = replay.cash.wealth_cents ?? args.fallbackWealthCents;
+  const cashEquiv = replay.cash.balance_cents + anchorWealthCents;
   const managed = managedMv + cashEquiv;
   if (!(managed > 0)) return { error: 'non_positive_anchor_managed_assets' };
   const weights: Record<string, number> = {};
@@ -570,11 +590,11 @@ function evaluateEtfBuyNavAndHysteresis(
   }
 
   const sessions = trailingOpenSessions(db, tsCode, asOf, HYSTERESIS_WINDOW_SESSIONS);
-  const windowChecks: Array<{ date: string; premium_bps: number | null; nav_stale: boolean }> = [];
+  const windowChecks: Array<{ date: string; nav_date: string | null; premium_bps: number | null; nav_stale: boolean }> = [];
   for (const d of sessions) {
     const dayClose = d === asOf ? asOfClose : lookupAsOfClose(db, tsCode, d);
     if (dayClose === null) {
-      windowChecks.push({ date: d, premium_bps: null, nav_stale: true });
+      windowChecks.push({ date: d, nav_date: null, premium_bps: null, nav_stale: true });
       continue;
     }
     const dayNav = resolveFundNavPremium(db, tsCode, dayClose, d, 'domestic_etf', {
@@ -582,15 +602,45 @@ function evaluateEtfBuyNavAndHysteresis(
       maxLagTradeDays,
       sameDateNavClose: true,
     });
-    windowChecks.push({ date: d, premium_bps: dayNav.premium_bps, nav_stale: dayNav.nav_stale });
+    windowChecks.push({
+      date: d,
+      nav_date: dayNav.nav_date,
+      premium_bps: dayNav.premium_bps,
+      nav_stale: dayNav.nav_stale,
+    });
   }
 
   const breached = windowChecks.some(c => c.premium_bps !== null && c.premium_bps > maxPremiumBps);
   if (breached) {
-    const latestTwo = windowChecks.slice(-2);
+    // Deduplicate by distinct nav_date in chronological order so a single lagged NAV date
+    // repeated across consecutive sessions can never double-count and unlock hysteresis early.
+    const distinctChecks: Array<{ date: string; nav_date: string | null; premium_bps: number | null; nav_stale: boolean }> = [];
+    const indexByNavDate = new Map<string, number>();
+    for (const c of windowChecks) {
+      if (c.nav_date === null) {
+        distinctChecks.push(c);
+        continue;
+      }
+      const existingIdx = indexByNavDate.get(c.nav_date);
+      if (existingIdx !== undefined) {
+        distinctChecks[existingIdx] = {
+          ...distinctChecks[existingIdx],
+          date: c.date,
+          nav_stale: distinctChecks[existingIdx].nav_stale || c.nav_stale,
+        };
+      } else {
+        indexByNavDate.set(c.nav_date, distinctChecks.length);
+        distinctChecks.push(c);
+      }
+    }
+
+    const latestTwo = distinctChecks.slice(-2);
     const unlocked =
       latestTwo.length === 2
       && latestTwo[1].date === asOf
+      && latestTwo[0].nav_date !== null
+      && latestTwo[1].nav_date !== null
+      && latestTwo[0].nav_date !== latestTwo[1].nav_date
       && latestTwo.every(
         c => !c.nav_stale && c.premium_bps !== null && c.premium_bps <= HYSTERESIS_UNLOCK_MAX_PREMIUM_BPS,
       );
@@ -736,7 +786,7 @@ function emptyAllocation(): S5DomHrpReport['allocation'] {
   };
 }
 
-export function buildS5DomHrpReport(input: {
+export interface BuildS5DomHrpReportOptions {
   portfolioDb: DatabaseSync;
   ashareDb: DatabaseSync;
   researchDb?: DatabaseSync | null;
@@ -745,7 +795,10 @@ export function buildS5DomHrpReport(input: {
   admissionDbPath?: string;
   defensiveModeOverride?: S5DefensiveReservoirMode;
   unmanagedCodes?: readonly string[];
-}): S5DomHrpReport {
+  allowEventsThrough?: string;
+}
+
+export function buildS5DomHrpReport(input: BuildS5DomHrpReportOptions): S5DomHrpReport {
   const asOf = input.asOf.trim();
   if (!/^\d{8}$/.test(asOf)) {
     throw new Error(`s5DomHrpEngine: asOf must be YYYYMMDD, got ${input.asOf}`);
@@ -930,9 +983,13 @@ export function buildS5DomHrpReport(input: {
   try {
     calendar = settlementCalendarFromDb(input.ashareDb);
     const resolvedSnap = resolveAccountSnapshot(input.portfolioDb, accountId);
-    wealthCents = resolvedSnap.snapshot.totals.wealth_cents ?? 0;
     replay = replayAccount(input.portfolioDb, accountId, { asOf, calendar });
-    accountEval = evaluateAccountStatus(input.portfolioDb, resolvedSnap.snapshot, accountId, asOf, { calendar });
+    wealthCents = replay.cash.wealth_cents ?? resolvedSnap.snapshot.totals.wealth_cents ?? 0;
+    accountEval = evaluateAccountStatus(input.portfolioDb, resolvedSnap.snapshot, accountId, asOf, {
+      calendar,
+      ...(expectedNextTradeDate ? { allowPendingSettlementThrough: expectedNextTradeDate } : {}),
+      ...(input.allowEventsThrough ? { allowEventsThrough: input.allowEventsThrough } : {}),
+    });
   } catch (err) {
     reasons.push(`account_replay_failed:${err instanceof Error ? err.message : String(err)}`);
     return failClosedReport('NOT_READY');
@@ -1084,7 +1141,7 @@ export function buildS5DomHrpReport(input: {
   const totalCashEquivCents = cashCents + wealthCents;
   const totalAssetsCents = allHoldingsPriced ? securitiesMvCents + totalCashEquivCents : null;
   const managedAssetsCents = totalAssetsCents !== null ? totalAssetsCents - unmanagedMvCents : null;
-  const settledBuyingPowerCents = replay.cash.buying_power_cents;
+  const buyingPowerCents = replay.cash.buying_power_cents;
 
   const accountSummaryBlock: S5DomHrpReport['account'] = {
     total_assets_cents: totalAssetsCents,
@@ -1093,7 +1150,7 @@ export function buildS5DomHrpReport(input: {
     wealth_cents: wealthCents,
     settled_cash_cents: replay.cash.settled_cents,
     unsettled_cash_cents: replay.cash.unsettled_cents,
-    buying_power_cents: settledBuyingPowerCents,
+    buying_power_cents: buyingPowerCents,
     managed_assets_cents: managedAssetsCents,
     unmanaged_mv_cents: unmanagedMvCents,
     account_state_hash: accountStateHash,
@@ -1220,16 +1277,18 @@ export function buildS5DomHrpReport(input: {
   const defensiveOverflowWeight = finalTargetWeights[defensiveKey] ?? 0;
 
   // Apply transition glide w_k[i] if active glide tranche is due.
-  // Base weights are anchored to the account replayed at the tranche's anchor date (last open
-  // trading day <= scheduled_date) so recorded tranche fills do not trigger a fresh 1/(K-k+1)
-  // step on every subsequent day before `portfolio-s5-glide advance`.
+  // Both base weights w_base and full HRP target w*_anchor are anchored to the tranche's
+  // anchor_date (last open trading day <= scheduled_date) so recorded tranche fills and
+  // daily rolling HRP drift do not emit spurious orders before `portfolio-s5-glide advance`.
   let trancheTargetWeights: Record<string, number> | undefined;
   let glideBaseWeights: Record<string, number> | undefined;
+  let glideAnchorTargetWeights: Record<string, number> | undefined;
   if (activeGlide && activeGlide.is_tranche_due) {
     const k = activeGlide.tranche_index;
     const K = activeGlide.total_tranches;
     const step = 1 / (K - k + 1);
     let baseWeights: Record<string, number> = currentWeights;
+    let anchorTargetWeights: Record<string, number> = finalTargetWeights;
     if (glideAnchorDate && glideAnchorDate < asOf) {
       const anchored = computeGlideAnchorBaseWeights({
         portfolioDb: input.portfolioDb,
@@ -1237,7 +1296,7 @@ export function buildS5DomHrpReport(input: {
         accountId,
         anchorDate: glideAnchorDate,
         calendar,
-        wealthCents,
+        fallbackWealthCents: wealthCents,
         unmanagedSet,
         proxyMap: glideProxyMap,
         isFinalGlideTranche,
@@ -1249,12 +1308,60 @@ export function buildS5DomHrpReport(input: {
       } else {
         warnings.push(`glide_anchor_unavailable:${glideAnchorDate}:${anchored.error}: 已回退为当日持仓权重作为分批基准`);
       }
+
+      const anchorPanel = loadCausalEtfAdjustedReturns(input.ashareDb, {
+        codes: S5_DOM_HRP_RISK_CODES,
+        asOf: glideAnchorDate,
+        lookbackTradeDays: policy.lookbackTradeDays,
+        minEligibleAssets: policy.minEligibleAssets,
+      });
+      const anchorSuspendedCodes = new Set<string>();
+      let anchorPanelUsable = anchorPanel.status === 'OK';
+      if (anchorPanel.status === 'DEGRADED') {
+        const allOnlyMissingAnchor = anchorPanel.ineligibleAssets.every(item => !item.has_asof_bar);
+        if (allOnlyMissingAnchor && anchorPanel.eligibleAssets.length >= policy.minEligibleAssets) {
+          anchorPanelUsable = true;
+          for (const item of anchorPanel.ineligibleAssets) anchorSuspendedCodes.add(item.ts_code);
+        }
+      }
+      if (anchorPanelUsable && anchorPanel.eligibleAssets.length >= policy.minEligibleAssets) {
+        const anchorHrp = computeHrpCap35Allocation({
+          assets: anchorPanel.eligibleAssets,
+          returnsMatrix: anchorPanel.returnsMatrix,
+          maxAssetWeight: policy.maxSingleAssetWeightBps / 10000,
+          defensiveKey,
+          currentWeights: baseWeights,
+          deadband: policy.rebalanceL1DeadbandBps / 10000,
+        });
+        let anchorFrozenSum = 0;
+        const anchorFrozenByCode: Record<string, number> = {};
+        for (const code of anchorSuspendedCodes) {
+          const bw = baseWeights[code] ?? 0;
+          if (bw > 0) {
+            anchorFrozenByCode[code] = bw;
+            anchorFrozenSum += bw;
+          }
+        }
+        const anchorActiveScale = Math.max(0, 1 - anchorFrozenSum);
+        const computedAnchorTargets: Record<string, number> = {};
+        for (const asset of anchorPanel.eligibleAssets) {
+          computedAnchorTargets[asset] = (anchorHrp.targetWeights[asset] ?? 0) * anchorActiveScale;
+        }
+        computedAnchorTargets[defensiveKey] = (anchorHrp.targetWeights[defensiveKey] ?? 0) * anchorActiveScale;
+        for (const [code, fw] of Object.entries(anchorFrozenByCode)) {
+          computedAnchorTargets[code] = fw;
+        }
+        anchorTargetWeights = computedAnchorTargets;
+      } else {
+        warnings.push(`glide_anchor_target_unavailable:${glideAnchorDate}: 已回退为当日 HRP 目标权重`);
+      }
     }
     glideBaseWeights = {};
+    glideAnchorTargetWeights = { ...anchorTargetWeights };
     trancheTargetWeights = {};
     let riskSum = 0;
     for (const code of S5_DOM_HRP_RISK_CODES) {
-      const wStar = finalTargetWeights[code] ?? 0;
+      const wStar = anchorTargetWeights[code] ?? 0;
       const wCur = currentWeights[code] ?? 0;
       const wBase = baseWeights[code] ?? 0;
       glideBaseWeights[code] = wBase;
@@ -1262,13 +1369,20 @@ export function buildS5DomHrpReport(input: {
       trancheTargetWeights[code] = wk;
       riskSum += wk;
     }
+    const deferredLegacyWeightSum = holdingsRaw
+      .filter(h => !h.is_unmanaged && h.is_deferred_legacy)
+      .reduce((sum, h) => sum + (h.current_weight ?? 0), 0);
+    const remainingBudgetForDefensive = Math.max(0, 1 - riskSum - deferredLegacyWeightSum);
     glideBaseWeights[defensiveKey] = baseWeights[defensiveKey] ?? 0;
     if (defensiveMode === 'TREASURY_ETF') {
-      const wDefStar = finalTargetWeights[defensiveKey] ?? 0;
+      const wDefStar = anchorTargetWeights[defensiveKey] ?? 0;
       const wDefBase = baseWeights[defensiveKey] ?? 0;
-      trancheTargetWeights[defensiveKey] = wDefBase + (wDefStar - wDefBase) * step;
+      trancheTargetWeights[defensiveKey] = Math.max(
+        0,
+        Math.min(wDefBase + (wDefStar - wDefBase) * step, remainingBudgetForDefensive),
+      );
     } else {
-      trancheTargetWeights[defensiveKey] = Math.max(0, 1 - riskSum);
+      trancheTargetWeights[defensiveKey] = remainingBudgetForDefensive;
     }
   }
 
@@ -1403,8 +1517,8 @@ export function buildS5DomHrpReport(input: {
   const minLegCents = policy.minLegNotionalCny * 100;
 
   let projectedSellNetCents = 0;
-  let remainingImmediateCash = settledBuyingPowerCents;
-  let remainingRedemptionCash = settledBuyingPowerCents + wealthCents;
+  let remainingImmediateCash = buyingPowerCents;
+  let remainingRedemptionCash = buyingPowerCents + wealthCents;
 
   if (rebalanceDecision === 'REBALANCE' || rebalanceDecision === 'EXIT_LEGACY_ONLY') {
     const heldByCode = new Map(holdingsRaw.map(h => [h.ts_code, h]));
@@ -1445,7 +1559,7 @@ export function buildS5DomHrpReport(input: {
         asOf,
       });
       const fees = calculateFees(grossCents, 'sell', feeRules);
-      const netProceeds = grossCents - actualFeeCents(fees);
+      const netProceeds = Math.max(0, grossCents - executionCostCents(fees));
       projectedSellNetCents += netProceeds;
       legs.push({
         action: 'EXIT_LEGACY',
@@ -1523,7 +1637,7 @@ export function buildS5DomHrpReport(input: {
             const grossCents = valueCents(shares, priceMilli);
             const feeRules = resolveFeeRules({ db: input.portfolioDb, accountId, code: pos.ts_code, kind: 'ETF', asOf });
             const fees = calculateFees(grossCents, 'sell', feeRules);
-            const netProceeds = grossCents - actualFeeCents(fees);
+            const netProceeds = Math.max(0, grossCents - executionCostCents(fees));
             projectedSellNetCents += netProceeds;
             remainingExcessCents = Math.max(0, remainingExcessCents - grossCents);
             legs.push({
@@ -1585,7 +1699,7 @@ export function buildS5DomHrpReport(input: {
           }
           const feeRules = resolveFeeRules({ db: input.portfolioDb, accountId, code: pos.ts_code, kind: 'ETF', asOf });
           const fees = calculateFees(grossCents, 'sell', feeRules);
-          const netProceeds = grossCents - actualFeeCents(fees);
+          const netProceeds = Math.max(0, grossCents - executionCostCents(fees));
           projectedSellNetCents += netProceeds;
           remainingExcessCents = Math.max(0, remainingExcessCents - grossCents);
           legs.push({
@@ -1625,7 +1739,7 @@ export function buildS5DomHrpReport(input: {
       }
 
       // 3) REBALANCE_ADD: add S5 canonical (or eligible substitute) below target
-      let remainingTotalCash = settledBuyingPowerCents + wealthCents + projectedSellNetCents;
+      let remainingTotalCash = buyingPowerCents + wealthCents + projectedSellNetCents;
 
       const addCandidates = activeManagedCanonical
         .map(canonicalCode => {
@@ -1710,12 +1824,12 @@ export function buildS5DomHrpReport(input: {
         let lots = desiredLots;
         let grossCents = lots * lotCostCents;
         let fees = calculateFees(grossCents, 'buy', feeRules);
-        let totalRequired = grossCents + actualFeeCents(fees);
+        let totalRequired = grossCents + executionCostCents(fees);
         while (lots > 0 && totalRequired > remainingTotalCash) {
           lots -= 1;
           grossCents = lots * lotCostCents;
           fees = calculateFees(grossCents, 'buy', feeRules);
-          totalRequired = grossCents + actualFeeCents(fees);
+          totalRequired = grossCents + executionCostCents(fees);
         }
 
         if (lots <= 0) {
@@ -1737,20 +1851,24 @@ export function buildS5DomHrpReport(input: {
           continue;
         }
 
+        const requiredCashAtLimitCents =
+          Math.ceil(grossCents * (1 + policy.buyChaseGuardBps / 10000)) + actualFeeCents(fees);
+        const fundingRequiredCents = Math.max(totalRequired, requiredCashAtLimitCents);
+
         let fundingStatus: S5FundingStatus;
         let executionWindow: S5ExecutionWindow;
-        if (totalRequired <= remainingImmediateCash) {
+        if (fundingRequiredCents <= remainingImmediateCash) {
           fundingStatus = 'CASH_READY';
           executionWindow = '09:30+_LIMIT_AT_OR_BELOW_MAX_BUY';
-        } else if (totalRequired <= remainingRedemptionCash) {
+        } else if (fundingRequiredCents <= remainingRedemptionCash) {
           fundingStatus = 'FUNDING_DEPENDENT_ON_REDEMPTION';
           executionWindow = 'AFTER_WEALTH_REDEMPTION_LIMIT';
         } else {
           fundingStatus = 'FUNDING_DEPENDENT_ON_SELLS';
           executionWindow = 'AFTER_SELL_PROCEEDS_CONFIRMED_LIMIT';
         }
-        remainingImmediateCash = Math.max(0, remainingImmediateCash - totalRequired);
-        remainingRedemptionCash = Math.max(0, remainingRedemptionCash - totalRequired);
+        remainingImmediateCash = Math.max(0, remainingImmediateCash - fundingRequiredCents);
+        remainingRedemptionCash = Math.max(0, remainingRedemptionCash - fundingRequiredCents);
         remainingTotalCash -= totalRequired;
 
         const isSub = item.buyCode !== item.canonicalCode;
@@ -1821,15 +1939,20 @@ export function buildS5DomHrpReport(input: {
           && !h.is_unmanaged
           && (trancheExitCodes.has(h.ts_code) || (h.is_transition_proxy && isFinalGlideTranche)),
       );
-      const nothingBlocked = blockedBuys.length === 0
-        && skippedLegs.every(s => s.reason === 'SKIPPED_BELOW_MIN_LEG_NOTIONAL');
-      glideTrancheStatus = legs.length === 0 && legacyExitsDone && nothingBlocked
+      const allRemainingNonActionable = blockedBuys.every(b => NON_ACTIONABLE_BLOCKED_BUY_REASONS.has(b.reason))
+        && skippedLegs.every(s => NON_ACTIONABLE_SKIPPED_LEG_REASONS.has(s.reason));
+      glideTrancheStatus = legs.length === 0 && legacyExitsDone && allRemainingNonActionable
         ? 'TRANCHE_EXECUTED_PENDING_ADVANCE'
         : 'TRANCHE_DUE';
     }
     if (glideTrancheStatus === 'TRANCHE_EXECUTED_PENDING_ADVANCE') {
       warnings.push(
         `glide_tranche_executed_pending_advance: 第 ${activeGlide.tranche_index}/${activeGlide.total_tranches} 批已执行完毕（无待执行订单），请人工运行 portfolio-s5-glide advance 推进下一批`,
+      );
+    }
+    if (activeGlide.is_tranche_overdue && activeGlide.next_tranche_date) {
+      warnings.push(
+        `GLIDE_TRANCHE_OVERDUE: 当前仍停留在第 ${activeGlide.tranche_index}/${activeGlide.total_tranches} 批，第 ${activeGlide.tranche_index + 1} 批计划日 ${activeGlide.next_tranche_date} 已到期，请确认执行后推进批次`,
       );
     }
   }
@@ -1840,6 +1963,7 @@ export function buildS5DomHrpReport(input: {
         ...(trancheTargetWeights ? { tranche_target_weights: trancheTargetWeights } : {}),
         ...(activeGlide ? { anchor_date: glideAnchorDate } : {}),
         ...(glideBaseWeights ? { base_weights: glideBaseWeights } : {}),
+        ...(glideAnchorTargetWeights ? { anchor_target_weights: glideAnchorTargetWeights } : {}),
         ...(glideTrancheStatus ? { tranche_status: glideTrancheStatus } : {}),
       }
     : null;
@@ -1918,7 +2042,7 @@ export function renderS5DomHrpMarkdown(report: S5DomHrpReport): string {
 
   lines.push('## 1. 账户与估值摘要');
   lines.push('');
-  lines.push(`- 总资产: **${fmtCny(report.account.total_assets_cents)}** | 证券市值: ${fmtCny(report.account.securities_mv_cents)} | 现金: ${fmtCny(report.account.cash_cents)} | 天天宝/理财: ${fmtCny(report.account.wealth_cents)} | 已交收购买力: ${fmtCny(report.account.buying_power_cents)}`);
+  lines.push(`- 总资产: **${fmtCny(report.account.total_assets_cents)}** | 证券市值: ${fmtCny(report.account.securities_mv_cents)} | 现金: ${fmtCny(report.account.cash_cents)}（已交收现金: ${fmtCny(report.account.settled_cash_cents)}） | 天天宝/理财: ${fmtCny(report.account.wealth_cents)} | 可用购买力（含未交收）: ${fmtCny(report.account.buying_power_cents)}`);
   lines.push(`- 组合构成: S5 风险持仓 **${report.summary.s5_risk_holdings_count}** 只 / 存量非 S5 持仓 **${report.summary.legacy_holdings_count}** 只 | 调仓后预计证券市值: ${fmtCny(report.summary.projected_securities_mv_cents)}`);
   lines.push(`- 状态依据: \`${report.account.state_basis ?? 'none'}\` | 账本已核实: \`${report.account.account_verified}\` | 未上报风险: \`${report.account.unreported_trade_risk}\` (申报至 \`${report.account.reported_events_through ?? '未申报'}\`)`);
   if (report.broker_blockers.length > 0) {

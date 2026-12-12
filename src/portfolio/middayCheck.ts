@@ -448,13 +448,17 @@ async function buildS5IntradayMiddayCheckInner(
   if (previousOpenDate) {
     try {
       const priorReplay = replayAccount(opts.portfolioDb, account.account_id, { asOf: previousOpenDate, calendar });
-      const priorEval = evaluateAccountStatus(opts.portfolioDb, resolved.snapshot, account.account_id, previousOpenDate, { calendar });
+      const priorEval = evaluateAccountStatus(opts.portfolioDb, resolved.snapshot, account.account_id, previousOpenDate, {
+        calendar,
+        allowEventsThrough: clock.date_ymd,
+        allowPendingSettlementThrough: clock.date_ymd,
+      });
       priorAccountStateHash = computeS5AccountStateHash({
         account_id: account.account_id,
         reported_events_through: priorEval.reported_events_through,
         holdings: priorReplay.positions,
         cash_cents: priorReplay.cash.balance_cents,
-        wealth_cents: resolved.snapshot.totals.wealth_cents ?? 0,
+        wealth_cents: priorReplay.cash.wealth_cents ?? resolved.snapshot.totals.wealth_cents ?? 0,
       });
     } catch {
       priorAccountStateHash = null;
@@ -498,6 +502,7 @@ async function buildS5IntradayMiddayCheckInner(
       researchDb,
       accountId: account.account_id,
       asOf: previousOpenDate,
+      allowEventsThrough: clock.date_ymd,
     });
     briefSource = 'recomputed';
   }
@@ -565,7 +570,7 @@ async function buildS5IntradayMiddayCheckInner(
   const marketAnchors = buildMarketAnchors(opts.marketDb, clock.date_ymd, quoteMap, volFraction);
 
   const cashCents = summary.totals.cash_cents;
-  const wealthCents = summary.totals.wealth_cents;
+  const wealthCents = liveReplay.cash.wealth_cents ?? summary.totals.wealth_cents;
   const holdingValuation = heldPositions.map(pos => {
     const q = quoteMap.get(pos.ts_code);
     const livePrice = q?.close ?? null;
@@ -592,7 +597,16 @@ async function buildS5IntradayMiddayCheckInner(
     : null;
 
   const admissionBlocked = liveS5Policy.admissionStatus !== 'APPROVED_LIVE';
-  const brokerBlocked = s5Report?.broker_blocked === true;
+  const rawBrokerBlockers = s5Report?.broker_blockers ?? [];
+  const liveSettlementCleared = liveReplay.cash.unsettled_cents === 0 && liveReplay.pending_settlement.length === 0;
+  const effectiveBrokerBlockers = liveSettlementCleared
+    ? rawBrokerBlockers.filter(b => b.code !== 'account_settlement_pending')
+    : rawBrokerBlockers;
+  const staleSettlementCleared = rawBrokerBlockers.length !== effectiveBrokerBlockers.length;
+  const brokerBlocked = s5Report?.broker_blocked === true
+    ? (rawBrokerBlockers.length > 0 ? effectiveBrokerBlockers.length > 0 : true)
+    : false;
+  const eodBlockedBuyMap = new Map((s5Report?.blocked_buys ?? []).map(b => [b.ts_code, b]));
   const buyGuard = buyExecutionGuard({
     max_ref_gap_pct: roundTo(liveS5Policy.buyChaseGuardBps / 100, 2),
     max_etf_premium_pct: roundTo(liveS5Policy.etfPremiumGuardBps / 100, 2),
@@ -666,24 +680,73 @@ async function buildS5IntradayMiddayCheckInner(
     }
 
     const nav = readLatestFundNav(opts.marketDb, leg.ts_code, clock.date_ymd);
+    const eodBlockedBuy = eodBlockedBuyMap.get(leg.ts_code);
+    const eodBlocked = Boolean(eodBlockedBuy || leg.nav_check?.buy_blocked === true);
+    const priorClose = (q?.pre_close != null && Number.isFinite(q.pre_close) && q.pre_close > 0)
+      ? q.pre_close
+      : (Number.isFinite(leg.ref_price_cny) && leg.ref_price_cny > 0 ? leg.ref_price_cny : null);
+    let impliedPremiumPct: number | null = null;
+    if (
+      !eodBlocked
+      && nav
+      && previousOpenDate
+      && nav.nav_date < previousOpenDate
+      && livePrice !== null
+      && livePrice > 0
+      && priorClose !== null
+      && priorClose > 0
+    ) {
+      let eodSameDatePremiumBps: number | null = null;
+      if (
+        leg.nav_check
+        && !leg.nav_check.buy_blocked
+        && leg.nav_check.premium_bps !== null
+        && Number.isFinite(leg.nav_check.premium_bps)
+        && leg.nav_check.nav_date === nav.nav_date
+      ) {
+        eodSameDatePremiumBps = leg.nav_check.premium_bps;
+      } else if (opts.marketDb && marketTableExists(opts.marketDb, 'fund_daily')) {
+        const navDayBar = opts.marketDb.prepare(
+          'SELECT close FROM fund_daily WHERE ts_code = ? AND trade_date = ? AND close > 0',
+        ).get(leg.ts_code, nav.nav_date) as { close?: number } | undefined;
+        if (navDayBar?.close && Number.isFinite(navDayBar.close) && navDayBar.close > 0) {
+          eodSameDatePremiumBps = Math.round(((navDayBar.close / nav.unit_nav) - 1) * 10000);
+        }
+      }
+      if (eodSameDatePremiumBps !== null) {
+        const intradayMoveBps = ((livePrice / priorClose) - 1) * 10000;
+        impliedPremiumPct = roundTo((eodSameDatePremiumBps + intradayMoveBps) / 100, 2);
+      }
+    }
     const buyEval = evaluateBuyExecutionGuard({
       livePriceCny: livePrice,
       refPriceCny: leg.ref_price_cny,
       isEtf: true,
       nav: nav ? { unit_nav: nav.unit_nav, lag_trade_days: nav.lag_trade_days } : null,
       guard: buyGuard,
+      failClosedOnMissingNav: true,
+      impliedPremiumPct,
     });
+    const effectivePremiumBlocked = eodBlocked || buyEval.premium_blocked;
+    const effectiveGuardStatus = buyEval.status === 'QUOTE_MISSING'
+      ? 'QUOTE_MISSING'
+      : eodBlocked
+        ? 'BLOCKED_ETF_PREMIUM_OR_STALE_NAV'
+        : buyEval.status;
+    const navBlockReason = eodBlocked
+      ? (eodBlockedBuy?.reason ?? 'EOD_NAV_OR_HYSTERESIS_BLOCKED')
+      : buyEval.block_reason;
     const verdict = remainingShares === 0
       ? 'ALREADY_EXECUTED'
-      : buyEval.status === 'QUOTE_MISSING'
+      : effectiveGuardStatus === 'QUOTE_MISSING'
         ? 'QUOTE_MISSING'
         : admissionBlocked || brokerBlocked
           ? 'BLOCKED_NOT_ADMITTED'
-          : (buyEval.status === 'SKIP_CHASE_ABOVE_2PCT' || buyEval.status === 'BLOCKED_ETF_PREMIUM_OR_STALE_NAV')
-            ? buyEval.status
+          : (effectiveGuardStatus === 'SKIP_CHASE_ABOVE_2PCT' || effectiveGuardStatus === 'BLOCKED_ETF_PREMIUM_OR_STALE_NAV')
+            ? effectiveGuardStatus
             : executedTodayShares > 0
               ? 'PARTIAL_EXECUTED'
-              : buyEval.status;
+              : effectiveGuardStatus;
 
     return {
       action: leg.action,
@@ -706,10 +769,11 @@ async function buildS5IntradayMiddayCheckInner(
       nav_date: nav?.nav_date ?? null,
       nav_lag_trade_days: buyEval.nav_lag_trade_days,
       live_premium_pct: buyEval.live_premium_pct,
-      premium_blocked: buyEval.premium_blocked,
+      premium_blocked: effectivePremiumBlocked,
+      nav_block_reason: navBlockReason,
       funding_status: leg.funding_status,
       execution_window: leg.execution_window ?? null,
-      guard_status: buyEval.status,
+      guard_status: effectiveGuardStatus,
       verdict,
     };
   });
@@ -783,8 +847,11 @@ async function buildS5IntradayMiddayCheckInner(
   if (admissionBlocked) {
     warnings.push(`admission_shadow_only:${liveS5Policy.admissionReason}`);
   }
+  if (staleSettlementCleared) {
+    warnings.push('prior_settlement_cleared_at_open');
+  }
   if (brokerBlocked) {
-    for (const b of s5Report?.broker_blockers ?? []) warnings.push(`broker_blocked:${b.code}`);
+    for (const b of effectiveBrokerBlockers) warnings.push(`broker_blocked:${b.code}`);
   }
   if (cal.isOpen !== true) {
     warnings.push(`trade_cal_unconfirmed:${clock.date_ymd}`);
@@ -878,6 +945,7 @@ async function buildS5IntradayMiddayCheckInner(
       planned_legs: plannedQuoteCoverage,
     },
     planned_legs_check: plannedLegsCheck,
+    blocked_buys: s5Report?.blocked_buys ?? [],
     holdings_live: holdingsLive,
     summary_verdict: summaryVerdict,
     warnings,

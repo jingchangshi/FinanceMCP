@@ -20,6 +20,8 @@ export interface S5TransitionState {
   total_tranches: number;
   is_tranche_due: boolean;
   scheduled_date: string | null;
+  next_tranche_date: string | null;
+  is_tranche_overdue: boolean;
   dates: string[];
   proxy_map: Record<string, string>;
   legacy_schedule: Record<string, string[]>;
@@ -216,6 +218,8 @@ function rowToState(row: RawTransitionRow, asOf: string): S5TransitionState {
       total_tranches: K,
       is_tranche_due: false,
       scheduled_date: null,
+      next_tranche_date: null,
+      is_tranche_overdue: false,
       dates,
       proxy_map: proxyMap,
       legacy_schedule: legacySchedule,
@@ -236,6 +240,8 @@ function rowToState(row: RawTransitionRow, asOf: string): S5TransitionState {
       total_tranches: K,
       is_tranche_due: false,
       scheduled_date: null,
+      next_tranche_date: null,
+      is_tranche_overdue: false,
       dates,
       proxy_map: proxyMap,
       legacy_schedule: legacySchedule,
@@ -250,6 +256,8 @@ function rowToState(row: RawTransitionRow, asOf: string): S5TransitionState {
   const k = row.tranche_index;
   const scheduledDate = dates[k - 1] ?? null;
   const isTrancheDue = scheduledDate !== null && asOf >= scheduledDate;
+  const nextTrancheDate = k < K ? (dates[k] ?? null) : null;
+  const isTrancheOverdue = nextTrancheDate !== null && asOf >= nextTrancheDate;
 
   const thisTrancheSet = new Set<string>();
   if (k < K) {
@@ -275,6 +283,8 @@ function rowToState(row: RawTransitionRow, asOf: string): S5TransitionState {
     total_tranches: K,
     is_tranche_due: isTrancheDue,
     scheduled_date: scheduledDate,
+    next_tranche_date: nextTrancheDate,
+    is_tranche_overdue: isTrancheOverdue,
     dates,
     proxy_map: proxyMap,
     legacy_schedule: legacySchedule,

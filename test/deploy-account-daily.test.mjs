@@ -154,7 +154,7 @@ exit 99
   assert.equal(res1.status, 0, res1.stderr);
   const c1 = readFileSync(calls, 'utf8').trim().split('\n');
   assert.equal(c1.length, 2);
-  assert.match(c1[0], /portfolio-s5-shadow-observe --account real-main$/);
+  assert.match(c1[0], /portfolio-s5-shadow-observe --account real-main --allow-supersede$/);
   assert.match(c1[1], /portfolio-s5-report --account real-main --date 20261113 --format json --output \/private\/daily-briefs\/s5-20261113\.json/);
   assert.equal(c1.some(c => /investment-research-record|portfolio-daily-report|portfolio-journal-review/.test(c)), false);
   assert.match(res1.stdout, /^RC=0$/m);

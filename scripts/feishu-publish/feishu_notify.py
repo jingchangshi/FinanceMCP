@@ -212,7 +212,14 @@ def _build_s5_notification_markdown(
     lines.append(
         f"- **准入状态**：{admission_zh}（{'可执行' if can_exec else '仅作研究观察，不授权直接下单'}）"
     )
-    glide_line = s5_glide_tranche_line(payload.get("transition_glide"))
+    glide = payload.get("transition_glide") if isinstance(payload.get("transition_glide"), dict) else {}
+    glide_tranche_status = str(glide.get("tranche_status") or "")
+    action_mode = str(payload.get("action_mode") or cadence.get("action_mode") or "")
+    is_tranche_pending_advance = (
+        glide_tranche_status == "TRANCHE_EXECUTED_PENDING_ADVANCE"
+        or action_mode == "TRANCHE_EXECUTED_PENDING_ADVANCE"
+    )
+    glide_line = s5_glide_tranche_line(glide)
     if glide_line:
         glide_body = glide_line.split("：", 1)[1] if "：" in glide_line else glide_line
         lines.append(f"- **过渡期分批**：{glide_body}")
@@ -224,7 +231,7 @@ def _build_s5_notification_markdown(
     lines.append("")
     lines.append(f"**下一交易日（{next_date}）调仓指引**")
     if legs:
-        for leg in legs[:6]:
+        for leg in legs[:12]:
             action_zh = _S5_LEG_ACTION_ZH.get(str(leg.get("action") or ""), "调仓调整")
             side_zh = _SIDE_ZH.get(str(leg.get("side") or "").upper(), "操作")
             code = str(leg.get("ts_code") or "").strip()
@@ -240,8 +247,12 @@ def _build_s5_notification_markdown(
             lines.append(
                 f"- **{action_zh}（{side_zh}）**：{s5_asset_label(code)} {shares_txt} 份（{px_txt}{max_txt}，{funding_zh}{win_txt}）"
             )
+        if len(legs) > 12:
+            lines.append(f"- ……等共 {len(legs)} 笔委托（完整计划详见飞书文档）")
     elif rebalance_decision == "FAIL_CLOSED":
         lines.append("- 触发安全熔断闭锁，暂不出具调仓指令，请先核对上游行情与账本状态。")
+    elif is_tranche_pending_advance:
+        lines.append("- 本批过渡委托已执行完毕，等待推进至下一批次。")
     elif blocked_buys or skipped_legs:
         lines.append("- 本期进入调仓窗口，但候选委托因溢价拦截、锁仓或最小交易金额限制暂不执行。")
     else:

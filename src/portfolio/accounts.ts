@@ -203,8 +203,8 @@ export function resolveAccountState(
     source: 'ledger_reconstruction',
     warnings: [...new Set([...resolved.snapshot.warnings, 'event_derived_quantities_and_cash',
       ...(positions.some(p => !prices.has(p.ts_code)) ? ['new_position_price_cost_fallback'] : [])])],
-    totals: { ...resolved.snapshot.totals, cash_cents: replay.cash.balance_cents, securities_mv_cents: securities,
-      total_assets_cents: securities + replay.cash.balance_cents + resolved.snapshot.totals.wealth_cents,
+    totals: { ...resolved.snapshot.totals, cash_cents: replay.cash.balance_cents, wealth_cents: replay.cash.wealth_cents, securities_mv_cents: securities,
+      total_assets_cents: securities + replay.cash.balance_cents + replay.cash.wealth_cents,
       unrealized_pnl_cents: securities - replay.totals.securities_cost_cents },
   };
   return { ...resolved, snapshot, reconstruction: replay.reconstruction, cash: replay.cash };

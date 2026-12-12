@@ -738,10 +738,13 @@ export async function syncEtf(db: DatabaseSync, start: string, end: string, opts
 export const ETF_CANDIDATE_CODES: readonly string[] = ETF_CANDIDATE_DECLARATIONS.map(d => d.ts_code);
 
 /**
- * 日频流水线需要的全部代码：五只真实持仓在前（优先保障），其后是已声明的候选池。
+ * 日频流水线需要的全部代码：五只真实持仓在前（优先保障），其后是已声明的候选池与 S5 全量 ETF。
  * 去重后持仓仍然排在第一位，逐代码兜底时先补持仓。
  */
 export const ETF_PIPELINE_CODES: readonly string[] = [...new Set([...ETF_UNIVERSE, ...ETF_CANDIDATE_CODES, ...S5_DOM_HRP_ALL_CODES])];
+
+/** Stage-1 日频逐只兜底与复权错误校验全集：5 只传统持仓 + 15 只 S5 ETF（去重）。 */
+export const ETF_DAILY_FALLBACK_CODES: readonly string[] = [...new Set([...ETF_UNIVERSE, ...S5_DOM_HRP_ALL_CODES])];
 
 /** 候选池日线回看窗口（自然日）：60 根评分窗口 + 流动性 20 根，留足节假日余量。 */
 export const ETF_CANDIDATE_HISTORY_DAYS = 120;
@@ -902,6 +905,8 @@ export interface EtfDailySyncSummary {
   holdings: Record<string, FundHoldingFetch[]>;
   /** 每个交易日的持仓覆盖，明确列出 READY / 上游无行情 / 缺失。 */
   coverage: Record<string, FundHoldingCoverage>;
+  /** 每个交易日的 S5 全量 15 只 ETF 覆盖（独立于传统 5 只持仓 `coverage`）。 */
+  s5_coverage?: Record<string, FundHoldingCoverage>;
   fund_basic: { refreshed: boolean; rows: number; error?: string; permission_denied?: boolean };
   fund_adj: Record<string, number>;
   fund_share: Record<string, number>;
@@ -932,6 +937,7 @@ export async function syncEtfForDaily(
     fund_daily: {},
     holdings: {},
     coverage: {},
+    s5_coverage: {},
     fund_basic: { refreshed: false, rows: 0 },
     fund_adj: {},
     fund_share: {},
@@ -975,17 +981,27 @@ export async function syncEtfForDaily(
     }
   }
 
-  // 3) 逐只兜底：持仓必须先得到可校验的 bar（候选池不阻塞持仓）。
+  // 3) 逐只兜底：传统 5 只持仓与 S5 全量 15 只 ETF（去重）必须先得到可校验的 bar。
+  // `coverage` 保留传统 5 只持仓口径以兼容既有 V3 断言，`s5_coverage` 独立报告全量 S5 覆盖。
+  const holdingCodeSet = new Set<string>(ETF_UNIVERSE);
   for (const date of dates) {
     try {
-      const fetches = await syncFundDailyCodes(db, date, ETF_UNIVERSE);
-      summary.holdings[date] = fetches;
+      const fetches = await syncFundDailyCodes(db, date, ETF_DAILY_FALLBACK_CODES);
+      summary.holdings[date] = fetches.filter(f => holdingCodeSet.has(f.ts_code));
       const coverage = fundHoldingCoverage(db, date, fetches, ETF_UNIVERSE);
       summary.coverage[date] = coverage;
-      for (const err of coverage.errors) errors.push(`fund_daily ${err.ts_code} ${date}: ${err.error}`);
+      const s5Coverage = fundHoldingCoverage(db, date, fetches, S5_DOM_HRP_ALL_CODES);
+      summary.s5_coverage![date] = s5Coverage;
+      const seenErrCodes = new Set<string>();
+      for (const err of [...coverage.errors, ...s5Coverage.errors]) {
+        if (seenErrCodes.has(err.ts_code)) continue;
+        seenErrCodes.add(err.ts_code);
+        errors.push(`fund_daily ${err.ts_code} ${date}: ${err.error}`);
+      }
     } catch (e: any) {
       summary.holdings[date] = [];
       summary.coverage[date] = fundHoldingCoverage(db, date, [], ETF_UNIVERSE);
+      summary.s5_coverage![date] = fundHoldingCoverage(db, date, [], S5_DOM_HRP_ALL_CODES);
       errors.push(`fund_daily per-code ${date}: ${String(e?.message ?? e)}`);
     }
   }
@@ -1038,8 +1054,9 @@ export async function syncEtfForDaily(
   } catch (e: any) {
     errors.push(`fund_nav: ${String(e?.message ?? e)}`);
   }
+  const requiredAdjCodes = new Set<string>(ETF_DAILY_FALLBACK_CODES);
   for (const [code, n] of Object.entries(summary.fund_adj)) {
-    if (!n && (ETF_UNIVERSE as readonly string[]).includes(code)) errors.push(`fund_adj ${code}: 无数据或请求失败`);
+    if (!n && requiredAdjCodes.has(code)) errors.push(`fund_adj ${code}: 无数据或请求失败`);
   }
 
   summary.seconds = Math.round((Date.now() - t0) / 1000);
@@ -1697,8 +1714,9 @@ export interface S5BackfillSummary {
 }
 
 /**
- * Backfill `fund_daily`, causal `fund_adj`, and `fund_nav` for the S5 domestic
- * 8+2 ETF universe (defaulting to ~400 calendar days before `endDate`).
+ * Backfill `fund_daily`, continuous re-chained causal `fund_adj`, and `fund_nav` for all 15
+ * S5 domestic ETFs (`S5_DOM_HRP_ALL_CODES`: 8 risk + 2 defensive + 3 execution substitutes +
+ * 2 transition factor proxies, defaulting to ~400 calendar days before `endDate`).
  */
 export async function backfillS5EtfHistory(
   db: DatabaseSync,

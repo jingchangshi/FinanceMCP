@@ -148,26 +148,35 @@ else
 fi
 
 echo "== 4/8. install systemd user drop-in =="
-DROPIN_DIR="$SYSTEMD_USER_DIR/finance-ashare-daily.service.d"
-DROPIN_FILE="$DROPIN_DIR/s5-primary.conf"
+DROPIN_DIRS=("$SYSTEMD_USER_DIR/finance-ashare-daily.service.d")
+if [ -f "$SYSTEMD_USER_DIR/finance-ashare-account-daily.service" ]; then
+  DROPIN_DIRS+=("$SYSTEMD_USER_DIR/finance-ashare-account-daily.service.d")
+fi
 if [ "$DRY_RUN" -eq 1 ]; then
-  echo "[DRY-RUN] would write $DROPIN_FILE with:"
-  echo "  [Service]"
-  echo "  Environment=\"ASHARE_PRIMARY_STRATEGY=s5\""
+  for DROPIN_DIR in "${DROPIN_DIRS[@]}"; do
+    DROPIN_FILE="$DROPIN_DIR/s5-primary.conf"
+    echo "[DRY-RUN] would write $DROPIN_FILE with:"
+    echo "  [Service]"
+    echo "  Environment=\"ASHARE_PRIMARY_STRATEGY=s5\""
+  done
   echo "[DRY-RUN] would run: systemctl --user daemon-reload"
 else
-  mkdir -p "$DROPIN_DIR"
-  TMP_DROPIN="$DROPIN_FILE.tmp.$$"
-  trap 'rm -f "$TMP_DROPIN"' EXIT
-  cat <<'EOF' > "$TMP_DROPIN"
+  for DROPIN_DIR in "${DROPIN_DIRS[@]}"; do
+    DROPIN_FILE="$DROPIN_DIR/s5-primary.conf"
+    mkdir -p "$DROPIN_DIR"
+    TMP_DROPIN="$DROPIN_FILE.tmp.$$"
+    trap 'rm -f "$TMP_DROPIN"' EXIT
+    cat <<'EOF' > "$TMP_DROPIN"
 [Service]
 Environment="ASHARE_PRIMARY_STRATEGY=s5"
 EOF
-  chmod 644 "$TMP_DROPIN"
-  mv -f "$TMP_DROPIN" "$DROPIN_FILE"
-  trap - EXIT
+    chmod 644 "$TMP_DROPIN"
+    mv -f "$TMP_DROPIN" "$DROPIN_FILE"
+    trap - EXIT
+    echo "installed $DROPIN_FILE"
+  done
   systemctl --user daemon-reload
-  echo "installed $DROPIN_FILE and reloaded systemd user daemon"
+  echo "reloaded systemd user daemon"
 fi
 
 echo "== 5/8. calendar sync & S5 ETF backfill =="

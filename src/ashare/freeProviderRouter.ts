@@ -1,5 +1,14 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { ETF_CANDIDATE_DECLARATIONS, ETF_UNIVERSE } from './etfDeclarations.js';
+import { ETF_CANDIDATE_DECLARATIONS, ETF_UNIVERSE, S5_DOM_HRP_ALL_CODES } from './etfDeclarations.js';
+
+/** Stage-1 免费行情 ETF 兜底与历史追赶全集：5 只传统持仓 + 声明式候选池 + 15 只 S5 ETF（去重）。 */
+export const FREE_FUND_FALLBACK_CODES: readonly string[] = [
+  ...new Set([
+    ...ETF_UNIVERSE,
+    ...ETF_CANDIDATE_DECLARATIONS.map(d => d.ts_code),
+    ...S5_DOM_HRP_ALL_CODES,
+  ]),
+];
 import {
   fetchEastmoneyCrossSection,
   fetchEastmoneyFinancials,
@@ -967,7 +976,7 @@ async function resolveFundBasic(db: DatabaseSync | null, tsCode?: string): Promi
     const { code, suffix } = parseTsCode(decl.ts_code);
     if (suffix === 'SH' || suffix === 'SZ') upsertFundMeta(code, suffix, outMap.get(decl.ts_code)?.name || decl.name_hint);
   }
-  for (const held of ETF_UNIVERSE) {
+  for (const held of [...new Set([...ETF_UNIVERSE, ...S5_DOM_HRP_ALL_CODES])]) {
     const { code, suffix } = parseTsCode(held);
     if (suffix === 'SH' || suffix === 'SZ') upsertFundMeta(code, suffix, outMap.get(held)?.name || held);
   }
@@ -986,8 +995,7 @@ async function getFundDaySnapshot(db: DatabaseSync | null, tradeDate: string): P
   const basics = await resolveFundBasic(db);
   const fundCodes = [...new Set([
     ...basics.map(r => r.ts_code as string).filter(c => c.endsWith('.SH') || c.endsWith('.SZ')),
-    ...ETF_UNIVERSE,
-    ...ETF_CANDIDATE_DECLARATIONS.map(d => d.ts_code),
+    ...FREE_FUND_FALLBACK_CODES,
   ])];
 
   let tencentMap = new Map<string, TencentQuoteRow>();
@@ -1019,10 +1027,7 @@ async function getFundDaySnapshot(db: DatabaseSync | null, tradeDate: string): P
         return snap;
       }
     }
-    const targetCodes = [...new Set([
-      ...ETF_UNIVERSE,
-      ...ETF_CANDIDATE_DECLARATIONS.map(d => d.ts_code),
-    ])];
+    const targetCodes = [...FREE_FUND_FALLBACK_CODES];
     const barRows = await runPool(targetCodes, 8, async tsCode => {
       const bars = await fetchBarsSingle(tsCode, tradeDate, tradeDate, false);
       const b = bars.find(x => x.trade_date === tradeDate);
@@ -1108,53 +1113,122 @@ async function getFundDaySnapshot(db: DatabaseSync | null, tradeDate: string): P
   return snap;
 }
 
-async function resolveFundAdj(
+function rawAdjStep(
+  prevClose: number | undefined,
+  preClose: number | null | undefined,
+  minDiffRatio = 0.001,
+): number {
+  if (prevClose && prevClose > 0 && preClose && preClose > 0) {
+    const rel = Math.abs(prevClose - preClose) / prevClose;
+    const ratio = prevClose / preClose;
+    if (rel >= minDiffRatio && ratio > 0.05 && ratio < 20) {
+      return ratio;
+    }
+  }
+  return 1;
+}
+
+export async function resolveFundAdj(
   db: DatabaseSync | null,
   tsCode: string,
   startDate: string,
   endDate: string,
 ): Promise<Record<string, any>[]> {
-  const existingRows = hasTable(db, 'fund_adj')
-    ? (db!.prepare('SELECT ts_code, trade_date, adj_factor FROM fund_adj WHERE ts_code = ? AND trade_date BETWEEN ? AND ? ORDER BY trade_date')
-      .all(tsCode, startDate, endDate) as Array<{ ts_code: string; trade_date: string; adj_factor: number }>)
+  const allExistingRows = hasTable(db, 'fund_adj')
+    ? (db!.prepare('SELECT trade_date, adj_factor FROM fund_adj WHERE ts_code = ? AND adj_factor > 0 ORDER BY trade_date')
+      .all(tsCode) as Array<{ trade_date: string; adj_factor: number }>)
     : [];
-  const byDate = new Map(existingRows.map(r => [r.trade_date, r.adj_factor]));
-
-  const prevFactorRow = hasTable(db, 'fund_adj')
-    ? (db!.prepare('SELECT adj_factor FROM fund_adj WHERE ts_code = ? AND trade_date < ? AND adj_factor > 0 ORDER BY trade_date DESC LIMIT 1')
-      .get(tsCode, startDate) as { adj_factor?: number } | undefined)
-    : undefined;
-  let prevFactor = prevFactorRow?.adj_factor && prevFactorRow.adj_factor > 0 ? prevFactorRow.adj_factor : 1;
+  const existingByDate = new Map(allExistingRows.map(r => [r.trade_date, r.adj_factor]));
 
   const dailyBars = hasTable(db, 'fund_daily')
-    ? (db!.prepare('SELECT trade_date, close, pre_close FROM fund_daily WHERE ts_code = ? AND trade_date <= ? ORDER BY trade_date')
-      .all(tsCode, endDate) as Array<{ trade_date: string; close: number; pre_close: number | null }>)
+    ? (db!.prepare('SELECT trade_date, close, pre_close FROM fund_daily WHERE ts_code = ? ORDER BY trade_date')
+      .all(tsCode) as Array<{ trade_date: string; close: number; pre_close: number | null }>)
     : [];
 
+  // 1) Compute one continuous full-precision forward raw adjustment chain across ALL sorted
+  // fund_daily bars using the 0.1% ex-dividend/split floor (prevClose / preClose).
+  const rawFactors: number[] = new Array(dailyBars.length);
   let prevClose: number | undefined;
-  const out: Record<string, any>[] = [];
-  for (const bar of dailyBars) {
-    if (bar.trade_date < startDate) {
-      if (bar.close > 0) prevClose = bar.close;
-      const stored = hasTable(db, 'fund_adj')
-        ? (db!.prepare('SELECT adj_factor FROM fund_adj WHERE ts_code = ? AND trade_date = ?').get(tsCode, bar.trade_date) as any)?.adj_factor
-        : null;
-      if (stored && stored > 0) prevFactor = stored;
-      continue;
+  let runningRaw = 1;
+  for (let i = 0; i < dailyBars.length; i++) {
+    const bar = dailyBars[i];
+    if (i > 0) {
+      runningRaw *= rawAdjStep(prevClose, bar.pre_close, 0.001);
     }
-    const existing = byDate.get(bar.trade_date);
-    // 与股票一致使用 0.1% 门槛：ETF 分红多为 0.3%~1.5%，2% 的高门槛会把真实分红
-    // 全部漏掉，fund_adj 在除息日不跳变。
-    const factor = existing && existing > 0
-      ? existing
-      : chainAdjFactor(prevFactor, prevClose, bar.pre_close, 0.001);
-    prevFactor = factor;
+    rawFactors[i] = runningRaw;
     if (bar.close > 0) prevClose = bar.close;
+  }
+
+  // 2) Detect any internal stitch/scale discontinuity in existing fund_adj vs rawFactors,
+  // and locate the latest existing anchor (preferring trade_date <= endDate so future rows
+  // never perturb past queries; falling back to the latest post-endDate existing bar when
+  // backfilling a prefix strictly before existing data).
+  let hasExistingDiscontinuity = false;
+  let prevExistingIdx = -1;
+  let anchorIdx = -1;
+  let postEndAnchorIdx = -1;
+  for (let i = 0; i < dailyBars.length; i++) {
+    const d = dailyBars[i].trade_date;
+    const existing = existingByDate.get(d);
+    if (existing && existing > 0) {
+      if (d <= endDate) anchorIdx = i;
+      else postEndAnchorIdx = i;
+      if (prevExistingIdx >= 0) {
+        const prevExisting = existingByDate.get(dailyBars[prevExistingIdx].trade_date)!;
+        const existingRatio = existing / prevExisting;
+        const rawRatio = rawFactors[i] / rawFactors[prevExistingIdx];
+        if (rawRatio > 0 && Math.abs(existingRatio / rawRatio - 1) > 1e-4) {
+          hasExistingDiscontinuity = true;
+        }
+      }
+      prevExistingIdx = i;
+    }
+  }
+
+  let scale = 1;
+  const chosenAnchorIdx = anchorIdx >= 0 ? anchorIdx : postEndAnchorIdx;
+  if (chosenAnchorIdx >= 0) {
+    const anchorExisting = existingByDate.get(dailyBars[chosenAnchorIdx].trade_date)!;
+    scale = anchorExisting / rawFactors[chosenAnchorIdx];
+  } else if (allExistingRows.length > 0) {
+    let fallbackAnchor = allExistingRows[allExistingRows.length - 1].adj_factor;
+    for (let i = allExistingRows.length - 1; i >= 0; i--) {
+      if (allExistingRows[i].trade_date <= endDate) {
+        fallbackAnchor = allExistingRows[i].adj_factor;
+        break;
+      }
+    }
+    scale = fallbackAnchor;
+  }
+
+  // 3) Emit continuous adjusted factors for [startDate, endDate]. When existing rows have any
+  // internal discontinuity (e.g. a prior prefix-backfill stitch jump), re-emit the entire
+  // continuous curve anchored at the latest existing factor so re-running heals all rows.
+  const out: Record<string, any>[] = [];
+  for (let i = 0; i < dailyBars.length; i++) {
+    const bar = dailyBars[i];
+    if (bar.trade_date < startDate || bar.trade_date > endDate) continue;
+    const existing = existingByDate.get(bar.trade_date);
+    let factor: number;
+    if (existing && existing > 0 && !hasExistingDiscontinuity) {
+      factor = existing;
+    } else {
+      const scaled = rawFactors[i] * scale;
+      const rounded = roundTo(scaled, 4);
+      factor = rounded > 0 ? rounded : scaled;
+    }
     out.push({ ts_code: tsCode, trade_date: bar.trade_date, adj_factor: factor });
   }
 
   if (out.length === 0) {
-    out.push({ ts_code: tsCode, trade_date: endDate, adj_factor: prevFactor });
+    let fallbackFactor = 1;
+    for (let i = allExistingRows.length - 1; i >= 0; i--) {
+      if (allExistingRows[i].trade_date <= endDate) {
+        fallbackFactor = allExistingRows[i].adj_factor;
+        break;
+      }
+    }
+    out.push({ ts_code: tsCode, trade_date: endDate, adj_factor: fallbackFactor });
   }
   return out;
 }
@@ -1218,10 +1292,7 @@ async function resolveFundNav(
   const navDate = String(params.nav_date ?? shanghaiTodayYmd());
   let navCache = isFresh(cachedNavByCode) ? cachedNavByCode : null;
   if (!navCache) {
-    const pipelineSet = new Set<string>([
-      ...ETF_UNIVERSE,
-      ...ETF_CANDIDATE_DECLARATIONS.map(d => d.ts_code),
-    ]);
+    const pipelineSet = new Set<string>(FREE_FUND_FALLBACK_CODES);
     if (hasTable(db, 'fund_daily')) {
       const active = db!.prepare(
         `SELECT ts_code FROM fund_daily WHERE trade_date = (SELECT MAX(trade_date) FROM fund_daily) ORDER BY amount DESC LIMIT 80`,

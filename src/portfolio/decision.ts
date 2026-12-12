@@ -425,6 +425,7 @@ export type DecisionReasonCode =
   | 'account_snapshot_mismatch'
   | 'account_snapshot_stale'
   | 'account_settlement_pending'
+  | 'pending_settlement_settles_by_next_open'
   | 'account_reconstruction_unavailable'
   | 'account_completeness_undeclared'
   | 'account_reconciliation_mismatch'
@@ -898,12 +899,21 @@ export interface AccountSnapshotLike {
   totals: { cash_cents: number; securities_mv_cents: number };
 }
 
+export interface EvaluateAccountStatusOptions {
+  calendar?: SettlementCalendar;
+  generatedAt?: string | Date | null;
+  /** 允许账本中存在发生日期在 (asOf, allowEventsThrough] 内的事件（例如盘中监控时已录入当日成交），不视为未来事件阻塞历史重建。 */
+  allowEventsThrough?: string;
+  /** 若所有未交收资金均在 allowPendingSettlementThrough（含）前交收且金额与 unsettled_cents 一致，则降为信息警告而非硬阻塞。 */
+  allowPendingSettlementThrough?: string;
+}
+
 export function evaluateAccountStatus(
   portfolioDb: DatabaseSync | null | undefined,
   snapshot: AccountSnapshotLike,
   accountId: string,
   asOf: string,
-  options: { calendar?: SettlementCalendar; generatedAt?: string | Date | null } = {},
+  options: EvaluateAccountStatusOptions = {},
 ): AccountStatusEvaluation {
   const reasons: Reason[] = [];
   const warnings: Reason[] = [];
@@ -1019,22 +1029,47 @@ export function evaluateAccountStatus(
             reconstructionAsOf = asOf;
           }
           // (d) 晚于决策日的事件：该日的重建结果会被未来事件污染。
+          // 当调用方显式给出 allowEventsThrough（如盘中检查时允许当日 T 的已知成交），
+          // 仅把 occurred_on > allowEventsThrough 的事件视为未来事件阻塞。
+          const futureCutoff = options.allowEventsThrough
+            && /^\d{8}$/.test(options.allowEventsThrough)
+            && options.allowEventsThrough >= asOf
+            ? options.allowEventsThrough
+            : asOf;
           const future = portfolioDb.prepare(
             'SELECT COUNT(*) AS n FROM account_event WHERE account_id = ? AND occurred_on > ?',
-          ).get(accountId, asOf) as any;
+          ).get(accountId, futureCutoff) as any;
           futureEvents = (future?.n ?? 0) > 0;
           if (futureEvents) {
             reasons.push({
               code: 'account_reconstruction_unavailable',
-              detail: `账本中存在晚于决策日 ${asOf} 的事件（${future.n} 条），该日状态无法由账本唯一确定`,
+              detail: `账本中存在晚于决策日 ${futureCutoff} 的事件（${future.n} 条），该日状态无法由账本唯一确定`,
             });
           }
           // (e) 决策日未交收卖出：现金口径有歧义。
+          // 若调用方显式给出 allowPendingSettlementThrough（如下一开市日），且所有未交收项均在
+          // 该日期（含）前完成交收且合计与 unsettled_cents 一致，则降为信息警告而不硬阻塞。
           if (pendingSettlement !== 0 || replay.pending_settlement.length > 0) {
-            reasons.push({
-              code: 'account_settlement_pending',
-              detail: `账户 ${accountId} 在 ${asOf} 仍有未交收卖出 ${(pendingSettlement / 100).toFixed(2)} 元，可用现金口径有歧义`,
-            });
+            const allowThrough = options.allowPendingSettlementThrough
+              && /^\d{8}$/.test(options.allowPendingSettlementThrough)
+              ? options.allowPendingSettlementThrough
+              : null;
+            const pendingSum = replay.pending_settlement.reduce((sum, item) => sum + item.cents, 0);
+            const settlesByCutoff = allowThrough !== null
+              && replay.pending_settlement.length > 0
+              && pendingSettlement === pendingSum
+              && replay.pending_settlement.every(item => /^\d{8}$/.test(item.settles_on) && item.settles_on <= allowThrough);
+            if (settlesByCutoff) {
+              warnings.push({
+                code: 'pending_settlement_settles_by_next_open',
+                detail: `账户 ${accountId} 在 ${asOf} 有未交收资金 ${(pendingSettlement / 100).toFixed(2)} 元，将于 ${allowThrough}（含）前完成交收`,
+              });
+            } else {
+              reasons.push({
+                code: 'account_settlement_pending',
+                detail: `账户 ${accountId} 在 ${asOf} 仍有未交收卖出 ${(pendingSettlement / 100).toFixed(2)} 元，可用现金口径有歧义`,
+              });
+            }
           }
           // (f) 完整性声明不再在这里硬阻塞：缺失/滞后由 effectiveDeclarationDisposition
           //     统一处置——可执行依据成立时降为警告，否则由 disposition 的阻塞原因补入。

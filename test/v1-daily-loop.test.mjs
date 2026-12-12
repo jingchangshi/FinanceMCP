@@ -24,7 +24,7 @@ process.env.ASHARE_TDX_HOSTS = '127.0.0.1:1';
 
 const { openAshareDb, upsertRows } = await import('../build/ashare/db.js');
 const etf = await import('../build/ashare/etf.js');
-const { syncEtfForDaily, syncFundDailyCodes, fundHoldingCoverage, fundBasicRefreshDue, ETF_UNIVERSE, etfQuotes } = etf;
+const { syncEtfForDaily, syncFundDailyCodes, fundHoldingCoverage, fundBasicRefreshDue, ETF_UNIVERSE, ETF_DAILY_FALLBACK_CODES, etfQuotes } = etf;
 const { clearFreeProviderCache } = await import('../build/ashare/freeProviderRouter.js');
 const { openPortfolioDb } = await import('../build/portfolio/db.js');
 const account = await import('../build/portfolio/account.js');
@@ -171,9 +171,9 @@ test('B-2 全市场回答漏掉持仓代码 → 逐只兜底补齐，且不删�
       assert.ok(calls.some(call => call.api === 'fund_daily' && call.params.ts_code === code && call.params.trade_date === TARGET),
         `${code} 必须发起逐只请求`);
     }
-    // 全市场当日行数没有被逐只写入破坏（持仓代码是额外补上的 5 行）。
-    const synthetic = db.prepare(`SELECT COUNT(*) n FROM fund_daily WHERE trade_date = ? AND ts_code NOT IN (${ETF_UNIVERSE.map(() => '?').join(',')})`)
-      .get(TARGET, ...ETF_UNIVERSE).n;
+    // 全市场当日行数没有被逐只写入破坏（兜底代码是额外补上的）。
+    const synthetic = db.prepare(`SELECT COUNT(*) n FROM fund_daily WHERE trade_date = ? AND ts_code NOT IN (${ETF_DAILY_FALLBACK_CODES.map(() => '?').join(',')})`)
+      .get(TARGET, ...ETF_DAILY_FALLBACK_CODES).n;
     const holdings = db.prepare(`SELECT COUNT(*) n FROM fund_daily WHERE trade_date = ? AND ts_code IN (${ETF_UNIVERSE.map(() => '?').join(',')})`)
       .get(TARGET, ...ETF_UNIVERSE).n;
     assert.equal(synthetic, 2100, '逐只兜底不得删除或重复其他代码');
@@ -230,8 +230,8 @@ test('B-5 ETF 同步失败不破坏已有快照，也不会抛到股票日报之
   const db = seedMarket('b5.sqlite');
   try {
     await promptDailyThenFail(db);
-    const rows = db.prepare(`SELECT COUNT(*) n FROM fund_daily WHERE trade_date = ? AND ts_code NOT IN (${ETF_UNIVERSE.map(() => '?').join(',')})`)
-      .get(PREV, ...ETF_UNIVERSE).n;
+    const rows = db.prepare(`SELECT COUNT(*) n FROM fund_daily WHERE trade_date = ? AND ts_code NOT IN (${ETF_DAILY_FALLBACK_CODES.map(() => '?').join(',')})`)
+      .get(PREV, ...ETF_DAILY_FALLBACK_CODES).n;
     assert.equal(rows, 2100, '失败的上游请求不得删除上一份已确认快照');
   } finally {
     globalThis.fetch = originalFetch;

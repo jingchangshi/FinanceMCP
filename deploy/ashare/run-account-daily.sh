@@ -29,12 +29,12 @@ if [ "${ASHARE_PRIMARY_STRATEGY:-v3}" = "s5" ]; then
   set +e
   if [ -n "${ASHARE_EXPECTED_TRADE_DATE:-}" ]; then
     docker exec "$CONTAINER" timeout -s KILL 300 node build/cli/ashareCli.js portfolio-s5-shadow-observe \
-      --account "${ASHARE_ACCOUNT_ID:-real-main}" --date "$ASHARE_EXPECTED_TRADE_DATE" \
+      --account "${ASHARE_ACCOUNT_ID:-real-main}" --date "$ASHARE_EXPECTED_TRADE_DATE" --allow-supersede \
       >"$OBS_OUT" 2>"$OBS_ERR"
     obs_rc=$?
   else
     docker exec "$CONTAINER" timeout -s KILL 300 node build/cli/ashareCli.js portfolio-s5-shadow-observe \
-      --account "${ASHARE_ACCOUNT_ID:-real-main}" \
+      --account "${ASHARE_ACCOUNT_ID:-real-main}" --allow-supersede \
       >"$OBS_OUT" 2>"$OBS_ERR"
     obs_rc=$?
   fi
@@ -134,7 +134,7 @@ if [ "$record_code" -eq 0 ]; then
   if [ "${ASHARE_S5_SHADOW_ENABLED:-0}" = "1" ] && [ -n "$brief_date" ]; then
     s5_obs_code=0
     docker exec "$CONTAINER" timeout -s KILL 300 node build/cli/ashareCli.js portfolio-s5-shadow-observe \
-      --account "${ASHARE_ACCOUNT_ID:-real-main}" --date "$brief_date" \
+      --account "${ASHARE_ACCOUNT_ID:-real-main}" --date "$brief_date" --allow-supersede \
       >"$LOG_DIR/s5-shadow-observe-$STAMP.json" 2>"$LOG_DIR/s5-shadow-observe-$STAMP.log" || s5_obs_code=$?
     if [ "$s5_obs_code" -eq 0 ]; then
       printf 'finance-ashare s5 shadow observe ok (date %s, private log: %s)\n' "$brief_date" "$LOG_DIR/s5-shadow-observe-$STAMP.json"

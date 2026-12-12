@@ -35,6 +35,7 @@ import { readSnapshot, round, valueCents } from './account.js';
 
 export const LEDGER_EVENT_TYPES = [
   'TRADE_BUY', 'TRADE_SELL', 'CASH_DEPOSIT', 'CASH_WITHDRAW', 'DIVIDEND', 'FEE', 'SPLIT', 'REVERSE',
+  'WEALTH_REDEEM', 'WEALTH_SUBSCRIBE',
 ] as const;
 
 export type LedgerEventType = (typeof LEDGER_EVENT_TYPES)[number];
@@ -188,6 +189,11 @@ export interface ReplayResult {
      * 继续买入（模型假设）；实际券商规则可能不同。
      */
     buying_power_cents: number;
+    /**
+     * 动态理财/天天宝余额（整数分）：以基线快照 `totals.wealth_cents`（缺省 0）为起点，
+     * 随 `WEALTH_SUBSCRIBE`（增加）与 `WEALTH_REDEEM`（减少）确定性重放得出。
+     */
+    wealth_cents: number;
   };
   totals: {
     securities_cost_cents: number;
@@ -597,6 +603,22 @@ export function normalizeEvent(input: LedgerEventInput, options: NormalizeOption
       cashDelta = intOrNull(input.cash_delta_cents ?? 0, 'cash_delta_cents')!;
       if (cashDelta >= 0) throw new Error('CASH_WITHDRAW 的 cash_delta_cents 必须为负数');
       if (fee !== 0 || tax !== 0) throw new Error('CASH_WITHDRAW 不接受 fee_cents/tax_cents');
+      break;
+    }
+    case 'WEALTH_REDEEM': {
+      forbid([[tsCode, 'ts_code'], [quantity, 'quantity'], [priceMilli, 'price_milli'], [gross, 'gross_cents'], [ratioNum, 'ratio_num'], [ratioDen, 'ratio_den']]);
+      cashDelta = intOrNull(input.cash_delta_cents ?? 0, 'cash_delta_cents')!;
+      if (cashDelta <= 0) throw new Error('WEALTH_REDEEM 的 cash_delta_cents 必须为正数');
+      if (fee !== 0 || tax !== 0) throw new Error('WEALTH_REDEEM 不接受 fee_cents/tax_cents');
+      if (settledOn && settledOn < occurredOn) throw new Error('settled_on 不能早于 occurred_on');
+      break;
+    }
+    case 'WEALTH_SUBSCRIBE': {
+      forbid([[tsCode, 'ts_code'], [quantity, 'quantity'], [priceMilli, 'price_milli'], [gross, 'gross_cents'], [ratioNum, 'ratio_num'], [ratioDen, 'ratio_den']]);
+      cashDelta = intOrNull(input.cash_delta_cents ?? 0, 'cash_delta_cents')!;
+      if (cashDelta >= 0) throw new Error('WEALTH_SUBSCRIBE 的 cash_delta_cents 必须为负数');
+      if (fee !== 0 || tax !== 0) throw new Error('WEALTH_SUBSCRIBE 不接受 fee_cents/tax_cents');
+      if (settledOn && settledOn !== occurredOn) throw new Error('WEALTH_SUBSCRIBE 的 settled_on 只能是 occurred_on（现金当日划出）');
       break;
     }
     case 'DIVIDEND': {
@@ -1137,6 +1159,8 @@ interface AppliedEffect {
   realized_cents_delta: number;
   /** 本事件直接改动的可取现金（买为负、卖为已交收时为正）。 */
   settled_cash_delta: number;
+  /** 本事件改动的理财/天天宝余额（申购为正、赎回为负）。 */
+  wealth_delta: number;
   /** 卖出资金进入未交收池时，对应 settlement 记录的事件 id。 */
   settlement_id: string | null;
   /** 拆分：原方向比例；撤销时取倒数。 */
@@ -1165,19 +1189,22 @@ interface RunnerOptions {
 class LedgerRunner {
   private positions = new Map<string, Pos>();
   private settled = 0;
+  private wealth = 0;
   private settlements = new Map<string, CashSettlement>();
   private effects = new Map<string, AppliedEffect>();
   private flowByDate = new Map<string, number>();
+  private wealthFlowByDate = new Map<string, number>();
   private totals = { realized_pnl_cents: 0, dividends_cents: 0, fees_cents: 0, taxes_cents: 0, external_flow_cents: 0 };
   private violations: LedgerViolation[] = [];
   private minCash = Number.POSITIVE_INFINITY;
   private cashFlagged = new Set<string>();
+  private wealthFlagged = new Set<string>();
   eventsApplied = 0;
   lastEventDate: string | null = null;
 
   constructor(private readonly baseline: BaselineRow, private readonly options: RunnerOptions = { asOf: null }) {}
 
-  seed(positions: { ts_code: string; quantity: number; ref_cost_milli: number }[]): void {
+  seed(positions: { ts_code: string; quantity: number; ref_cost_milli: number }[], baselineWealthCents = 0): void {
     for (const p of positions) {
       if (p.quantity === 0) continue;
       this.positions.set(p.ts_code, {
@@ -1187,9 +1214,13 @@ class LedgerRunner {
       });
     }
     this.settled = this.baseline.cash_cents;
+    this.wealth = baselineWealthCents;
     this.minCash = this.settled;
     if (this.settled < 0) {
       this.violation('cash_negative', `基线现金 ${this.settled} 分 < 0`, this.baseline.as_of, null);
+    }
+    if (this.wealth < 0) {
+      this.violation('wealth_negative', `基线理财 ${this.wealth} 分 < 0`, this.baseline.as_of, null);
     }
   }
 
@@ -1286,6 +1317,10 @@ class LedgerRunner {
       this.cashFlagged.add(row.event_id);
       this.violation('cash_negative', `现金余额 ${balance} 分 < 0`, row.occurred_on, row.event_id);
     }
+    if (this.wealth < 0 && !this.wealthFlagged.has(row.event_id)) {
+      this.wealthFlagged.add(row.event_id);
+      this.violation('wealth_negative', `理财余额 ${this.wealth} 分 < 0`, row.occurred_on, row.event_id);
+    }
     for (const [code, p] of this.positions) {
       if (p.quantity < 0) {
         this.violation('quantity_negative', `${code} 数量 ${p.quantity} < 0`, row.occurred_on, row.event_id);
@@ -1316,7 +1351,7 @@ class LedgerRunner {
         this.totals.taxes_cents += row.tax_cents;
         this.effects.set(row.event_id, {
           ts_code: code, qty_delta: q, cost_milli_delta: costAdded, realized_cents_delta: 0,
-          settled_cash_delta: -cashOut, settlement_id: null, split: null, restored_lots: null,
+          settled_cash_delta: -cashOut, wealth_delta: 0, settlement_id: null, split: null, restored_lots: null,
           totals: { dividends: 0, fees: row.fee_cents, taxes: row.tax_cents, external_flow: 0 },
         });
         break;
@@ -1366,7 +1401,7 @@ class LedgerRunner {
         }
         this.effects.set(row.event_id, {
           ts_code: code, qty_delta: -q, cost_milli_delta: -removed, realized_cents_delta: realized,
-          settled_cash_delta: settledDelta, settlement_id: settlementId, split: null, restored_lots: consumed,
+          settled_cash_delta: settledDelta, wealth_delta: 0, settlement_id: settlementId, split: null, restored_lots: consumed,
           totals: { dividends: 0, fees: row.fee_cents, taxes: row.tax_cents, external_flow: 0 },
         });
         break;
@@ -1379,8 +1414,44 @@ class LedgerRunner {
         this.flowByDate.set(date, (this.flowByDate.get(date) ?? 0) + delta);
         this.effects.set(row.event_id, {
           ts_code: null, qty_delta: 0, cost_milli_delta: 0, realized_cents_delta: 0,
-          settled_cash_delta: delta, settlement_id: null, split: null, restored_lots: null,
+          settled_cash_delta: delta, wealth_delta: 0, settlement_id: null, split: null, restored_lots: null,
           totals: { dividends: 0, fees: 0, taxes: 0, external_flow: delta },
+        });
+        break;
+      }
+      case 'WEALTH_REDEEM': {
+        const delta = row.cash_delta_cents;
+        this.wealth -= delta;
+        let settlementId: string | null = null;
+        let settledDelta = delta;
+        if (row.settled_on && row.settled_on > row.occurred_on) {
+          settlementId = row.event_id;
+          settledDelta = 0;
+          this.settlements.set(row.event_id, {
+            event_id: row.event_id, ts_code: null, original_cents: delta,
+            settled_part: 0, remaining: delta, settles_on: row.settled_on, released: false,
+            rule: 'T+1', rule_assumed: false,
+          });
+        } else {
+          this.settled += delta;
+        }
+        this.wealthFlowByDate.set(date, (this.wealthFlowByDate.get(date) ?? 0) + delta);
+        this.effects.set(row.event_id, {
+          ts_code: null, qty_delta: 0, cost_milli_delta: 0, realized_cents_delta: 0,
+          settled_cash_delta: settledDelta, wealth_delta: -delta, settlement_id: settlementId, split: null, restored_lots: null,
+          totals: { dividends: 0, fees: 0, taxes: 0, external_flow: 0 },
+        });
+        break;
+      }
+      case 'WEALTH_SUBSCRIBE': {
+        const delta = row.cash_delta_cents;
+        this.settled += delta;
+        this.wealth -= delta;
+        this.wealthFlowByDate.set(date, (this.wealthFlowByDate.get(date) ?? 0) + delta);
+        this.effects.set(row.event_id, {
+          ts_code: null, qty_delta: 0, cost_milli_delta: 0, realized_cents_delta: 0,
+          settled_cash_delta: delta, wealth_delta: -delta, settlement_id: null, split: null, restored_lots: null,
+          totals: { dividends: 0, fees: 0, taxes: 0, external_flow: 0 },
         });
         break;
       }
@@ -1390,7 +1461,7 @@ class LedgerRunner {
         this.totals.dividends_cents += delta;
         this.effects.set(row.event_id, {
           ts_code: code, qty_delta: 0, cost_milli_delta: 0, realized_cents_delta: 0,
-          settled_cash_delta: delta, settlement_id: null, split: null, restored_lots: null,
+          settled_cash_delta: delta, wealth_delta: 0, settlement_id: null, split: null, restored_lots: null,
           totals: { dividends: delta, fees: 0, taxes: 0, external_flow: 0 },
         });
         break;
@@ -1401,7 +1472,7 @@ class LedgerRunner {
         this.totals.fees_cents += -delta;
         this.effects.set(row.event_id, {
           ts_code: code, qty_delta: 0, cost_milli_delta: 0, realized_cents_delta: 0,
-          settled_cash_delta: delta, settlement_id: null, split: null, restored_lots: null,
+          settled_cash_delta: delta, wealth_delta: 0, settlement_id: null, split: null, restored_lots: null,
           totals: { dividends: 0, fees: -delta, taxes: 0, external_flow: 0 },
         });
         break;
@@ -1431,7 +1502,7 @@ class LedgerRunner {
         }
         this.effects.set(row.event_id, {
           ts_code: code, qty_delta: 0, cost_milli_delta: 0, realized_cents_delta: 0,
-          settled_cash_delta: 0, settlement_id: null, split: { num, den }, restored_lots: null,
+          settled_cash_delta: 0, wealth_delta: 0, settlement_id: null, split: { num, den }, restored_lots: null,
           totals: { dividends: 0, fees: 0, taxes: 0, external_flow: 0 },
         });
         break;
@@ -1482,6 +1553,10 @@ class LedgerRunner {
           }
         }
         this.settled -= eff.settled_cash_delta;
+        this.wealth -= eff.wealth_delta;
+        if (eff.wealth_delta !== 0) {
+          this.wealthFlowByDate.set(date, (this.wealthFlowByDate.get(date) ?? 0) + eff.wealth_delta);
+        }
         this.totals.realized_pnl_cents -= eff.realized_cents_delta;
         this.totals.dividends_cents -= eff.totals.dividends;
         this.totals.fees_cents -= eff.totals.fees;
@@ -1499,6 +1574,7 @@ class LedgerRunner {
   }
 
   flowOn(date: string): number { return this.flowByDate.get(date) ?? 0; }
+  wealthFlowOn(date: string): number { return this.wealthFlowByDate.get(date) ?? 0; }
 
   snapshot(): Omit<ReplayResult, 'account_id' | 'as_of' | 'baseline' | 'events_applied' | 'last_event_date' | 'source' | 'data_source' | 'assumptions' | 'real_account_status' | 'reconstruction'> {
     const positions: PositionState[] = [];
@@ -1534,6 +1610,7 @@ class LedgerRunner {
         unsettled_cents: unsettled,
         withdrawable_cents: this.settled,
         buying_power_cents: this.settled + unsettled,
+        wealth_cents: this.wealth,
       },
       totals: {
         securities_cost_cents: Math.round(securitiesCost / 10),
@@ -1583,9 +1660,12 @@ function seedRunner(db: DatabaseSync, baseline: BaselineRow, options: RunnerOpti
   if (baseline.snapshot_id) {
     const snapshot = readSnapshot(db, baseline.snapshot_id);
     if (!snapshot) throw new Error(`基线引用的快照 ${baseline.snapshot_id} 已不存在，无法重放`);
-    runner.seed(snapshot.positions.map(p => ({ ts_code: p.ts_code, quantity: p.quantity, ref_cost_milli: p.ref_cost_milli })));
+    runner.seed(
+      snapshot.positions.map(p => ({ ts_code: p.ts_code, quantity: p.quantity, ref_cost_milli: p.ref_cost_milli })),
+      snapshot.totals.wealth_cents ?? 0,
+    );
   } else {
-    runner.seed([]);
+    runner.seed([], 0);
   }
   return runner;
 }
@@ -1831,9 +1911,7 @@ export function buildNavSeries(
 
   const snapshot = baseline.snapshot_id ? readSnapshot(db, baseline.snapshot_id) : undefined;
   if (baseline.snapshot_id && !snapshot) throw new Error(`基线引用的快照 ${baseline.snapshot_id} 已不存在`);
-  // Match the strategy NAV convention: wealth is the stored baseline amount,
-  // not a reconstructed historical redemption, yield or broker balance.
-  const baselineWealth = options.includeBaselineWealth ? snapshot?.totals.wealth_cents ?? 0 : 0;
+  const includeWealth = options.includeBaselineWealth === true;
 
   const runner = seedRunner(db, baseline);
   const lastKnown = new Map<string, number>();
@@ -1889,8 +1967,9 @@ export function buildNavSeries(
       }
       securities += valueCents(p.quantity, price);
     }
-    const value = state.cash.balance_cents + securities + baselineWealth;
-    const flow = runner.flowOn(date);
+    const wealthValue = includeWealth ? state.cash.wealth_cents : 0;
+    const value = state.cash.balance_cents + securities + wealthValue;
+    const flow = includeWealth ? runner.flowOn(date) : (runner.flowOn(date) + runner.wealthFlowOn(date));
     // Risk shares may start at the first funded exact valuation. Keep the
     // performance series' original baseline semantics for existing callers.
     const seedFundedRiskUnits = options.startUnitsWhenFunded && units === 0n && value > 0 && noPrice.length === 0;
@@ -2192,7 +2271,10 @@ export function reconcileAccountVsLedger(
   }
 
   const wealth = snapshot.totals.wealth_cents;
-  const ledgerTotal = wealth === undefined ? null : ledgerSecurities + replay.cash.balance_cents + wealth;
+  const ledgerWealth = replay.baseline.snapshot_id
+    ? replay.cash.wealth_cents
+    : (replay.cash.wealth_cents !== 0 ? replay.cash.wealth_cents : wealth);
+  const ledgerTotal = wealth === undefined ? null : ledgerSecurities + replay.cash.balance_cents + ledgerWealth!;
   const snapshotTotal = snapshot.totals.total_assets_cents ?? null;
   if (ledgerTotal !== null && snapshotTotal !== null && ledgerTotal !== snapshotTotal) mismatches.push({
     field: 'total_assets_cents', code: null, snapshot_value: snapshotTotal, ledger_value: ledgerTotal, delta: snapshotTotal - ledgerTotal,

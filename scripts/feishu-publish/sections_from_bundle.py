@@ -1021,6 +1021,8 @@ _S5_SKIPPED_REASON_ZH: Dict[str, str] = {
 }
 
 _S5_STATE_BASIS_ZH: Dict[str, str] = {
+    "ledger_reconstruction": "账本流水重建",
+    "same_day_snapshot": "当日确认快照",
     "ledger_replay": "账本流水重放",
     "snapshot_only": "快照估值",
 }
@@ -1095,6 +1097,8 @@ _S5_TEXT_REPLACEMENTS: List[tuple] = [
     ("non_positive_total_assets", "账户总资产非正"),
     ("non_positive_managed_assets", "可管资产非正"),
     ("returns_panel", "收益面板校验"),
+    ("ledger_reconstruction", "账本流水重建"),
+    ("same_day_snapshot", "当日确认快照"),
     ("ledger_replay", "账本流水重放"),
     ("snapshot_only", "快照估值"),
 ]
@@ -1205,7 +1209,7 @@ def _build_s5_sections(bundle: Dict[str, Any], *, generated_at: str = "") -> Dic
     deadband_bps = config.get("rebalance_l1_deadband_bps")
     deadband_txt = f"{deadband_bps / 100.0:.1f}%" if isinstance(deadband_bps, (int, float)) else "5.0%"
     min_leg_cny = config.get("min_leg_notional_cny")
-    min_leg_txt = f"{int(min_leg_cny):,}" if isinstance(min_leg_cny, (int, float)) else "5,000"
+    min_leg_txt = f"{int(min_leg_cny):,}" if isinstance(min_leg_cny, (int, float)) else "1,000"
     l1_dist = allocation.get("l1_distance")
     l1_txt = _fmt_pct_01(l1_dist) if isinstance(l1_dist, (int, float)) else "数据不足"
     overflow_w = allocation.get("defensive_overflow_weight")
@@ -1242,6 +1246,14 @@ def _build_s5_sections(bundle: Dict[str, Any], *, generated_at: str = "") -> Dic
         px_txt = f"（参考价 {_tick_price(px)} 元）" if isinstance(px, (int, float)) else ""
         leg_summaries.append(f"{side_zh} {s5_asset_label(code)} {shares_txt} 份{px_txt}")
 
+    glide = bundle.get("transition_glide") if isinstance(bundle.get("transition_glide"), dict) else {}
+    glide_tranche_status = str(glide.get("tranche_status") or "")
+    action_mode = str(bundle.get("action_mode") or cadence.get("action_mode") or "")
+    is_tranche_pending_advance = (
+        glide_tranche_status == "TRANCHE_EXECUTED_PENDING_ADVANCE"
+        or action_mode == "TRANCHE_EXECUTED_PENDING_ADVANCE"
+    )
+
     if rebalance_decision == "FAIL_CLOSED" or status == "NOT_READY":
         conclusion = "本期触发安全闭锁：上游行情、日历或账户估值数据尚未就绪，暂不生成调仓指令，维持原持仓观察。"
     elif rebalance_decision in ("REBALANCE", "EXIT_LEGACY_ONLY") and leg_summaries:
@@ -1255,6 +1267,8 @@ def _build_s5_sections(bundle: Dict[str, Any], *, generated_at: str = "") -> Dic
             prefix = "本期触发调仓（可执行清单）：" if can_exec else "本期触发调仓（影子观察清单，暂不授权直接下单）："
         extra_tail = f" 等共 {len(legs)} 笔委托" if len(legs) > 4 else ""
         conclusion = prefix + "；".join(leg_summaries) + extra_tail + "。"
+    elif is_tranche_pending_advance and not leg_summaries:
+        conclusion = "本批过渡委托已执行完毕，等待推进至下一批次。"
     elif rebalance_decision in ("REBALANCE", "EXIT_LEGACY_ONLY"):
         conclusion = "本期进入调仓判定，但受最小交易金额、当日锁仓或溢价风控拦截约束，未生成可执行委托。"
     elif rebalance_decision == "HOLD_OFF_CADENCE":
@@ -1382,14 +1396,20 @@ def _build_s5_sections(bundle: Dict[str, Any], *, generated_at: str = "") -> Dic
         leg = leg_by_code.get(ts_code)
         if h.get("is_unmanaged"):
             judgment = "非策略托管持仓（豁免清退）"
+        elif leg:
+            leg_action = str(leg.get("action") or "")
+            if leg_action == "EXIT_LEGACY":
+                judgment = "按计划清退卖出"
+            elif str(leg.get("side") or "").upper() == "BUY":
+                judgment = "按计划增持"
+            else:
+                judgment = "按计划减仓"
         elif h.get("is_transition_proxy"):
             judgment = "过渡期因子代理持有"
         elif h.get("is_deferred_legacy"):
             judgment = "分批清退顺延存量"
         elif h.get("is_legacy"):
             judgment = "待清退非策略存量持仓"
-        elif leg:
-            judgment = "按计划增持" if str(leg.get("side") or "").upper() == "BUY" else "按计划减仓"
         elif h.get("is_s5_substitute"):
             judgment = "同指数免五替代持仓"
         elif h.get("is_defensive_treasury"):

@@ -654,6 +654,10 @@ class TestS5Feishu(unittest.TestCase):
             self.assertNotIn("glide_", text, f"{label}: raw glide warning token leaked")
             self.assertNotIn("portfolio-s5-glide", text, f"{label}: raw CLI command leaked")
             self.assertNotRegex(text, r"\b[a-z]+(?:_[a-z0-9]+)+\b", f"{label}: snake_case leaked")
+        self.assertIn("本批过渡委托已执行完毕，等待推进至下一批次", vis)
+        self.assertNotIn("受最小交易金额、当日锁仓或溢价风控拦截约束", vis)
+        self.assertIn("本批过渡委托已执行完毕，等待推进至下一批次", md)
+        self.assertNotIn("溢价拦截、锁仓或最小交易金额限制", md)
         self.assertIn("本批已执行完毕，待人工确认推进下一批", vis)
         self.assertIn("过渡期分批：第 1/3 批", vis)
         self.assertIn("2026-12-08", vis)
@@ -666,6 +670,128 @@ class TestS5Feishu(unittest.TestCase):
         _, xml_due, md_due = self._assert_clean_s5_render_and_notify(report, label="GLIDE_DUE")
         self.assertIn("本批分批调仓已到期待执行", strip_tags(xml_due))
         self.assertIn("本批分批调仓已到期待执行", md_due)
+
+    def test_notify_renders_up_to_12_legs_and_truncates_beyond_12_explicitly(self):
+        codes = [
+            "516080.SH", "510300.SH", "510500.SH", "159915.SZ",
+            "510880.SH", "512890.SH", "518880.SH", "159980.SZ",
+            "159985.SZ", "511010.SH", "159330.SZ", "159337.SZ",
+            "159205.SZ", "159549.SZ",
+        ]
+
+        def _make_leg(code: str, idx: int) -> dict:
+            return {
+                "action": "EXIT_LEGACY" if idx == 0 else "REBALANCE_ADD",
+                "side": "SELL" if idx == 0 else "BUY",
+                "ts_code": code,
+                "shares": 1000 * (idx + 1),
+                "lots": 10 * (idx + 1),
+                "ref_price_cny": 1.25,
+                "ref_price_milli": 1250,
+                "gross_cents": 125_000 * (idx + 1),
+                "fees": {"commission_cents": 50, "transfer_fee_cents": 0, "stamp_duty_cents": 0, "actual_fee_estimate_cents": 50},
+                "net_cash_delta_cents": -125_050,
+                "funding_status": "SELL_PROCEEDS" if idx == 0 else "CASH_READY",
+                "execution_window": "09:15-09:25_OPEN_OR_CONTINUOUS" if idx == 0 else "09:30+_LIMIT_AT_OR_BELOW_MAX_BUY",
+                "buy_chase_guard_bps": None if idx == 0 else 200,
+                "max_buy_price_cny": None if idx == 0 else 1.275,
+                "nav_check": None,
+                "note": f"leg {idx}",
+            }
+
+        # 9 legs (> 6, <= 12): all 9 must render, no truncation banner
+        report_9 = _s5_rebalance_report()
+        report_9["legs"] = [_make_leg(code, i) for i, code in enumerate(codes[:9])]
+        _, _, md_9 = self._assert_clean_s5_render_and_notify(report_9, label="LEGS_9")
+        for code in codes[:9]:
+            self.assertIn(code, md_9)
+        self.assertNotIn("……等共", md_9)
+
+        # 14 legs (> 12): first 12 render + explicit summary line
+        report_14 = _s5_rebalance_report()
+        report_14["legs"] = [_make_leg(code, i) for i, code in enumerate(codes)]
+        _, _, md_14 = self._assert_clean_s5_render_and_notify(report_14, label="LEGS_14")
+        for code in codes[:12]:
+            self.assertIn(code, md_14)
+        self.assertNotIn("159205.SZ", md_14)
+        self.assertNotIn("159549.SZ", md_14)
+        self.assertIn("……等共 14 笔委托（完整计划详见飞书文档）", md_14)
+
+    def test_final_tranche_proxy_exit_shows_sell_order_not_proxy_hold(self):
+        report = _s5_rebalance_report()
+        report["holdings"] = [
+            {
+                "ts_code": "159549.SZ",
+                "quantity": 2000,
+                "sellable_quantity": 2000,
+                "t1_locked_quantity": 0,
+                "settlement_rule": "T+1",
+                "close_cny": 1.05,
+                "price_milli": 1050,
+                "market_value_cents": 210_000,
+                "current_weight": 0.03,
+                "target_weight": 0.0,
+                "is_s5_risk": False,
+                "is_s5_substitute": False,
+                "is_defensive_treasury": False,
+                "is_legacy": False,
+                "is_unmanaged": False,
+                "is_transition_proxy": True,
+                "is_deferred_legacy": False,
+                "suspended_frozen": False,
+            }
+        ]
+        report["legs"] = [
+            {
+                "action": "EXIT_LEGACY",
+                "side": "SELL",
+                "ts_code": "159549.SZ",
+                "shares": 2000,
+                "lots": 20,
+                "ref_price_cny": 1.05,
+                "ref_price_milli": 1050,
+                "gross_cents": 210_000,
+                "fees": {"commission_cents": 50, "transfer_fee_cents": 0, "stamp_duty_cents": 0, "actual_fee_estimate_cents": 50},
+                "net_cash_delta_cents": 209_950,
+                "funding_status": "SELL_PROCEEDS",
+                "execution_window": "09:15-09:25_OPEN_OR_CONTINUOUS",
+                "buy_chase_guard_bps": None,
+                "max_buy_price_cny": None,
+                "nav_check": None,
+                "note": "末批清退过渡代理",
+            }
+        ]
+        sections, xml_text, _ = self._assert_clean_s5_render_and_notify(report, label="FINAL_TRANCHE_PROXY_EXIT")
+        holding_row = sections["sections"]["持仓判断"]["holdings"][0]
+        self.assertEqual(holding_row["judgment"], "按计划清退卖出")
+        self.assertNotIn("过渡期因子代理持有", strip_tags(xml_text))
+
+    def test_state_basis_engine_keys_action_mode_and_min_leg_fallback(self):
+        for basis_key, expected_zh in (
+            ("ledger_reconstruction", "账本流水重建"),
+            ("same_day_snapshot", "当日确认快照"),
+            ("ledger_replay", "账本流水重放"),
+            ("snapshot_only", "快照估值"),
+        ):
+            with self.subTest(state_basis=basis_key):
+                report = _s5_rebalance_report()
+                report["account"]["state_basis"] = basis_key
+                report["config"].pop("min_leg_notional_cny", None)
+                sections, xml_text, _ = self._assert_clean_s5_render_and_notify(report, label=f"BASIS_{basis_key}")
+                self.assertIn(expected_zh, sections["sections"]["账户与风险"]["narrative"])
+                self.assertIn("单笔最小交易额 1,000 元", sections["sections"]["是否存在更好的选择"]["common_note"])
+                self.assertNotIn("5,000 元", strip_tags(xml_text))
+
+        # Explicit action_mode == TRANCHE_EXECUTED_PENDING_ADVANCE with empty legs
+        report_am = _s5_rebalance_report()
+        report_am["legs"] = []
+        report_am["action_mode"] = "TRANCHE_EXECUTED_PENDING_ADVANCE"
+        sections_am, _, md_am = self._assert_clean_s5_render_and_notify(report_am, label="ACTION_MODE_PENDING_ADVANCE")
+        self.assertEqual(
+            sections_am["sections"]["今日判断"]["conclusion"],
+            "本批过渡委托已执行完毕，等待推进至下一批次。",
+        )
+        self.assertIn("本批过渡委托已执行完毕，等待推进至下一批次", md_am)
 
 
 if __name__ == "__main__":

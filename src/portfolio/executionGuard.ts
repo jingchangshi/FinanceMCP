@@ -337,6 +337,11 @@ export type BuyExecutionCheckStatus =
   | 'SKIP_CHASE_ABOVE_2PCT'
   | 'BLOCKED_ETF_PREMIUM_OR_STALE_NAV';
 
+export type BuyNavBlockReason =
+  | 'ETF_NAV_MISSING'
+  | 'ETF_NAV_STALE'
+  | 'ETF_PREMIUM_ABOVE_LIMIT';
+
 export interface BuyExecutionGuardInput {
   livePriceCny: number | null;
   /** 昨夜计划参考价（元）；缺失时不做追高判断。 */
@@ -345,6 +350,10 @@ export interface BuyExecutionGuardInput {
   /** 最新单位净值信息；非 ETF 传 null。 */
   nav?: { unit_nav: number; lag_trade_days: number | null } | null;
   guard?: BuyExecutionGuard | null;
+  /** ETF 缺失净值时是否 fail-closed 拦截（S5 显式传 true；缺省 false 保持 V3 兼容）。 */
+  failClosedOnMissingNav?: boolean;
+  /** 同日基准叠加日内涨跌得到的隐含盘中溢价（%）；存在时替代跨日 live/staleNav。 */
+  impliedPremiumPct?: number | null;
 }
 
 export interface BuyExecutionGuardResult {
@@ -354,17 +363,34 @@ export interface BuyExecutionGuardResult {
   live_premium_pct: number | null;
   premium_blocked: boolean;
   nav_lag_trade_days: number | null;
+  block_reason: BuyNavBlockReason | null;
 }
 
 export function evaluateBuyExecutionGuard(input: BuyExecutionGuardInput): BuyExecutionGuardResult {
   const guard = input.guard ?? buyExecutionGuard();
   const gap = pctDiff(input.livePriceCny, input.refPriceCny);
-  const premium = input.isEtf && input.nav ? pctDiff(input.livePriceCny, input.nav.unit_nav) : null;
+  const failClosedOnMissingNav = input.failClosedOnMissingNav === true;
+  const navValid = Boolean(input.nav && Number.isFinite(input.nav.unit_nav) && input.nav.unit_nav > 0);
+  const navMissing = input.isEtf && !navValid;
+  const rawPremium = input.isEtf && navValid ? pctDiff(input.livePriceCny, input.nav!.unit_nav) : null;
+  const premium = input.isEtf
+    && input.impliedPremiumPct !== undefined
+    && input.impliedPremiumPct !== null
+    && Number.isFinite(input.impliedPremiumPct)
+    ? input.impliedPremiumPct
+    : rawPremium;
   const lag = input.isEtf ? (input.nav?.lag_trade_days ?? null) : null;
-  const premiumBlocked = Boolean(
-    (premium !== null && premium > guard.max_etf_premium_pct)
-    || (lag !== null && lag > guard.max_nav_lag_trade_days),
-  );
+  const navStale = input.isEtf && lag !== null && lag > guard.max_nav_lag_trade_days;
+  const premiumExceeded = premium !== null && premium > guard.max_etf_premium_pct;
+  const missingBlocked = navMissing && failClosedOnMissingNav;
+  const premiumBlocked = Boolean(missingBlocked || navStale || premiumExceeded);
+  const blockReason: BuyNavBlockReason | null = missingBlocked
+    ? 'ETF_NAV_MISSING'
+    : navStale
+      ? 'ETF_NAV_STALE'
+      : premiumExceeded
+        ? 'ETF_PREMIUM_ABOVE_LIMIT'
+        : null;
   let status: BuyExecutionCheckStatus;
   if (input.livePriceCny === null || !(input.livePriceCny > 0)) {
     status = 'QUOTE_MISSING';
@@ -384,6 +410,7 @@ export function evaluateBuyExecutionGuard(input: BuyExecutionGuardInput): BuyExe
     live_premium_pct: premium,
     premium_blocked: premiumBlocked,
     nav_lag_trade_days: lag,
+    block_reason: blockReason,
   };
 }
 
