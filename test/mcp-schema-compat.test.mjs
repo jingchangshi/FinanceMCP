@@ -42,6 +42,7 @@ const FROZEN_REQUIRED = {
   ashare_research_combined_append: ['as_of_trade_date'],
   ashare_intraday_midday_check: [],
   ashare_portfolio_s5_report: [],
+  ashare_portfolio_record_events: ['account_id'],
 };
 
 const all = [...ashareToolDefinitions, ...portfolioToolDefinitions];
@@ -77,9 +78,13 @@ test('every public tool is still read-only and none of them touches the account 
     assert.equal(tool.annotations.readOnlyHint, true, `${tool.name} must stay read-only`);
     assert.equal(tool.securitySchemes, undefined, `${tool.name} must not require OAuth`);
   }
-  // Private tools declare their scope; the write tools are the append-only ones.
+  // Private tools declare their scope; write tools are the three research append tools
+  // plus the opt-in admin-only ledger batch recorder (hidden unless ASHARE_ENABLE_LEDGER_WRITE_TOOL=1).
   const writers = portfolioToolDefinitions.filter(t => t.annotations.readOnlyHint !== true).map(t => t.name).sort();
   assert.deepEqual(writers, [
-    'ashare_chatgpt_research_record_append', 'ashare_research_combined_append', 'ashare_research_thesis_append',
-  ], 'only research records may be appended; no portfolio or order write tool exists');
+    'ashare_chatgpt_research_record_append',
+    'ashare_portfolio_record_events',
+    'ashare_research_combined_append',
+    'ashare_research_thesis_append',
+  ], 'only research append tools and the opt-in admin ledger recorder may declare readOnlyHint=false');
 });

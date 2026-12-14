@@ -15,6 +15,7 @@ const READ_ONLY = { readOnlyHint: true, openWorldHint: false, destructiveHint: f
 // 公网市场工具不声明此字段，保持匿名访问行为不变。
 const PRIVATE_READ_SCHEMES: { type: 'oauth2'; scopes: string[] }[] = [{ type: 'oauth2', scopes: ['portfolio:read'] }];
 const PRIVATE_APPEND_SCHEMES: { type: 'oauth2'; scopes: string[] }[] = [{ type: 'oauth2', scopes: ['portfolio:read', 'research:append'] }];
+const PRIVATE_ADMIN_SCHEMES: { type: 'oauth2'; scopes: string[] }[] = [{ type: 'oauth2', scopes: ['portfolio:admin'] }];
 const dateProp = { type: 'string', description: '交易日 YYYYMMDD；缺省为上海时区今天（非交易日取最近交易日）' };
 
 export const ashareToolDefinitions: { name: string; description: string; inputSchema: Record<string, any>; annotations: typeof READ_ONLY }[] = [
@@ -525,6 +526,72 @@ export const portfolioToolDefinitions: { name: string; description: string; inpu
     annotations: READ_ONLY,
     securitySchemes: PRIVATE_READ_SCHEMES,
   },
+  {
+    name: 'ashare_portfolio_record_events',
+    description: '受控私有账本批量记账工具（默认关闭，需显式设置 ASHARE_ENABLE_LEDGER_WRITE_TOOL=1）：单事务原子记录一组账本事件与可选的完整性声明（completeness），默认 dry_run=true 仅做完整校验、不变量核对与前后重放差异预览（回滚不落库）；仅当 dry_run=false、confirm=true 且提供非空 recorded_by 时提交落库，并默认刷新 S5 简报缓存与影子观察。任一事件冲突或不变量违背即整批回滚；禁止自动新建缺失的 portfolio.sqlite，绝不修改费率配置或下单。仅限 /private/mcp 且必须持有 portfolio:admin scope 或已认证静态私有令牌（research:append 与 portfolio:read 均无权调用）。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['account_id'],
+      properties: {
+        account_id: { type: 'string', description: '目标账户标识（必填）' },
+        events: {
+          type: 'array',
+          description: '可选：待原子记录的账本事件列表（与 completeness 至少提供其一）',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['event_id', 'event_type', 'occurred_on'],
+            properties: {
+              event_id: { type: 'string', description: '全局唯一幂等事件 ID' },
+              event_type: {
+                type: 'string',
+                enum: [
+                  'TRADE_BUY', 'TRADE_SELL', 'CASH_DEPOSIT', 'CASH_WITHDRAW',
+                  'DIVIDEND', 'FEE', 'SPLIT', 'REVERSE', 'WEALTH_REDEEM', 'WEALTH_SUBSCRIBE',
+                ],
+                description: '账本事件类型',
+              },
+              occurred_on: { type: 'string', description: '发生日期 YYYYMMDD' },
+              ts_code: { type: 'string', description: '可选：证券代码，如 510300.SH' },
+              quantity: { type: 'integer', description: '可选：成交/变动数量（整数份/股）' },
+              price_milli: { type: 'integer', description: '可选：成交价（整数厘，1元=1000厘）' },
+              gross_cents: { type: 'integer', description: '可选：成交金额（整数分）' },
+              fee_cents: { type: 'integer', description: '可选：费用（整数分，>=0）' },
+              tax_cents: { type: 'integer', description: '可选：税费（整数分，>=0）' },
+              cash_delta_cents: { type: 'integer', description: '可选：现金变动（整数分，带符号）' },
+              settled_on: { type: 'string', description: '可选：交收日期 YYYYMMDD' },
+              ratio_num: { type: 'integer', description: '可选：拆分分子（SPLIT）' },
+              ratio_den: { type: 'integer', description: '可选：拆分分母（SPLIT）' },
+              reverses_event_id: { type: 'string', description: '可选：被撤销的原事件 ID（REVERSE）' },
+              source: { type: 'string', enum: ['synthetic', 'broker_statement'], description: '可选：事件来源' },
+              note: { type: 'string', description: '可选：备注' },
+            },
+          },
+        },
+        completeness: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['as_of'],
+          description: '可选：账本完整性声明更新（同事务在事件之后落库）',
+          properties: {
+            as_of: { type: 'string', description: '核对基准日期 YYYYMMDD' },
+            events_through: { type: 'string', description: '可选：已上报事件覆盖截止日 YYYYMMDD；缺省等于 as_of' },
+            unreported_trade_risk: { type: 'boolean', description: '可选：是否存在未上报交易风险，缺省 false' },
+            recorded_by: { type: 'string', description: '可选：核对声明人，缺省继承顶层 recorded_by' },
+            note: { type: 'string', description: '可选：完整性备注' },
+          },
+        },
+        dry_run: { type: 'boolean', description: '是否预演模式，默认 true（事务回滚不落库）' },
+        confirm: { type: 'boolean', description: '是否显式确认提交，默认 false；dry_run=false 时必须为 true' },
+        recorded_by: { type: 'string', description: '操作人标识；dry_run=false 时必填且非空' },
+        refresh_s5: { type: 'boolean', description: '提交后是否刷新 S5 简报缓存与影子观察，默认 true' },
+        s5_date: { type: 'string', description: '可选：刷新 S5 的目标交易日 YYYYMMDD' },
+      },
+    },
+    annotations: APPEND_ONLY,
+    securitySchemes: PRIVATE_ADMIN_SCHEMES,
+  },
 ];
 
 export const PORTFOLIO_TOOL_NAMES = new Set(portfolioToolDefinitions.map(t => t.name));
@@ -539,4 +606,14 @@ export const WRITE_SCOPE_TOOL_NAMES: ReadonlySet<string> = new Set(
     .filter(tool => tool.securitySchemes.some(s => s.scopes.includes('research:append')))
     .map(tool => tool.name),
 );
+
+/**
+ * 受控账本写入工具集：默认隐藏并拒绝，须同时满足 `ASHARE_ENABLE_LEDGER_WRITE_TOOL=1`
+ * 以及 `portfolio:admin` scope 或已认证静态私有令牌（绝不允许 `research:append` 调用）。
+ */
+export const LEDGER_WRITE_TOOL_NAMES: ReadonlySet<string> = new Set(['ashare_portfolio_record_events']);
+
+export function ledgerWriteToolEnabled(): boolean {
+  return (process.env.ASHARE_ENABLE_LEDGER_WRITE_TOOL ?? '').trim() === '1';
+}
 

@@ -47,6 +47,9 @@ services:
       ASHARE_OAUTH_LOGIN_PASSWORD: ${ASHARE_OAUTH_LOGIN_PASSWORD:-}
       ASHARE_OAUTH_DB_PATH: /private/oauth.sqlite
       ASHARE_PRIVATE_ALLOW_STATIC_TOKEN: ${ASHARE_PRIVATE_ALLOW_STATIC_TOKEN:-0}
+      # Opt-in controlled ledger batch write tool on /private/mcp (portfolio:admin or static token only).
+      # Default 0 (fail closed): tool is hidden from tools/list and denied on tools/call.
+      ASHARE_ENABLE_LEDGER_WRITE_TOOL: ${ASHARE_ENABLE_LEDGER_WRITE_TOOL:-0}
       # Append tool requires research:append (and portfolio:read) on the token.
       # Default 1 (fail closed); set 0 only as a temporary compatibility switch
       # for a connector that has not re-authorized with the dual scope yet.

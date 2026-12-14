@@ -252,7 +252,7 @@ test('S1 tools/list 按工具声明 securitySchemes；公网市场工具不声�
 });
 
 test('S10 工具声明与服务端门控一致：声明追加 scope 的工具，正是门控的那一批工具', async () => {
-  const { portfolioToolDefinitions, WRITE_SCOPE_TOOL_NAMES } = await import('../build/ashare/definitions.js');
+  const { portfolioToolDefinitions, WRITE_SCOPE_TOOL_NAMES, LEDGER_WRITE_TOOL_NAMES } = await import('../build/ashare/definitions.js');
   const { CHATGPT_INTAKE_TOOL } = await import('../build/portfolio/chatgptIntake.js');
   const { THESIS_APPEND_TOOL } = await import('../build/portfolio/researchEval.js');
   const { COMBINED_APPEND_TOOL } = await import('../build/portfolio/combinedResearch.js');
@@ -267,6 +267,13 @@ test('S10 工具声明与服务端门控一致：声明追加 scope 的工具，
   assert.deepEqual([...appendDeclared].sort(), [...WRITE_SCOPE_TOOL_NAMES].sort(),
     'securitySchemes 推导的写工具清单与 WRITE_SCOPE_TOOL_NAMES 不一致');
   for (const tool of portfolioToolDefinitions) {
+    if (LEDGER_WRITE_TOOL_NAMES.has(tool.name)) {
+      assert.ok(tool.securitySchemes.every(s => s.scopes.includes('portfolio:admin')),
+        `${tool.name} 是受控账本写工具，必须声明 portfolio:admin`);
+      assert.ok(tool.securitySchemes.every(s => !s.scopes.includes(OAUTH_WRITE_SCOPE)),
+        `${tool.name} 不得声明或接受 research:append`);
+      continue;
+    }
     assert.ok(tool.securitySchemes.every(s => s.scopes.includes(OAUTH_SCOPE)),
       `${tool.name} 的每个 scheme 都必须包含读 scope（服务端先校验读 scope）`);
   }

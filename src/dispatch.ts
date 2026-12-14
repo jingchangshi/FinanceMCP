@@ -12,7 +12,14 @@ import { hotNews } from './tools/hotNews.js';
 import { routeToolCall } from './utils/dataSourceRouter.js';
 import { isToolSourceAvailable, ToolSource } from './toolAvailability.js';
 import { getConfiguredCredentialSources, getSourcePriority } from './config.js';
-import { ashareToolDefinitions, ASHARE_TOOL_NAMES, PORTFOLIO_TOOL_NAMES, portfolioToolDefinitions } from './ashare/definitions.js';
+import {
+  ashareToolDefinitions,
+  ASHARE_TOOL_NAMES,
+  LEDGER_WRITE_TOOL_NAMES,
+  ledgerWriteToolEnabled,
+  PORTFOLIO_TOOL_NAMES,
+  portfolioToolDefinitions,
+} from './ashare/definitions.js';
 import { isPrivateToolExposed, isToolExposed } from './toolProfile.js';
 
 /** 条件化配置比较工具：只在私有端点提供，公网不暴露。 */
@@ -21,6 +28,8 @@ export const DECISION_TOOL_NAME = 'ashare_portfolio_decision';
 export const MIDDAY_CHECK_TOOL_NAME = 'ashare_intraday_midday_check';
 /** S5 国内 8-ETF Ward HRP 月度调仓报告工具：只在私有端点提供，纯只读。 */
 export const S5_REPORT_TOOL_NAME = 'ashare_portfolio_s5_report';
+/** 受控账本批量写入工具：只在私有端点且显式 ASHARE_ENABLE_LEDGER_WRITE_TOOL=1 时暴露。 */
+export const LEDGER_RECORD_EVENTS_TOOL_NAME = 'ashare_portfolio_record_events';
 
 export const toolList = [
   { name: timestampTool.name, description: timestampTool.description, inputSchema: timestampTool.parameters },
@@ -123,8 +132,9 @@ export function getAvailableToolList(): any[] {
  * 公网路径完全不经过这里，因此两者并发时不会互相影响（没有任何共享可变状态）。
  */
 export function getPrivateToolList() {
+  const allowLedgerWrite = ledgerWriteToolEnabled();
   return portfolioToolDefinitions
-    .filter(tool => isPrivateToolExposed(tool.name))
+    .filter(tool => isPrivateToolExposed(tool.name) && (allowLedgerWrite || !LEDGER_WRITE_TOOL_NAMES.has(tool.name)))
     .map(tool => ({
       name: tool.name, description: tool.description, inputSchema: tool.inputSchema,
       annotations: tool.annotations, securitySchemes: tool.securitySchemes,
@@ -248,6 +258,10 @@ export async function dispatchPrivateTool(name: string, args: Record<string, any
   if (name === S5_REPORT_TOOL_NAME) {
     const { runS5ReportTool } = await import('./portfolio/s5Tools.js');
     return runS5ReportTool(args ?? {});
+  }
+  if (name === LEDGER_RECORD_EVENTS_TOOL_NAME) {
+    const { runLedgerRecordEventsTool } = await import('./portfolio/ledgerWriteTools.js');
+    return runLedgerRecordEventsTool(args ?? {});
   }
   // V1.0 研究/日报工具（C2/C6/D1）：与账本工具分开实现，同样只读。
   const { RESEARCH_PRIVATE_TOOLS, runPortfolioResearchTool } = await import('./portfolio/researchTools.js');

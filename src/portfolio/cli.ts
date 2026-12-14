@@ -2,9 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { ashareDbPath, ashareResearchDbPath, openResearchDb } from '../ashare/db.js';
-import { isFinalAshareClose } from '../ashare/freeProviderRouter.js';
-import { addDays, latestTradeDay, previousTradeDay, shanghaiToday } from '../ashare/ingest.js';
-import { resolveResearchDate } from '../ashare/researchDate.js';
+import { previousTradeDay, shanghaiToday } from '../ashare/ingest.js';
 import type { AdmissionAction } from '../ashare/strategyAdmission.js';
 import {
   DEMO_SNAPSHOT, DEMO_SNAPSHOT_ID, accountSummary, importDemoSnapshot, importSnapshot,
@@ -14,8 +12,9 @@ import {
 import { openPortfolioDb, portfolioDbPath } from './db.js';
 import {
   buildNavSeries, confirmRealAccount, importEvents, initBaseline, readAccountCompleteness, recordEvent,
-  replayAccount, setAccountCompleteness, settlementCalendarFromDb, reconcileAccountVsLedger, validateLedger,
-  type LedgerEventInput, type PriceTable,
+  recordEventBatchAtomic, replayAccount, setAccountCompleteness, settlementCalendarFromDb,
+  reconcileAccountVsLedger, validateLedger,
+  type BatchCompletenessUpdate, type LedgerEventInput, type PriceTable, type RawLedgerEventInput,
 } from './ledger.js';
 import { buildScenarioQuotes, openMarketCache, type ScenarioMode } from './quotes.js';
 import { buildDilutedCostView } from './dilutedCost.js';
@@ -52,6 +51,11 @@ import {
   revokeResearchEvidence, type EvidenceStatus,
 } from './evidence.js';
 import { buildS5DomHrpReport, recordS5ShadowObservation, renderS5DomHrpMarkdown } from './s5DomHrpEngine.js';
+import {
+  defaultClosedS5Date,
+  refreshS5BriefAndShadow,
+  type RefreshS5BriefAndShadowResult,
+} from './s5BriefRefresh.js';
 import { loadS5DomHrpPolicy, recordS5AdmissionAction, type S5DefensiveReservoirMode } from './s5Policy.js';
 import {
   abortS5Transition,
@@ -105,6 +109,10 @@ export const PORTFOLIO_USAGE = `用法: finance-ashare portfolio-<command> [opti
         [--dry-run]                                  记录一条事件（含 WEALTH_REDEEM/WEALTH_SUBSCRIBE；同 id 同内容幂等，不同内容拒绝覆盖）
   portfolio-ledger-import --account ID --file PATH [--continue-on-conflict] [--dry-run] [--db PATH]
                                                        批量导入 JSON 或券商 CSV（UTF-8）；默认冲突即整批回滚
+  portfolio-ledger-batch [--input FILE] [--account ID] [--dry-run|--commit] [--confirm] [--recorded-by WHO]
+        [--no-refresh-s5] [--s5-date YYYYMMDD] [--db PATH] [--market-db PATH] [--research-db PATH]
+                                                       原子批量入账 + 完整性声明（默认 dry-run，无 --input 时从 stdin 读 JSON；
+                                                       提交后默认刷新 S5 简报与影子观察，--no-refresh-s5 跳过）
 ${FEE_USAGE}
 ${RISK_POLICY_USAGE}
   portfolio-risk-restart --account ID --date YYYYMMDD --initial-principal-cents N [--confirm] [--db PATH] [--market-db PATH]
@@ -191,15 +199,6 @@ function requireArg(h: PortfolioCliHelpers, name: string): string {
   const value = h.arg(name);
   if (value === undefined || value.trim() === '') throw new Error(`需要 --${name}`);
   return value.trim();
-}
-
-function defaultClosedS5Date(market: DatabaseSync): string {
-  const candidate =
-    resolveResearchDate(market).latest_closed_trade_date
-    ?? latestTradeDay(market, shanghaiToday())
-    ?? shanghaiToday();
-  if (isFinalAshareClose(candidate)) return candidate;
-  return latestTradeDay(market, addDays(candidate, -1)) ?? addDays(candidate, -1);
 }
 
 /**
@@ -344,74 +343,6 @@ function latestS5BriefDate(dbPath?: string): string | null {
   } catch {
     return null;
   }
-}
-
-function openOptionalReadOnlyResearchDb(researchPath: string, marketPath: string, portfolioPath: string): DatabaseSync | null {
-  if (!existsSync(researchPath)) return null;
-  try {
-    const rReal = realpathSync(researchPath);
-    const mReal = existsSync(marketPath) ? realpathSync(marketPath) : marketPath;
-    const pReal = existsSync(portfolioPath) ? realpathSync(portfolioPath) : portfolioPath;
-    if (rReal === mReal || rReal === pReal) return null;
-    const db = new DatabaseSync(researchPath, { readOnly: true });
-    db.exec('PRAGMA busy_timeout = 15000;');
-    return db;
-  } catch {
-    return null;
-  }
-}
-
-function refreshS5BriefCacheDetailed(
-  portfolioDb: DatabaseSync | null,
-  marketDb: DatabaseSync | null,
-  researchDb: DatabaseSync | null,
-  accountId: string,
-  asOf: string,
-  portfolioPath: string,
-  admissionDbPath?: string,
-  options: { createIfMissing?: boolean } = {},
-): { refreshed: boolean; path: string; error: string | null } {
-  const targetPath = join(dailyBriefDir(portfolioPath), `s5-${asOf}.json`);
-  if (!options.createIfMissing && !existsSync(targetPath)) {
-    return { refreshed: false, path: targetPath, error: null };
-  }
-  if (!portfolioDb || !marketDb) {
-    return { refreshed: false, path: targetPath, error: !marketDb ? 'market_db_unavailable' : 'portfolio_db_unavailable' };
-  }
-  try {
-    const refreshed = buildS5DomHrpReport({
-      portfolioDb,
-      ashareDb: marketDb,
-      researchDb,
-      accountId,
-      asOf,
-      admissionDbPath,
-    });
-    writeAtomicPrivateFile(targetPath, `${JSON.stringify(refreshed, null, 2)}\n`);
-    return { refreshed: true, path: targetPath, error: null };
-  } catch (err) {
-    return { refreshed: false, path: targetPath, error: err instanceof Error ? err.message : String(err) };
-  }
-}
-
-function refreshS5BriefCache(
-  portfolioDb: DatabaseSync | null,
-  marketDb: DatabaseSync | null,
-  researchDb: DatabaseSync | null,
-  accountId: string,
-  asOf: string,
-  portfolioPath: string,
-  admissionDbPath?: string,
-): boolean {
-  return refreshS5BriefCacheDetailed(
-    portfolioDb,
-    marketDb,
-    researchDb,
-    accountId,
-    asOf,
-    portfolioPath,
-    admissionDbPath,
-  ).refreshed;
 }
 
 function positiveNumber(raw: string | undefined, label: string): number | undefined {
@@ -712,7 +643,6 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
       const researchPath = h.arg('research-db') ?? ashareResearchDbPath();
       const db = openPortfolioDb(dbPath);
       const market = openMarketCache(marketPath);
-      let researchDb: DatabaseSync | null = null;
       try {
         const account = resolveAccountId(db, h.arg('account'));
         const resolved = resolveAccountSnapshot(db, account.account_id);
@@ -749,23 +679,29 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
             });
         const s5BriefPath = join(dailyBriefDir(dbPath), `s5-${targetDate}.json`);
         const shouldRefreshS5 = !skipRefresh && (existsSync(s5BriefPath) || s5Primary);
-        let s5Refresh: { refreshed: boolean; path: string; error: string | null } = {
+        let s5Refresh: RefreshS5BriefAndShadowResult = {
           refreshed: false,
-          path: s5BriefPath,
+          date: null,
+          brief_path: s5BriefPath,
+          report_id: null,
+          shadow_recorded: false,
+          shadow_duplicate: false,
+          shadow_superseded: false,
           error: null,
         };
         if (shouldRefreshS5) {
-          researchDb = openOptionalReadOnlyResearchDb(researchPath, marketPath, dbPath);
-          s5Refresh = refreshS5BriefCacheDetailed(
-            db,
-            market,
-            researchDb,
-            account.account_id,
-            targetDate,
-            dbPath,
-            h.arg('admission-db'),
-            { createIfMissing: s5Primary },
-          );
+          s5Refresh = refreshS5BriefAndShadow({
+            accountId: account.account_id,
+            asOf: targetDate,
+            marketDb: market,
+            portfolioDb: db,
+            marketDbPath: marketPath,
+            portfolioDbPath: dbPath,
+            researchDbPath: researchPath,
+            admissionDbPath: h.arg('admission-db'),
+            createIfMissing: s5Primary,
+            recordShadow: false,
+          });
         }
         const effectiveBrief = refresh.brief ?? readDailyBrief(legacyBriefPath);
         const executionReadiness = describeBriefReadiness({
@@ -791,14 +727,14 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
             refreshed: s5Refresh.refreshed,
             skipped: skipRefresh || !shouldRefreshS5,
             date: s5Refresh.refreshed ? targetDate : null,
-            path: s5Refresh.path,
+            path: s5Refresh.brief_path,
+            report_id: s5Refresh.report_id,
             error: s5Refresh.error,
           },
           execution_readiness: executionReadiness,
           db: dbPath,
         });
       } finally {
-        researchDb?.close();
         market?.close();
         db.close();
       }
@@ -1100,6 +1036,94 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
             : '重复导入同 id 同内容为 DUPLICATE（不新增行）；券商 CSV 还会按成交事实与历史行去重（含 v1 id / 带不带 --broker）；同 id 不同内容只写冲突表，不覆盖原记录。',
         });
       } finally {
+        db.close();
+      }
+      return true;
+    }
+    case 'portfolio-ledger-batch': {
+      const inputPath = h.arg('input') ?? h.arg('file');
+      let rawText: string;
+      if (inputPath) {
+        if (!existsSync(inputPath)) throw new Error(`批量事件文件不存在：${inputPath}`);
+        rawText = readFileSync(inputPath, 'utf8');
+      } else {
+        rawText = readFileSync(0, 'utf8');
+      }
+      if (!rawText.trim()) throw new Error('portfolio-ledger-batch 需要 --input FILE 或 stdin JSON 输入');
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch (error: any) {
+        throw new Error(`批量事件输入不是合法 JSON：${error?.message ?? error}`);
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('portfolio-ledger-batch JSON 顶层必须是对象');
+      }
+      const payload = parsed as {
+        account_id?: string;
+        events?: RawLedgerEventInput[];
+        completeness?: BatchCompletenessUpdate | null;
+        dry_run?: boolean;
+        confirm?: boolean;
+        recorded_by?: string;
+      };
+
+      const flagDryRun = h.flag('dry-run');
+      const flagCommit = h.flag('commit');
+      if (flagDryRun && flagCommit) {
+        throw new Error('不能同时指定 --dry-run 和 --commit');
+      }
+      const dryRun = flagDryRun ? true : flagCommit ? false : payload.dry_run === false ? false : true;
+      const confirm = h.flag('confirm') || payload.confirm === true;
+      const recordedBy = h.arg('recorded-by') ?? (typeof payload.recorded_by === 'string' ? payload.recorded_by : undefined);
+
+      const cliAccount = h.arg('account')?.trim();
+      const payloadAccount = typeof payload.account_id === 'string' && payload.account_id.trim() !== ''
+        ? payload.account_id.trim()
+        : undefined;
+      if (cliAccount && payloadAccount && cliAccount !== payloadAccount) {
+        throw new Error(`--account (${cliAccount}) 与 JSON 中的 account_id (${payloadAccount}) 不一致`);
+      }
+
+      const dbPath = h.arg('db') ?? portfolioDbPath();
+      const marketPath = h.arg('market-db') ?? ashareDbPath();
+      const researchPath = h.arg('research-db') ?? ashareResearchDbPath();
+      const db = openPortfolioDb(dbPath, { marketPath });
+      const market = openMarketCache(marketPath);
+      try {
+        const accountId = resolveAccountId(db, cliAccount ?? payloadAccount).account_id;
+        const result = recordEventBatchAtomic(db, {
+          account_id: accountId,
+          events: payload.events,
+          completeness: payload.completeness,
+          dry_run: dryRun,
+          confirm,
+          recorded_by: recordedBy,
+        }, { marketDb: market });
+
+        let s5BriefRefresh: RefreshS5BriefAndShadowResult | null = null;
+        if (result.ok && result.committed && !h.flag('no-refresh-s5')) {
+          s5BriefRefresh = refreshS5BriefAndShadow({
+            accountId,
+            asOf: h.arg('s5-date') ? h.ymd(h.arg('s5-date'), '--s5-date') : undefined,
+            marketDb: market,
+            portfolioDb: db,
+            marketDbPath: marketPath,
+            portfolioDbPath: dbPath,
+            researchDbPath: researchPath,
+            admissionDbPath: h.arg('admission-db'),
+            briefDir: h.arg('brief-dir'),
+            allowSupersede: true,
+          });
+        }
+
+        h.print({
+          ...result,
+          ...(s5BriefRefresh ? { s5_brief_refresh: s5BriefRefresh } : {}),
+          db: dbPath,
+        });
+      } finally {
+        market?.close();
         db.close();
       }
       return true;
@@ -1667,19 +1691,22 @@ export function runPortfolioCommand(command: string, h: PortfolioCliHelpers): bo
             result = abortS5Transition(researchDb, { accountId, note });
           }
 
-          const briefCacheRefreshed = refreshS5BriefCache(
-            pDb,
-            market,
-            researchDb,
+          const briefRefresh = refreshS5BriefAndShadow({
             accountId,
             asOf,
-            portfolioPath,
+            marketDb: market,
+            portfolioDb: pDb,
+            marketDbPath: marketPath,
+            portfolioDbPath: portfolioPath,
+            researchDb,
             admissionDbPath,
-          );
+            createIfMissing: false,
+            recordShadow: false,
+          });
           h.print({
             ...result,
             research_db: researchPath,
-            brief_cache_refreshed: briefCacheRefreshed,
+            brief_cache_refreshed: briefRefresh.refreshed,
             refreshed_brief_date: asOf,
           });
           return true;

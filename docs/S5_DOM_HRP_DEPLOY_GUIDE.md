@@ -262,6 +262,27 @@ docker exec finance-mcp-ashare node build/cli/ashareCli.js portfolio-s5-admit re
     - `format`: `json`（默认）或 `markdown`
 - **盘中实时风控核对**: `ashare_intraday_midday_check`（`readOnlyHint: true`，要求 OAuth scope `portfolio:read`）。
   - **可选入参**: `account_id`、`extra_codes`（最多 10 只）、`strategy`（`auto` | `s5` | `v3`；`auto` 按容器 `ASHARE_PRIMARY_STRATEGY` 自动路由至 `ashare-s5-intraday-midday-check/1.0`）。
+- **受控账本批量记账（默认关闭，Opt-In）**: `ashare_portfolio_record_events`（`readOnlyHint: false`，`idempotentHint: true`，仅限 `portfolio:admin` OAuth scope 或已认证静态私有令牌；`portfolio:read` 与 `research:append` 均返回 HTTP 403）。
+  - **启用方式**: 在 `deploy/ashare/.env` 中显式设置：
+    ```bash
+    ASHARE_ENABLE_LEDGER_WRITE_TOOL=1
+    # 若同时开启了 OAuth（ASHARE_OAUTH_ENABLED=1）且希望本机脚本使用静态 Bearer 令牌，需显式开启：
+    ASHARE_PRIVATE_ALLOW_STATIC_TOKEN=1
+    ```
+    未设置或为 `0` 时，该工具在 `/private/mcp` 的 `tools/list` 中保持隐藏，直接调用返回 `ledger_write_tool_disabled`。
+  - **自然语言报单两步记账（通过本机客户端 `scripts/record-private-events.mjs`）**:
+    1. 将自然语言成交/天天宝赎回整理为 JSON 批次（含 `account_id`、`events`、`completeness`），先执行默认预演（不落库，返回现金/持仓前后差异、`validation` 与 `confirmation_digest`）：
+       ```bash
+       node scripts/record-private-events.mjs --input batch.json --dry-run
+       # 或通过 stdin 传入：
+       cat batch.json | node scripts/record-private-events.mjs --dry-run
+       ```
+    2. 核对预演差异与不变量校验均通过后，显式提交落库（单事务原子写入全部事件与 `reported_events_through`，默认自动刷新 `s5-<date>.json` 与 `s5_shadow_observations`；任一冲突或越界即整批回滚）：
+       ```bash
+       node scripts/record-private-events.mjs --input batch.json --commit --recorded-by owner
+       # 如需指定 S5 刷新日期或跳过刷新：--s5-date YYYYMMDD / --no-refresh-s5
+       ```
+    - 客户端默认请求 `ASHARE_PRIVATE_MCP_URL`（默认 `http://127.0.0.1:8130/private/mcp`），从环境变量 `ASHARE_PRIVATE_PORTFOLIO_TOKEN` 或仓库相对路径 `deploy/ashare/.env` 静默读取令牌，绝不打印任何凭据。
 
 ---
 

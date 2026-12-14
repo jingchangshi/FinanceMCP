@@ -4,8 +4,8 @@ import { dispatchPrivateTool, getPrivateToolList } from './dispatch.js';
 import { SERVER_VERSION } from './version.js';
 import type { OAuthConfig } from './oauth/config.js';
 import type { OAuthStore } from './oauth/store.js';
-import { verifyOAuthAccessToken, wwwAuthenticate, hasWriteScope, type OAuthFailure } from './oauth/verify.js';
-import { WRITE_SCOPE_TOOL_NAMES } from './ashare/definitions.js';
+import { verifyOAuthAccessToken, wwwAuthenticate, hasWriteScope, hasAdminScope, type OAuthFailure } from './oauth/verify.js';
+import { LEDGER_WRITE_TOOL_NAMES, ledgerWriteToolEnabled, WRITE_SCOPE_TOOL_NAMES } from './ashare/definitions.js';
 
 /**
  * 私有账户端点 `/private/mcp`（工作包 A5）。
@@ -102,7 +102,7 @@ function authenticatePrivate(req: Request): AuthOutcome {
     return { ok: false, status: verified.status ?? 401, failure: verified.failure };
   }
 
-  return staticTokenMatches(presented) ? { ok: true } : { ok: false, status: 401 };
+  return staticTokenMatches(presented) ? { ok: true, viaStatic: true } : { ok: false, status: 401 };
 }
 
 function privateRateLimit(): number {
@@ -209,6 +209,43 @@ async function handlePrivateRpc(req: Request, res: Response): Promise<void> {
     // 写权限在**工具执行之前**、在 HTTP 入口处断言，而不是靠工具内部自觉。
     // 静态令牌是部署方显式开启的旧通道，不受此约束。
     const auth = res.locals.privateAuth as AuthOutcome | undefined;
+    // 受控账本写入工具独立门控（fail-closed）：
+    // 1. 未显式开启 ASHARE_ENABLE_LEDGER_WRITE_TOOL=1 时直接拒绝；
+    // 2. 仅接受已认证静态私有令牌或 OAuth `portfolio:admin` scope，绝不接受
+    //    `portfolio:read` 或 `research:append`（即使 ASHARE_OAUTH_REQUIRE_WRITE_SCOPE=0）。
+    if (LEDGER_WRITE_TOOL_NAMES.has(tool)) {
+      if (!ledgerWriteToolEnabled()) {
+        console.log(`[private] tool=${tool} status=denied reason=ledger_write_tool_disabled`);
+        res.status(403).json({
+          jsonrpc: '2.0',
+          id: body.id,
+          error: {
+            code: -32003,
+            message: 'ledger_write_tool_disabled: set ASHARE_ENABLE_LEDGER_WRITE_TOOL=1 to enable ledger write tools',
+          },
+        });
+        return;
+      }
+      if (!auth?.viaStatic && !hasAdminScope(auth?.scope)) {
+        console.log(`[private] tool=${tool} status=denied reason=insufficient_scope`);
+        const required = ['portfolio:admin'];
+        const challenge = oauthRuntime
+          ? wwwAuthenticate(oauthRuntime.config, 'insufficient_scope', required)
+          : 'Bearer error="insufficient_scope", error_description="token lacks portfolio:admin", scope="portfolio:admin"';
+        res.setHeader('WWW-Authenticate', challenge);
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(403).json({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: {
+            content: [{ type: 'text', text: 'insufficient_scope: this tool requires portfolio:admin' }],
+            isError: true,
+            _meta: { 'mcp/www_authenticate': [challenge] },
+          },
+        });
+        return;
+      }
+    }
     // 门控按**声明了写 scope 的工具集**判定（WRITE_SCOPE_TOOL_NAMES 由 definitions 的
     // securitySchemes 推导），而不是逐个点名：新增追加类工具（如结构化判断单元）只要声明
     // PRIVATE_APPEND_SCHEMES 就自动纳入，读 scope 令牌在 requireWriteScope 模式下永远进不来。
@@ -235,7 +272,7 @@ async function handlePrivateRpc(req: Request, res: Response): Promise<void> {
     try {
       const result = await dispatchPrivateTool(tool, args || {});
       // 只为审计记录工具名与结果，**不记录参数内容**（可能含账户细节）。
-      console.log(`[private] tool=${tool} status=ok`);
+      console.log(`[private] tool=${tool} status=${result?.isError ? 'tool_error' : 'ok'}`);
       res.json({ jsonrpc: '2.0', result, id: body.id });
     } catch (error: any) {
       // 只回传工具名与原因；不记录令牌、不记录参数内容。

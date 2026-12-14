@@ -1723,15 +1723,16 @@ function dataSourceOf(rows: EventRow[], _hasBaselineSnapshot: boolean): ReplayRe
  */
 export function replayAccount(
   db: DatabaseSync, accountId: string,
-  options: { asOf?: string; calendar?: SettlementCalendar } = {},
+  options: { asOf?: string; calendar?: SettlementCalendar; marketDb?: DatabaseSync | null } = {},
 ): ReplayResult {
   const id = requireText(accountId, 'account_id');
   const baseline = requireBaseline(db, id);
   const asOf = options.asOf ? assertYmd(options.asOf, 'as_of') : null;
+  const calendar = options.calendar ?? (options.marketDb ? settlementCalendarFromDb(options.marketDb) : undefined);
 
   const rows = loadReplayEvents(db, id, baseline.as_of, asOf ?? undefined);
 
-  const runner = seedRunner(db, baseline, { asOf, calendar: options.calendar });
+  const runner = seedRunner(db, baseline, { asOf, calendar });
   let currentDate: string | null = null;
   for (const row of rows) {
     if (row.occurred_on !== currentDate) {
@@ -1743,8 +1744,8 @@ export function replayAccount(
   if (asOf) runner.releaseUpTo(asOf);
 
   const state = runner.snapshot();
-  const previousTradingDay = asOf && options.calendar?.previousOpenDay
-    ? (options.calendar.previousOpenDay(asOf) ?? null)
+  const previousTradingDay = asOf && calendar?.previousOpenDay
+    ? (calendar.previousOpenDay(asOf) ?? null)
     : null;
   return {
     account_id: id,
@@ -1768,7 +1769,7 @@ export function replayAccount(
       last_event_date: runner.lastEventDate,
       from_snapshot: false,
       previous_trading_day: previousTradingDay,
-      sellable_basis: asOf && options.calendar?.previousOpenDay && previousTradingDay
+      sellable_basis: asOf && calendar?.previousOpenDay && previousTradingDay
         ? 'trade_calendar'
         : 'calendar_assumed',
     },
@@ -1783,7 +1784,10 @@ export function replayAccount(
  * 现金不得为负、数量不得为负、卖出不得超过持有、拆分比例为正、
  * 撤销不得悬空/重复/撤销撤销、事件 id 不得重复、基线之前不得有事件。
  */
-export function validateLedger(db: DatabaseSync, accountId: string): ValidateResult {
+export function validateLedger(
+  db: DatabaseSync, accountId: string,
+  options: { calendar?: SettlementCalendar; marketDb?: DatabaseSync | null } = {},
+): ValidateResult {
   const id = requireText(accountId, 'account_id');
   const baseline = readBaseline(db, id);
   const violations: LedgerViolation[] = [];
@@ -1851,7 +1855,8 @@ export function validateLedger(db: DatabaseSync, accountId: string): ValidateRes
 
   // 行为层检查：完整重放一遍，收集运行期违规。
   const rows = loadReplayEvents(db, id, baseline.as_of);
-  const runner = seedRunner(db, baseline);
+  const calendar = options.calendar ?? (options.marketDb ? settlementCalendarFromDb(options.marketDb) : undefined);
+  const runner = seedRunner(db, baseline, { asOf: null, calendar });
   let currentDate: string | null = null;
   for (const row of rows) {
     if (row.occurred_on !== currentDate) { runner.releaseUpTo(row.occurred_on); currentDate = row.occurred_on; }
@@ -2402,4 +2407,394 @@ export function confirmRealAccount(
     note: options.note ?? '',
     caveat: '确认只表示"用户声明该账本反映真实账户"，不改变账本来源标记；合成数据仍是合成数据。',
   };
+}
+
+// ---------------------------------------------------------------- 原子批量入账 + 完整性声明
+
+/** 批量事件输入：`account_id` 可省略，默认继承批次顶层的 `account_id`。 */
+export type RawLedgerEventInput = Omit<LedgerEventInput, 'account_id'> & {
+  account_id?: string;
+};
+
+export interface BatchCompletenessUpdate {
+  as_of: string;                  // YYYYMMDD
+  events_through?: string | null; // YYYYMMDD; defaults to as_of
+  unreported_trade_risk?: boolean;// defaults to false when explicitly updating completeness
+  recorded_by?: string;           // falls back to batch recorded_by
+  note?: string;
+}
+
+export interface RecordEventBatchInput {
+  account_id: string;
+  events?: RawLedgerEventInput[]; // optional (may be empty if only updating completeness)
+  completeness?: BatchCompletenessUpdate | null;
+  dry_run?: boolean;              // default true (SAFE BY DEFAULT!)
+  confirm?: boolean;              // required true when dry_run === false
+  recorded_by?: string;           // required non-empty when dry_run === false
+}
+
+export interface RecordEventBatchOptions {
+  marketDb?: DatabaseSync | null;
+  calendar?: SettlementCalendar;
+}
+
+export interface BatchPositionDiff {
+  ts_code: string;
+  quantity_before: number;
+  quantity_after: number;
+  quantity_delta: number;
+  sellable_before: number;
+  sellable_after: number;
+  sellable_delta: number;
+}
+
+export interface BatchReplayDiff {
+  cash_before_cents: number;
+  cash_after_cents: number;
+  cash_delta_cents: number;
+  settled_before_cents: number;
+  settled_after_cents: number;
+  unsettled_before_cents: number;
+  unsettled_after_cents: number;
+  wealth_before_cents: number;
+  wealth_after_cents: number;
+  wealth_delta_cents: number;
+  positions_diff: BatchPositionDiff[];
+}
+
+export type BatchConflictResult = Extract<RecordResult, { status: 'CONFLICT' }>;
+
+export interface RecordEventBatchResult {
+  ok: boolean;
+  committed: boolean;
+  dry_run: boolean;
+  account_id: string;
+  as_of: string;
+  confirmation_digest: string;
+  error?: 'event_conflict' | 'ledger_invariant_violation';
+  conflicts: BatchConflictResult[];
+  counts: { recorded: number; duplicate: number; conflict: number };
+  results: RecordResult[];
+  validation: ValidateResult | null;
+  before: ReplayResult;
+  after: ReplayResult | null;
+  diff: BatchReplayDiff | null;
+  completeness_before: AccountCompleteness | null;
+  completeness_after: AccountCompleteness | null;
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(',')}}`;
+}
+
+function buildReplayDiff(before: ReplayResult, after: ReplayResult): BatchReplayDiff {
+  const beforePos = new Map(before.positions.map(p => [p.ts_code, p]));
+  const afterPos = new Map(after.positions.map(p => [p.ts_code, p]));
+  const allCodes = [...new Set([...beforePos.keys(), ...afterPos.keys()])].sort();
+  const positionsDiff: BatchPositionDiff[] = [];
+  for (const code of allCodes) {
+    const b = beforePos.get(code);
+    const a = afterPos.get(code);
+    const qtyBefore = b?.quantity ?? 0;
+    const qtyAfter = a?.quantity ?? 0;
+    const sellBefore = b?.sellable_quantity ?? 0;
+    const sellAfter = a?.sellable_quantity ?? 0;
+    if (qtyBefore !== qtyAfter || sellBefore !== sellAfter) {
+      positionsDiff.push({
+        ts_code: code,
+        quantity_before: qtyBefore,
+        quantity_after: qtyAfter,
+        quantity_delta: qtyAfter - qtyBefore,
+        sellable_before: sellBefore,
+        sellable_after: sellAfter,
+        sellable_delta: sellAfter - sellBefore,
+      });
+    }
+  }
+  return {
+    cash_before_cents: before.cash.balance_cents,
+    cash_after_cents: after.cash.balance_cents,
+    cash_delta_cents: after.cash.balance_cents - before.cash.balance_cents,
+    settled_before_cents: before.cash.settled_cents,
+    settled_after_cents: after.cash.settled_cents,
+    unsettled_before_cents: before.cash.unsettled_cents,
+    unsettled_after_cents: after.cash.unsettled_cents,
+    wealth_before_cents: before.cash.wealth_cents,
+    wealth_after_cents: after.cash.wealth_cents,
+    wealth_delta_cents: after.cash.wealth_cents - before.cash.wealth_cents,
+    positions_diff: positionsDiff,
+  };
+}
+
+/**
+ * 在单个 `BEGIN IMMEDIATE` 事务内原子执行一批账本事件与可选的完整性声明更新：
+ * - 默认 `dry_run: true`（安全预演，执行全部写入、不变量检验与前后重放对比后回滚）；
+ * - `dry_run: false` 必须显式提供 `confirm: true` 与非空 `recorded_by`；
+ * - 任一事件冲突（`CONFLICT`）或事务内 `validateLedger` 失败即立刻 `ROLLBACK`；
+ * - 幂等重复（`DUPLICATE`，同 `event_id` 同内容哈希）允许通过并如实报告；
+ * - `completeness` 在所有 `recordOne` 之后写入，避免被 `recordOne` 的回溯风险标红覆盖。
+ */
+export function recordEventBatchAtomic(
+  portfolioDb: DatabaseSync,
+  input: RecordEventBatchInput,
+  options: RecordEventBatchOptions = {},
+): RecordEventBatchResult {
+  const accountId = requireText(input.account_id, 'account_id');
+  const rawEvents = input.events ?? [];
+  if (!Array.isArray(rawEvents)) throw new Error('events 必须是数组');
+  const rawCompleteness = input.completeness ?? null;
+  if (rawEvents.length === 0 && !rawCompleteness) {
+    throw new Error('ledger_batch_empty: 至少需要一条事件或一条 completeness 更新');
+  }
+
+  const dryRun = input.dry_run !== false;
+  const batchRecordedBy = typeof input.recorded_by === 'string' ? input.recorded_by.trim() : '';
+  if (!dryRun) {
+    if (input.confirm !== true) {
+      throw new Error('ledger_batch_confirmation_required: 提交账本变更必须显式设置 confirm: true');
+    }
+    if (!batchRecordedBy) {
+      throw new Error('ledger_batch_recorded_by_required: 提交账本变更必须提供非空 recorded_by');
+    }
+  }
+
+  const normalizedCompleteness = rawCompleteness
+    ? (() => {
+        const asOf = assertYmd(rawCompleteness.as_of, 'completeness.as_of');
+        const eventsThroughRaw = rawCompleteness.events_through;
+        const eventsThrough =
+          eventsThroughRaw === undefined || eventsThroughRaw === null || String(eventsThroughRaw).trim() === ''
+            ? asOf
+            : assertYmd(String(eventsThroughRaw).trim(), 'completeness.events_through');
+        if (eventsThrough > asOf) {
+          throw new Error(`reported_events_through (${eventsThrough}) 不能晚于 as_of (${asOf})`);
+        }
+        const unreportedTradeRisk = rawCompleteness.unreported_trade_risk === true;
+        const recordedBy = (rawCompleteness.recorded_by ?? '').trim() || batchRecordedBy;
+        const note = rawCompleteness.note === undefined || rawCompleteness.note === null ? '' : String(rawCompleteness.note);
+        return {
+          as_of: asOf,
+          events_through: eventsThrough,
+          unreported_trade_risk: unreportedTradeRisk,
+          recorded_by: recordedBy,
+          note,
+        };
+      })()
+    : null;
+
+  const calendar = options.calendar ?? (options.marketDb ? settlementCalendarFromDb(options.marketDb) : undefined);
+  const normalized: NormalizedEvent[] = [];
+  for (const [index, raw] of rawEvents.entries()) {
+    if (raw.account_id !== undefined && raw.account_id !== null && String(raw.account_id).trim() !== '' && String(raw.account_id).trim() !== accountId) {
+      throw new Error(`第 ${index + 1} 条事件的 account_id=${raw.account_id} 与 account_id=${accountId} 不一致`);
+    }
+    try {
+      normalized.push(normalizeEvent({ ...raw, account_id: accountId }, { calendar }));
+    } catch (error: any) {
+      throw new Error(`第 ${index + 1} 条事件校验失败：${error?.message ?? error}`);
+    }
+  }
+
+  const digestPayload = {
+    account_id: accountId,
+    normalized_events: normalized.map(ev => ({
+      event_id: ev.event_id,
+      account_id: ev.account_id,
+      event_type: ev.event_type,
+      occurred_on: ev.occurred_on,
+      settled_on: ev.settled_on,
+      ts_code: ev.ts_code,
+      quantity: ev.quantity,
+      price_milli: ev.price_milli,
+      gross_cents: ev.gross_cents,
+      fee_cents: ev.fee_cents,
+      tax_cents: ev.tax_cents,
+      cash_delta_cents: ev.cash_delta_cents,
+      ratio_num: ev.ratio_num,
+      ratio_den: ev.ratio_den,
+      reverses_event_id: ev.reverses_event_id,
+      note: ev.note,
+      source: ev.source,
+    })),
+    completeness: normalizedCompleteness
+      ? {
+          as_of: normalizedCompleteness.as_of,
+          events_through: normalizedCompleteness.events_through,
+          unreported_trade_risk: normalizedCompleteness.unreported_trade_risk,
+          note: normalizedCompleteness.note,
+        }
+      : null,
+  };
+  const confirmationDigest = createHash('sha256').update(canonicalJson(digestPayload), 'utf8').digest('hex');
+
+  portfolioDb.exec('BEGIN IMMEDIATE');
+  let txOpen = true;
+  const rollbackQuietly = () => {
+    if (!txOpen) return;
+    txOpen = false;
+    try { portfolioDb.exec('ROLLBACK'); } catch { /* transaction may already be closed */ }
+  };
+  const commitTx = () => {
+    if (!txOpen) return;
+    txOpen = false;
+    portfolioDb.exec('COMMIT');
+  };
+
+  try {
+    const baseline = requireBaseline(portfolioDb, accountId);
+    const latestExistingRow = portfolioDb.prepare(
+      'SELECT MAX(occurred_on) AS max_occurred_on FROM account_event WHERE account_id = ?',
+    ).get(accountId) as { max_occurred_on?: string | null } | undefined;
+
+    const dateCandidates: string[] = [baseline.as_of];
+    if (latestExistingRow?.max_occurred_on && YMD.test(latestExistingRow.max_occurred_on)) {
+      dateCandidates.push(latestExistingRow.max_occurred_on);
+    }
+    if (normalizedCompleteness && YMD.test(normalizedCompleteness.as_of)) {
+      dateCandidates.push(normalizedCompleteness.as_of);
+    }
+    for (const ev of normalized) {
+      if (YMD.test(ev.occurred_on)) dateCandidates.push(ev.occurred_on);
+    }
+    const evalAsOf = dateCandidates.sort().at(-1)!;
+
+    const completenessBefore = readAccountCompleteness(portfolioDb, accountId);
+    const beforeReplay = replayAccount(portfolioDb, accountId, { asOf: evalAsOf, calendar });
+
+    const results: RecordResult[] = [];
+    const conflicts: BatchConflictResult[] = [];
+    const counts = { recorded: 0, duplicate: 0, conflict: 0 };
+
+    for (const ev of normalized) {
+      const res = recordOne(portfolioDb, ev);
+      results.push(res);
+      if (res.status === 'CONFLICT') {
+        conflicts.push(res);
+        counts.conflict += 1;
+        rollbackQuietly();
+        return {
+          ok: false,
+          committed: false,
+          dry_run: dryRun,
+          account_id: accountId,
+          as_of: evalAsOf,
+          confirmation_digest: confirmationDigest,
+          error: 'event_conflict',
+          conflicts,
+          counts,
+          results,
+          validation: null,
+          before: beforeReplay,
+          after: null,
+          diff: null,
+          completeness_before: completenessBefore,
+          completeness_after: null,
+        };
+      }
+      if (res.status === 'RECORDED') counts.recorded += 1;
+      else counts.duplicate += 1;
+    }
+
+    const validation = validateLedger(portfolioDb, accountId, { calendar });
+    if (!validation.ok) {
+      rollbackQuietly();
+      return {
+        ok: false,
+        committed: false,
+        dry_run: dryRun,
+        account_id: accountId,
+        as_of: evalAsOf,
+        confirmation_digest: confirmationDigest,
+        error: 'ledger_invariant_violation',
+        conflicts,
+        counts,
+        results,
+        validation,
+        before: beforeReplay,
+        after: null,
+        diff: null,
+        completeness_before: completenessBefore,
+        completeness_after: null,
+      };
+    }
+
+    if (normalizedCompleteness) {
+      const nowIso = new Date().toISOString();
+      const unreportedFlag = normalizedCompleteness.unreported_trade_risk ? 1 : 0;
+      const lastReconciledAt = normalizedCompleteness.unreported_trade_risk ? null : nowIso;
+      const effectiveRecordedBy = normalizedCompleteness.recorded_by || batchRecordedBy || 'dry_run_preview';
+      portfolioDb.exec(PORTFOLIO_COMPLETENESS_SCHEMA);
+      portfolioDb.prepare(`INSERT INTO account_completeness
+        (account_id, as_of, last_user_reconciled_at, reported_events_through, unreported_trade_risk, note, updated_at, recorded_by)
+        VALUES (?,?,?,?,?,?,?,?)
+        ON CONFLICT(account_id) DO UPDATE SET
+          as_of = excluded.as_of,
+          last_user_reconciled_at = excluded.last_user_reconciled_at,
+          reported_events_through = excluded.reported_events_through,
+          unreported_trade_risk = excluded.unreported_trade_risk,
+          note = excluded.note,
+          updated_at = excluded.updated_at,
+          recorded_by = excluded.recorded_by`).run(
+        accountId,
+        normalizedCompleteness.as_of,
+        lastReconciledAt,
+        normalizedCompleteness.events_through,
+        unreportedFlag,
+        normalizedCompleteness.note,
+        nowIso,
+        effectiveRecordedBy,
+      );
+    }
+
+    const completenessAfter = readAccountCompleteness(portfolioDb, accountId);
+    const afterReplay = replayAccount(portfolioDb, accountId, { asOf: evalAsOf, calendar });
+    const diff = buildReplayDiff(beforeReplay, afterReplay);
+
+    if (dryRun) {
+      rollbackQuietly();
+      return {
+        ok: true,
+        committed: false,
+        dry_run: true,
+        account_id: accountId,
+        as_of: evalAsOf,
+        confirmation_digest: confirmationDigest,
+        conflicts,
+        counts,
+        results,
+        validation,
+        before: beforeReplay,
+        after: afterReplay,
+        diff,
+        completeness_before: completenessBefore,
+        completeness_after: completenessAfter,
+      };
+    }
+
+    commitTx();
+    return {
+      ok: true,
+      committed: true,
+      dry_run: false,
+      account_id: accountId,
+      as_of: evalAsOf,
+      confirmation_digest: confirmationDigest,
+      conflicts,
+      counts,
+      results,
+      validation,
+      before: beforeReplay,
+      after: afterReplay,
+      diff,
+      completeness_before: completenessBefore,
+      completeness_after: completenessAfter,
+    };
+  } catch (error) {
+    rollbackQuietly();
+    throw error;
+  }
 }

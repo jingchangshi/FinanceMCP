@@ -54,6 +54,12 @@ export function hasWriteScope(scope: string | undefined, config: OAuthConfig): b
   return scopes.has(config.writeScope) || scopes.has('portfolio:admin');
 }
 
+/** 令牌是否被授予受控账本管理权限：仅认 `portfolio:admin`，绝不接受 `portfolio:read` 或 `research:append`。 */
+export function hasAdminScope(scope: string | undefined): boolean {
+  const scopes = new Set((scope ?? '').split(' ').filter(Boolean));
+  return scopes.has('portfolio:admin');
+}
+
 /**
  * 构造 RFC 6750 / RFC 9728 的 `WWW-Authenticate` 提示。
  *
