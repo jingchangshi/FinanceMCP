@@ -72,7 +72,8 @@ def _s5_rebalance_report() -> dict:
             "min_leg_notional_cny": 1000,
             "defensive_reservoir_mode": "CASH_EQUIVALENT",
             "defensive_key": "CASH_EQUIVALENT",
-            "etf_premium_guard_bps": 250,
+            "etf_premium_guard_bps": 400,
+            "etf_premium_hysteresis_unlock_bps": 150,
             "etf_nav_max_lag_trade_days": 3,
             "buy_chase_guard_bps": 200,
         },
@@ -256,7 +257,8 @@ def _s5_hold_off_cadence_report(*, all_cash: bool) -> dict:
             "min_leg_notional_cny": 1000,
             "defensive_reservoir_mode": "CASH_EQUIVALENT",
             "defensive_key": "CASH_EQUIVALENT",
-            "etf_premium_guard_bps": 250,
+            "etf_premium_guard_bps": 400,
+            "etf_premium_hysteresis_unlock_bps": 150,
             "etf_nav_max_lag_trade_days": 3,
             "buy_chase_guard_bps": 200,
         },
@@ -606,6 +608,8 @@ class TestS5Feishu(unittest.TestCase):
         self.assertIn("停牌按前收盘冻结", vis)
         self.assertIn("需先赎回天天宝货基后买入", md)
         self.assertIn("盘间仅清退非策略存量持仓", md)
+        self.assertIn("+4.0%", vis)
+        self.assertIn("+1.5%", vis)
         self.assertEqual(len(sections["sections"]["持仓判断"]["holdings"]), 5)
 
     def test_glide_tranche_executed_pending_advance_status_is_humanized(self):

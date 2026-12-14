@@ -183,34 +183,90 @@ export interface EastmoneyFundNavRow {
   adj_nav: number | null;
 }
 
+export interface FetchEastmoneyFundNavOptions {
+  /** YYYYMMDD inclusive start date filter passed to Eastmoney lsjz. */
+  startDate?: string;
+  /** YYYYMMDD inclusive end date filter passed to Eastmoney lsjz. */
+  endDate?: string;
+  /** Maximum number of 20-row pages to fetch (default: ceil(limit / 20)). */
+  maxPages?: number;
+  /** Polite inter-page delay in milliseconds when paginating (default: 30ms). */
+  pageDelayMs?: number;
+}
+
+const EASTMONEY_LSJZ_MAX_PAGE_SIZE = 20;
+
 export async function fetchEastmoneyFundNav(
   tsCode: string,
   pageSize = 20,
+  options: FetchEastmoneyFundNavOptions = {},
 ): Promise<EastmoneyFundNavRow[]> {
   const { code } = parseTsCode(tsCode);
   if (!/^\d{6}$/.test(code)) return [];
-  const url = `https://api.fund.eastmoney.com/f10/lsjz?fundCode=${code}&pageIndex=1&pageSize=${pageSize}`;
-  const json = await fetchJsonWithRetry(url, {
-    ...HEADERS,
-    Referer: 'https://fundf10.eastmoney.com/',
-  });
-  const list: any[] = Array.isArray(json?.Data?.LSJZList) ? json.Data.LSJZList : [];
-  const out: EastmoneyFundNavRow[] = [];
-  for (const item of list) {
-    const navDate = normalizeYmd(item.FSRQ);
-    const unitNav = positiveOrNull(item.DWJZ);
-    if (!navDate || unitNav === null) continue;
-    const accumNav = positiveOrNull(item.LJJZ);
-    out.push({
-      ts_code: tsCode,
-      ann_date: null,
-      nav_date: navDate,
-      unit_nav: unitNav,
-      accum_nav: accumNav,
-      adj_nav: accumNav ?? unitNav,
+  const targetRows = Math.max(1, Math.floor(Number.isFinite(pageSize) ? pageSize : 20));
+  const perPage = Math.min(EASTMONEY_LSJZ_MAX_PAGE_SIZE, targetRows);
+  const maxPages = Math.max(
+    1,
+    Math.floor(options.maxPages ?? Math.ceil(targetRows / perPage)),
+  );
+  const startDate = options.startDate && /^\d{8}$/.test(options.startDate) ? options.startDate : null;
+  const endDate = options.endDate && /^\d{8}$/.test(options.endDate) ? options.endDate : null;
+  const pageDelayMs = options.pageDelayMs !== undefined ? Math.max(0, options.pageDelayMs) : 30;
+  const dateQuery =
+    (startDate ? `&startDate=${toIsoDate(startDate)}` : '')
+    + (endDate ? `&endDate=${toIsoDate(endDate)}` : '');
+
+  const byDate = new Map<string, EastmoneyFundNavRow>();
+  let totalCount: number | null = null;
+
+  for (let page = 1; page <= maxPages; page++) {
+    const url = `https://api.fund.eastmoney.com/f10/lsjz?fundCode=${code}&pageIndex=${page}&pageSize=${perPage}${dateQuery}`;
+    const json = await fetchJsonWithRetry(url, {
+      ...HEADERS,
+      Referer: 'https://fundf10.eastmoney.com/',
     });
+    if (totalCount === null && json?.TotalCount != null) {
+      const tc = Number(json.TotalCount);
+      if (Number.isFinite(tc) && tc > 0) totalCount = tc;
+    }
+    const list: any[] = Array.isArray(json?.Data?.LSJZList) ? json.Data.LSJZList : [];
+    if (list.length === 0) break;
+
+    let addedThisPage = 0;
+    let earliestOnPage: string | null = null;
+    for (const item of list) {
+      const navDate = normalizeYmd(item.FSRQ);
+      const unitNav = positiveOrNull(item.DWJZ);
+      if (!navDate || unitNav === null) continue;
+      if (earliestOnPage === null || navDate < earliestOnPage) earliestOnPage = navDate;
+      if (startDate && navDate < startDate) continue;
+      if (endDate && navDate > endDate) continue;
+      if (!byDate.has(navDate)) {
+        const accumNav = positiveOrNull(item.LJJZ);
+        byDate.set(navDate, {
+          ts_code: tsCode,
+          ann_date: null,
+          nav_date: navDate,
+          unit_nav: unitNav,
+          accum_nav: accumNav,
+          adj_nav: accumNav ?? unitNav,
+        });
+        addedThisPage += 1;
+      }
+    }
+
+    if (byDate.size >= targetRows) break;
+    if (totalCount !== null && page * perPage >= totalCount) break;
+    if (list.length < perPage) break;
+    if (startDate && earliestOnPage !== null && earliestOnPage < startDate) break;
+    if (addedThisPage === 0) break;
+
+    if (page < maxPages && pageDelayMs > 0) {
+      await new Promise(r => setTimeout(r, pageDelayMs));
+    }
   }
-  return out;
+
+  return [...byDate.values()];
 }
 
 export interface EastmoneyFinancialRow {

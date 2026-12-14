@@ -347,9 +347,9 @@ test('E2E S5 engine on ¥69,052 portfolio: Scheme B, legacy exit, T+1 lock, +3.0
         });
         adjRows.push({ ts_code: code, trade_date: d, adj_factor: 1.0 });
         if (d <= asOf) {
-          // Give 518880.SH (gold, typically high HRP weight) a +3.0% (+300bps) premium on asOf
+          // Give 518880.SH (gold, typically high HRP weight) a +4.5% (+450bps > +400bps limit) premium on asOf
           const nav = (code === '518880.SH' && d === asOf)
-            ? Number((px / 1.03).toFixed(4))
+            ? Number((px / 1.045).toFixed(4))
             : px;
           navRows.push({
             ts_code: code,
@@ -470,10 +470,10 @@ test('E2E S5 engine on ¥69,052 portfolio: Scheme B, legacy exit, T+1 lock, +3.0
       'expected 560390.SH skipped due to T+1 lock',
     );
 
-    // 518880.SH +3.0% premium blocked
+    // 518880.SH +4.5% premium blocked (> 400bps execution-overlay limit)
     assert.ok(
-      shadowReport.blocked_buys.some(b => b.ts_code === '518880.SH' && b.reason === 'ETF_PREMIUM_ABOVE_250BPS'),
-      'expected 518880.SH blocked for +3.0% premium (> 250bps)',
+      shadowReport.blocked_buys.some(b => b.ts_code === '518880.SH' && b.reason === 'ETF_PREMIUM_ABOVE_LIMIT'),
+      'expected 518880.SH blocked for +4.5% premium (> 400bps)',
     );
     assert.equal(shadowReport.legs.some(l => l.side === 'BUY' && l.ts_code === '518880.SH'), false);
 
@@ -1077,10 +1077,11 @@ test('P0-1 Execution-layer same-index substitutes: pure L0 SHA-256, 4 objective 
   const pDb = openPortfolioDb(subPortPath, { marketPath: subAsharePath });
 
   try {
-    const { days, calRows } = buildFullMonthCalendar('20260701', 90);
+    // 130 trading days so after excluding first 40 post-IPO days, >= 60 steady-state days remain before asOf
+    const { days, calRows } = buildFullMonthCalendar('20260401', 130);
     upsertRows(aDb, 'trade_cal', ['cal_date', 'is_open', 'pretrade_date'], calRows);
     let asOf = null;
-    for (let i = 66; i < days.length - 1; i++) {
+    for (let i = 105; i < days.length - 1; i++) {
       if (lastTradingDayOfMonth(aDb, days[i])?.last) {
         asOf = days[i];
         break;
@@ -1094,12 +1095,14 @@ test('P0-1 Execution-layer same-index substitutes: pure L0 SHA-256, 4 objective 
 
     // Force 159337.SZ to fail 20d turnover (null amount -> fail-safe false)
     aDb.prepare('UPDATE fund_daily SET amount = NULL WHERE ts_code = ? AND trade_date = ?').run('159337.SZ', asOf);
-    // Force 159205.SZ to have high tracking error (> 0.02 annualized)
-    const teRows = aDb.prepare('SELECT trade_date, close FROM fund_daily WHERE ts_code = ? AND trade_date <= ? ORDER BY trade_date ASC').all('159205.SZ', asOf);
-    const updStmt = aDb.prepare('UPDATE fund_daily SET close = ? WHERE ts_code = ? AND trade_date = ?');
+    // Force 159205.SZ to have high steady-state unit_nav tracking error (> 1.5% annualized)
+    const teRows = aDb.prepare('SELECT nav_date, unit_nav FROM fund_nav WHERE ts_code = ? AND nav_date <= ? ORDER BY nav_date ASC').all('159205.SZ', asOf);
+    const updNavStmt = aDb.prepare('UPDATE fund_nav SET unit_nav = ?, accum_nav = ?, adj_nav = ? WHERE ts_code = ? AND nav_date = ?');
+    const updCloseStmt = aDb.prepare('UPDATE fund_daily SET close = ? WHERE ts_code = ? AND trade_date = ?');
     for (let i = 0; i < teRows.length; i++) {
-      const alt = Number((teRows[i].close * (i % 2 === 0 ? 1.03 : 0.97)).toFixed(4));
-      updStmt.run(alt, '159205.SZ', teRows[i].trade_date);
+      const alt = Number((teRows[i].unit_nav * (i % 2 === 0 ? 1.01 : 0.99)).toFixed(4));
+      updNavStmt.run(alt, alt, alt, '159205.SZ', teRows[i].nav_date);
+      updCloseStmt.run(alt, '159205.SZ', teRows[i].nav_date);
     }
 
     // Hold substitute 159330.SZ + canonical 510300.SH overweight -> trim should sell canonical 510300.SH first!
@@ -1633,12 +1636,12 @@ test('P0-3, P0-4, P0-5, P0-7, P0-8: EXIT_LEGACY_ONLY, odd-lot liquidation, unman
     assert.equal(sameNavCheck.close_used_date, dLag);
     assert.equal(sameNavCheck.buy_blocked, false);
 
-    // Inject +300 bps premium 2 days ago, then +120 bps on nonMonthEnd (under 250bps, but > 100bps hysteresis unlock!)
+    // Inject +450 bps premium 2 days ago (> 400bps limit), then +180 bps on nonMonthEnd (under 400bps, but > 150bps hysteresis unlock!)
     const spikeDay = days[nmeIdx - 2];
     const spikeClose = aDb.prepare('SELECT close FROM fund_daily WHERE ts_code = ? AND trade_date = ?').get('510880.SH', spikeDay).close;
-    aDb.prepare('UPDATE fund_nav SET unit_nav = ? WHERE ts_code = ? AND nav_date = ?').run(Number((spikeClose / 1.03).toFixed(4)), '510880.SH', spikeDay);
+    aDb.prepare('UPDATE fund_nav SET unit_nav = ? WHERE ts_code = ? AND nav_date = ?').run(Number((spikeClose / 1.045).toFixed(4)), '510880.SH', spikeDay);
     const cur510880Close = closeMap.get('510880.SH');
-    aDb.prepare('UPDATE fund_nav SET unit_nav = ? WHERE ts_code = ? AND nav_date = ?').run(Number((cur510880Close / 1.012).toFixed(4)), '510880.SH', nonMonthEnd);
+    aDb.prepare('UPDATE fund_nav SET unit_nav = ? WHERE ts_code = ? AND nav_date = ?').run(Number((cur510880Close / 1.018).toFixed(4)), '510880.SH', nonMonthEnd);
 
     // Pick next month-end for full rebalance checks (P0-4 hysteresis, P0-5 B2 suspended freeze, P0-7 redemption flag)
     let monthEnd = null;
@@ -1653,8 +1656,8 @@ test('P0-3, P0-4, P0-5, P0-7, P0-8: EXIT_LEGACY_ONLY, odd-lot liquidation, unman
     const meSpike = days[meIdx - 2];
     const meSpikeClose = aDb.prepare('SELECT close FROM fund_daily WHERE ts_code = ? AND trade_date = ?').get('510880.SH', meSpike).close;
     const meClose = aDb.prepare('SELECT close FROM fund_daily WHERE ts_code = ? AND trade_date = ?').get('510880.SH', monthEnd).close;
-    aDb.prepare('UPDATE fund_nav SET unit_nav = ? WHERE ts_code = ? AND nav_date = ?').run(Number((meSpikeClose / 1.03).toFixed(4)), '510880.SH', meSpike);
-    aDb.prepare('UPDATE fund_nav SET unit_nav = ? WHERE ts_code = ? AND nav_date = ?').run(Number((meClose / 1.012).toFixed(4)), '510880.SH', monthEnd);
+    aDb.prepare('UPDATE fund_nav SET unit_nav = ? WHERE ts_code = ? AND nav_date = ?').run(Number((meSpikeClose / 1.045).toFixed(4)), '510880.SH', meSpike);
+    aDb.prepare('UPDATE fund_nav SET unit_nav = ? WHERE ts_code = ? AND nav_date = ?').run(Number((meClose / 1.018).toFixed(4)), '510880.SH', monthEnd);
 
     // P0-5 B2: Suspend 159985.SZ on monthEnd (delete asOf bar), while holding 518880.SH active and 159985.SZ NOT held,
     // AND suspend held 518880.SH to test frozen weight scaling!

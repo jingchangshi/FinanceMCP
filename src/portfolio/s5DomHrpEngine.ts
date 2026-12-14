@@ -109,11 +109,21 @@ export interface S5SubstituteDiagnostic {
   checks: {
     super_etf_whitelist: boolean;
     avg_20d_turnover_cny: number | null;
+    avg_20d_amount_cny: number | null;
+    min_20d_single_day_amount_cny: number | null;
     turnover_ok: boolean;
     nav_guard_ok: boolean;
     hysteresis_ok: boolean;
+    te_basis: 'unit_nav' | 'close_5d_fallback';
     tracking_error_annualized: number | null;
+    tracking_error_annualized_pct: number | null;
+    nav_te_annualized_pct: number | null;
+    fallback_5d_close_te_pct: number | null;
     tracking_error_overlap_days: number;
+    fallback_5d_periods: number;
+    mean_abs_close_nav_dev_bps: number | null;
+    close_nav_dev_ok: boolean;
+    ipo_days_excluded: number;
     tracking_error_ok: boolean;
   };
   rejection_reasons: string[];
@@ -153,6 +163,8 @@ export interface S5DomHrpReport {
     defensive_reservoir_mode: S5DefensiveReservoirMode;
     defensive_key: string;
     etf_premium_guard_bps: number;
+    etf_premium_hysteresis_unlock_bps: number;
+    etf_premium_hysteresis_consecutive_closes: number;
     etf_nav_max_lag_trade_days: number;
     buy_chase_guard_bps: number;
   };
@@ -244,7 +256,6 @@ export type S5TransitionGlideOutput = S5TransitionState & {
 };
 
 const MAX_GLIDE_LEGS_PER_TRANCHE = 10;
-const HYSTERESIS_UNLOCK_MAX_PREMIUM_BPS = 100;
 const HYSTERESIS_WINDOW_SESSIONS = 5;
 
 const NON_ACTIONABLE_BLOCKED_BUY_REASONS = new Set<S5BlockedBuy['reason']>([
@@ -570,6 +581,8 @@ function evaluateEtfBuyNavAndHysteresis(
   asOf: string,
   maxPremiumBps: number,
   maxLagTradeDays: number,
+  hysteresisUnlockMaxPremiumBps: number = S5_EXECUTION_OVERLAY_THRESHOLDS.premium_hysteresis_unlock_max_bps,
+  hysteresisConsecutiveCloses: number = S5_EXECUTION_OVERLAY_THRESHOLDS.premium_hysteresis_consecutive_closes,
 ): {
   blocked: boolean;
   reason: S5BlockedBuy['reason'] | null;
@@ -634,15 +647,15 @@ function evaluateEtfBuyNavAndHysteresis(
       }
     }
 
-    const latestTwo = distinctChecks.slice(-2);
+    const requiredCloses = Math.max(1, hysteresisConsecutiveCloses);
+    const latestRequired = distinctChecks.slice(-requiredCloses);
     const unlocked =
-      latestTwo.length === 2
-      && latestTwo[1].date === asOf
-      && latestTwo[0].nav_date !== null
-      && latestTwo[1].nav_date !== null
-      && latestTwo[0].nav_date !== latestTwo[1].nav_date
-      && latestTwo.every(
-        c => !c.nav_stale && c.premium_bps !== null && c.premium_bps <= HYSTERESIS_UNLOCK_MAX_PREMIUM_BPS,
+      latestRequired.length === requiredCloses
+      && latestRequired[latestRequired.length - 1].date === asOf
+      && latestRequired.every(c => c.nav_date !== null)
+      && new Set(latestRequired.map(c => c.nav_date)).size === requiredCloses
+      && latestRequired.every(
+        c => !c.nav_stale && c.premium_bps !== null && c.premium_bps <= hysteresisUnlockMaxPremiumBps,
       );
     if (!unlocked) {
       return {
@@ -657,21 +670,137 @@ function evaluateEtfBuyNavAndHysteresis(
   return { blocked: false, reason: null, navCheck, hysteresisLocked: false };
 }
 
-function compute20dAvgTurnoverCny(db: DatabaseSync, tsCode: string, asOf: string): number | null {
+function compute20dTurnoverStats(
+  db: DatabaseSync,
+  tsCode: string,
+  asOf: string,
+): { avg_20d_amount_cny: number | null; min_20d_single_day_amount_cny: number | null } {
   const hasFundDaily = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fund_daily'").get();
-  if (!hasFundDaily) return null;
+  if (!hasFundDaily) return { avg_20d_amount_cny: null, min_20d_single_day_amount_cny: null };
   const rows = db.prepare(
     `SELECT amount FROM fund_daily
      WHERE ts_code = ? AND trade_date <= ? AND close > 0 AND (vol IS NULL OR vol > 0)
      ORDER BY trade_date DESC LIMIT 20`,
   ).all(tsCode, asOf) as Array<{ amount: number | null }>;
-  if (rows.length < 20) return null;
+  if (rows.length < 20) return { avg_20d_amount_cny: null, min_20d_single_day_amount_cny: null };
   let sumCny = 0;
+  let minCny = Number.POSITIVE_INFINITY;
   for (const r of rows) {
-    if (r.amount === null || !Number.isFinite(r.amount) || r.amount < 0) return null;
-    sumCny += Number(r.amount) * 1000;
+    if (r.amount === null || !Number.isFinite(r.amount) || r.amount < 0) {
+      return { avg_20d_amount_cny: null, min_20d_single_day_amount_cny: null };
+    }
+    const amtCny = Number(r.amount) * 1000;
+    sumCny += amtCny;
+    if (amtCny < minCny) minCny = amtCny;
   }
-  return Math.round((sumCny / rows.length) * 100) / 100;
+  return {
+    avg_20d_amount_cny: Math.round((sumCny / rows.length) * 100) / 100,
+    min_20d_single_day_amount_cny: Number.isFinite(minCny) ? Math.round(minCny * 100) / 100 : null,
+  };
+}
+
+function ymdCalendarDaysDiff(startYmd: string, endYmd: string): number {
+  const msA = Date.UTC(+startYmd.slice(0, 4), +startYmd.slice(4, 6) - 1, +startYmd.slice(6, 8));
+  const msB = Date.UTC(+endYmd.slice(0, 4), +endYmd.slice(4, 6) - 1, +endYmd.slice(6, 8));
+  return Math.round((msB - msA) / 86_400_000);
+}
+
+function sampleStd(values: readonly number[]): number | null {
+  const n = values.length;
+  if (n < 2) return null;
+  const mean = values.reduce((s, x) => s + x, 0) / n;
+  let sqSum = 0;
+  for (const x of values) {
+    const dev = x - mean;
+    sqSum += dev * dev;
+  }
+  return Math.sqrt(sqSum / (n - 1));
+}
+
+function resolveSubstituteSteadyStateStartDate(
+  db: DatabaseSync,
+  subCode: string,
+  asOf: string,
+  excludeIpoDays: number,
+): { stillInIpo: boolean; steadyStateStartDate: string | null; excludedDays: number } {
+  if (excludeIpoDays <= 0) {
+    return { stillInIpo: false, steadyStateStartDate: null, excludedDays: 0 };
+  }
+  const hasFundBasic = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fund_basic'").get();
+  const hasCal = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trade_cal'").get();
+
+  if (hasFundBasic) {
+    const basicRow = db.prepare('SELECT list_date FROM fund_basic WHERE ts_code = ?').get(subCode) as
+      | { list_date?: string | null }
+      | undefined;
+    const listDate = basicRow?.list_date ? String(basicRow.list_date).trim() : '';
+    if (/^\d{8}$/.test(listDate) && listDate <= asOf) {
+      if (hasCal) {
+        const minCalRow = db.prepare('SELECT MIN(cal_date) AS d FROM trade_cal WHERE is_open = 1').get() as
+          | { d?: string | null }
+          | undefined;
+        const minCalDate = minCalRow?.d ? String(minCalRow.d) : null;
+        if (minCalDate && listDate < minCalDate && ymdCalendarDaysDiff(listDate, minCalDate) >= excludeIpoDays * 2) {
+          // Listed well before the start of our local calendar: all local rows are already steady-state.
+          return { stillInIpo: false, steadyStateStartDate: null, excludedDays: 0 };
+        }
+        if (!minCalDate || listDate >= minCalDate) {
+          const calRows = db.prepare(
+            'SELECT cal_date FROM trade_cal WHERE is_open = 1 AND cal_date >= ? AND cal_date <= ? ORDER BY cal_date ASC LIMIT ?',
+          ).all(listDate, asOf, excludeIpoDays + 1) as Array<{ cal_date: string }>;
+          if (calRows.length <= excludeIpoDays) {
+            return { stillInIpo: true, steadyStateStartDate: null, excludedDays: calRows.length };
+          }
+          return {
+            stillInIpo: false,
+            steadyStateStartDate: calRows[excludeIpoDays].cal_date,
+            excludedDays: excludeIpoDays,
+          };
+        }
+      }
+    }
+  }
+
+  // Fallback when list_date is unknown: exclude the substitute's first `excludeIpoDays` observed dates.
+  const obsSet = new Set<string>();
+  const hasFundDaily = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fund_daily'").get();
+  const hasFundNav = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fund_nav'").get();
+  if (hasFundDaily) {
+    const rows = db.prepare(
+      `SELECT trade_date FROM fund_daily
+       WHERE ts_code = ? AND trade_date <= ? AND close > 0 AND (vol IS NULL OR vol > 0)`,
+    ).all(subCode, asOf) as Array<{ trade_date: string }>;
+    for (const r of rows) obsSet.add(r.trade_date);
+  }
+  if (hasFundNav) {
+    const rows = db.prepare(
+      `SELECT nav_date FROM fund_nav
+       WHERE ts_code = ? AND nav_date <= ? AND unit_nav > 0`,
+    ).all(subCode, asOf) as Array<{ nav_date: string }>;
+    for (const r of rows) obsSet.add(r.nav_date);
+  }
+  const obsDates = [...obsSet].sort();
+  if (obsDates.length <= excludeIpoDays) {
+    return { stillInIpo: true, steadyStateStartDate: null, excludedDays: obsDates.length };
+  }
+  return {
+    stillInIpo: false,
+    steadyStateStartDate: obsDates[excludeIpoDays],
+    excludedDays: excludeIpoDays,
+  };
+}
+
+interface PairTrackingErrorEvaluation {
+  te_basis: 'unit_nav' | 'close_5d_fallback';
+  tracking_error_annualized: number | null;
+  tracking_error_annualized_pct: number | null;
+  nav_te_annualized_pct: number | null;
+  fallback_5d_close_te_pct: number | null;
+  overlap_days: number;
+  fallback_5d_periods: number;
+  mean_abs_close_nav_dev_bps: number | null;
+  close_nav_dev_samples: number;
+  ipo_days_excluded: number;
 }
 
 function computeCausalPairTrackingError(
@@ -679,98 +808,247 @@ function computeCausalPairTrackingError(
   canonicalCode: string,
   subCode: string,
   asOf: string,
-  maxWindowDays = 250,
-): { tracking_error_annualized: number | null; overlap_days: number } {
+  opts: {
+    maxWindowDays?: number;
+    minOverlapDays?: number;
+    excludeIpoDays?: number;
+    minFallback5dPeriods?: number;
+  } = {},
+): PairTrackingErrorEvaluation {
+  const maxWindowDays = opts.maxWindowDays ?? S5_EXECUTION_OVERLAY_THRESHOLDS.max_window_days;
+  const minOverlapDays = opts.minOverlapDays ?? S5_EXECUTION_OVERLAY_THRESHOLDS.min_overlap_days;
+  const excludeIpoDays = opts.excludeIpoDays ?? S5_EXECUTION_OVERLAY_THRESHOLDS.exclude_ipo_days;
+  const minFallback5dPeriods = opts.minFallback5dPeriods ?? S5_EXECUTION_OVERLAY_THRESHOLDS.min_fallback_5d_periods;
+
+  const ipo = resolveSubstituteSteadyStateStartDate(db, subCode, asOf, excludeIpoDays);
+  if (ipo.stillInIpo) {
+    return {
+      te_basis: 'unit_nav',
+      tracking_error_annualized: null,
+      tracking_error_annualized_pct: null,
+      nav_te_annualized_pct: null,
+      fallback_5d_close_te_pct: null,
+      overlap_days: 0,
+      fallback_5d_periods: 0,
+      mean_abs_close_nav_dev_bps: null,
+      close_nav_dev_samples: 0,
+      ipo_days_excluded: ipo.excludedDays,
+    };
+  }
+  const minSteadyDate = ipo.steadyStateStartDate;
+
   const hasFundDaily = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fund_daily'").get();
   const hasFundAdj = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fund_adj'").get();
-  if (!hasFundDaily || !hasFundAdj) return { tracking_error_annualized: null, overlap_days: 0 };
-
-  const barRows = db.prepare(
-    `SELECT ts_code, trade_date, close, vol FROM fund_daily
-     WHERE ts_code IN (?, ?) AND trade_date <= ? ORDER BY trade_date ASC`,
-  ).all(canonicalCode, subCode, asOf) as Array<{
-    ts_code: string;
-    trade_date: string;
-    close: number | null;
-    vol: number | null;
-  }>;
-  const adjRows = db.prepare(
-    `SELECT ts_code, trade_date, adj_factor FROM fund_adj
-     WHERE ts_code IN (?, ?) AND trade_date <= ? ORDER BY trade_date ASC`,
-  ).all(canonicalCode, subCode, asOf) as Array<{
-    ts_code: string;
-    trade_date: string;
-    adj_factor: number | null;
-  }>;
+  const hasFundNav = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fund_nav'").get();
+  const hasCal = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trade_cal'").get();
 
   const barsByCode = new Map<string, Map<string, number>>();
   const adjByCode = new Map<string, Map<string, number>>();
-  const datesSet = new Set<string>();
-  let minDate: string | null = null;
+  const navByCode = new Map<string, Map<string, number>>();
 
-  for (const r of barRows) {
-    if (r.close === null || !Number.isFinite(r.close) || !(r.close > 0)) continue;
-    if (r.vol !== null && (!Number.isFinite(r.vol) || !(r.vol > 0))) continue;
-    let m = barsByCode.get(r.ts_code);
-    if (!m) { m = new Map(); barsByCode.set(r.ts_code, m); }
-    m.set(r.trade_date, r.close);
-    datesSet.add(r.trade_date);
-    if (minDate === null || r.trade_date < minDate) minDate = r.trade_date;
+  if (hasFundDaily) {
+    const barRows = db.prepare(
+      `SELECT ts_code, trade_date, close, vol FROM fund_daily
+       WHERE ts_code IN (?, ?) AND trade_date <= ? ORDER BY trade_date ASC`,
+    ).all(canonicalCode, subCode, asOf) as Array<{
+      ts_code: string;
+      trade_date: string;
+      close: number | null;
+      vol: number | null;
+    }>;
+    for (const r of barRows) {
+      if (minSteadyDate && r.trade_date < minSteadyDate) continue;
+      if (r.close === null || !Number.isFinite(r.close) || !(r.close > 0)) continue;
+      if (r.vol !== null && (!Number.isFinite(r.vol) || !(r.vol > 0))) continue;
+      let m = barsByCode.get(r.ts_code);
+      if (!m) { m = new Map(); barsByCode.set(r.ts_code, m); }
+      m.set(r.trade_date, r.close);
+    }
   }
-  for (const r of adjRows) {
-    if (r.adj_factor === null || !Number.isFinite(r.adj_factor) || !(r.adj_factor > 0)) continue;
-    let m = adjByCode.get(r.ts_code);
-    if (!m) { m = new Map(); adjByCode.set(r.ts_code, m); }
-    m.set(r.trade_date, r.adj_factor);
+
+  if (hasFundAdj) {
+    const adjRows = db.prepare(
+      `SELECT ts_code, trade_date, adj_factor FROM fund_adj
+       WHERE ts_code IN (?, ?) AND trade_date <= ? ORDER BY trade_date ASC`,
+    ).all(canonicalCode, subCode, asOf) as Array<{
+      ts_code: string;
+      trade_date: string;
+      adj_factor: number | null;
+    }>;
+    for (const r of adjRows) {
+      if (minSteadyDate && r.trade_date < minSteadyDate) continue;
+      if (r.adj_factor === null || !Number.isFinite(r.adj_factor) || !(r.adj_factor > 0)) continue;
+      let m = adjByCode.get(r.ts_code);
+      if (!m) { m = new Map(); adjByCode.set(r.ts_code, m); }
+      m.set(r.trade_date, r.adj_factor);
+    }
   }
-  if (minDate !== null && !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trade_cal'").get()) {
+
+  if (hasFundNav) {
+    const navRows = db.prepare(
+      `SELECT ts_code, nav_date, unit_nav FROM fund_nav
+       WHERE ts_code IN (?, ?) AND nav_date <= ? ORDER BY nav_date ASC`,
+    ).all(canonicalCode, subCode, asOf) as Array<{
+      ts_code: string;
+      nav_date: string;
+      unit_nav: number | null;
+    }>;
+    for (const r of navRows) {
+      if (minSteadyDate && r.nav_date < minSteadyDate) continue;
+      if (r.unit_nav === null || !Number.isFinite(r.unit_nav) || !(r.unit_nav > 0)) continue;
+      let m = navByCode.get(r.ts_code);
+      if (!m) { m = new Map(); navByCode.set(r.ts_code, m); }
+      m.set(r.nav_date, r.unit_nav);
+    }
+  }
+
+  // Compute trailing up to `maxWindowDays` steady-state mean |close / unit_nav - 1| in bps for subCode
+  const subBars = barsByCode.get(subCode);
+  const subNavs = navByCode.get(subCode);
+  let meanAbsCloseNavDevBps: number | null = null;
+  let closeNavDevSamples = 0;
+  if (subBars && subNavs) {
+    const devDates: string[] = [];
+    for (const d of subNavs.keys()) {
+      if (subBars.has(d)) devDates.push(d);
+    }
+    devDates.sort();
+    const recentDevDates = devDates.slice(-maxWindowDays);
+    closeNavDevSamples = recentDevDates.length;
+    if (closeNavDevSamples > 0) {
+      let sumBps = 0;
+      for (const d of recentDevDates) {
+        const c = subBars.get(d)!;
+        const u = subNavs.get(d)!;
+        sumBps += Math.abs(c / u - 1) * 10000;
+      }
+      meanAbsCloseNavDevBps = Math.round((sumBps / closeNavDevSamples) * 100) / 100;
+    }
+  }
+
+  // 1) Primary metric: steady-state `unit_nav` annualized TE (dividend/split-adjusted via fund_adj when present)
+  const navDatesSet = new Set<string>();
+  let minNavDate: string | null = null;
+  for (const m of navByCode.values()) {
+    for (const d of m.keys()) {
+      navDatesSet.add(d);
+      if (minNavDate === null || d < minNavDate) minNavDate = d;
+    }
+  }
+  if (minNavDate !== null && hasCal) {
     const calRows = db.prepare(
       'SELECT cal_date FROM trade_cal WHERE is_open = 1 AND cal_date >= ? AND cal_date <= ? ORDER BY cal_date ASC',
-    ).all(minDate, asOf) as Array<{ cal_date: string }>;
-    for (const r of calRows) datesSet.add(r.cal_date);
+    ).all(minNavDate, asOf) as Array<{ cal_date: string }>;
+    for (const r of calRows) navDatesSet.add(r.cal_date);
   }
+  const navSpine = [...navDatesSet].sort();
 
-  const spine = [...datesSet].sort();
-  const buildReturns = (code: string): Map<string, number> => {
-    const bars = barsByCode.get(code);
+  const buildNavReturns = (code: string): Map<string, number> => {
+    const navs = navByCode.get(code);
     const adjs = adjByCode.get(code);
     const retMap = new Map<string, number>();
-    let prevAdjPrice: number | null = null;
-    for (const d of spine) {
-      const c = bars?.get(d);
-      const a = adjs?.get(d);
-      const cur = c !== undefined && a !== undefined ? c * a : null;
-      if (cur !== null && prevAdjPrice !== null && prevAdjPrice > 0) {
-        const ret = cur / prevAdjPrice - 1;
+    let prevDate: string | null = null;
+    let prevNav: number | null = null;
+    for (const d of navSpine) {
+      const curNav = navs?.get(d) ?? null;
+      if (curNav !== null && prevNav !== null && prevDate !== null && prevNav > 0) {
+        const curAdj = adjs?.get(d);
+        const prevAdj = adjs?.get(prevDate);
+        const ret = curAdj !== undefined && prevAdj !== undefined && prevAdj > 0
+          ? (curNav * curAdj) / (prevNav * prevAdj) - 1
+          : curNav / prevNav - 1;
         if (Number.isFinite(ret)) retMap.set(d, ret);
       }
-      prevAdjPrice = cur;
+      prevDate = curNav !== null ? d : null;
+      prevNav = curNav;
     }
     return retMap;
   };
 
-  const canRets = buildReturns(canonicalCode);
-  const subRets = buildReturns(subCode);
-  const diffs: number[] = [];
-  for (const d of spine) {
-    const rc = canRets.get(d);
-    const rs = subRets.get(d);
-    if (rc !== undefined && rs !== undefined) diffs.push(rs - rc);
+  const canNavRets = buildNavReturns(canonicalCode);
+  const subNavRets = buildNavReturns(subCode);
+  const navDiffs: number[] = [];
+  for (const d of navSpine) {
+    const rc = canNavRets.get(d);
+    const rs = subNavRets.get(d);
+    if (rc !== undefined && rs !== undefined) navDiffs.push(rs - rc);
+  }
+  const navWindowDiffs = navDiffs.slice(-maxWindowDays);
+  const navOverlapDays = navWindowDiffs.length;
+  const navStd = sampleStd(navWindowDiffs);
+  const navTeDec = navStd !== null ? Math.sqrt(252) * navStd : null;
+  const navTePct = navTeDec !== null ? Math.round(navTeDec * 100 * 10000) / 10000 : null;
+
+  if (navOverlapDays >= minOverlapDays && navTeDec !== null && navTePct !== null) {
+    return {
+      te_basis: 'unit_nav',
+      tracking_error_annualized: Math.round(navTeDec * 1e6) / 1e6,
+      tracking_error_annualized_pct: navTePct,
+      nav_te_annualized_pct: navTePct,
+      fallback_5d_close_te_pct: null,
+      overlap_days: navOverlapDays,
+      fallback_5d_periods: 0,
+      mean_abs_close_nav_dev_bps: meanAbsCloseNavDevBps,
+      close_nav_dev_samples: closeNavDevSamples,
+      ipo_days_excluded: ipo.excludedDays,
+    };
   }
 
-  const windowDiffs = diffs.slice(-maxWindowDays);
-  const n = windowDiffs.length;
-  if (n < 2) return { tracking_error_annualized: null, overlap_days: n };
-  const mean = windowDiffs.reduce((s, x) => s + x, 0) / n;
-  let sqSum = 0;
-  for (const x of windowDiffs) {
-    const dev = x - mean;
-    sqSum += dev * dev;
+  // 2) Fallback metric ONLY when steady-state fund_nav overlap < minOverlapDays:
+  //    5-day non-overlapping adjusted close TE (anchored to the latest aligned date)
+  const canBars = barsByCode.get(canonicalCode);
+  const canAdjs = adjByCode.get(canonicalCode);
+  const subAdjs = adjByCode.get(subCode);
+  const alignedAdjPoints: Array<{ date: string; canAdjClose: number; subAdjClose: number }> = [];
+  if (canBars && subBars && canAdjs && subAdjs) {
+    const commonDates: string[] = [];
+    for (const d of subBars.keys()) {
+      if (canBars.has(d) && canAdjs.has(d) && subAdjs.has(d)) commonDates.push(d);
+    }
+    commonDates.sort();
+    const recentDates = commonDates.slice(-(maxWindowDays + 1));
+    for (const d of recentDates) {
+      alignedAdjPoints.push({
+        date: d,
+        canAdjClose: canBars.get(d)! * canAdjs.get(d)!,
+        subAdjClose: subBars.get(d)! * subAdjs.get(d)!,
+      });
+    }
   }
-  const std = Math.sqrt(sqSum / (n - 1));
+
+  const STEP = 5;
+  const sampleIndices: number[] = [];
+  for (let i = alignedAdjPoints.length - 1; i >= 0; i -= STEP) {
+    sampleIndices.push(i);
+  }
+  sampleIndices.reverse();
+
+  const diffs5d: number[] = [];
+  for (let k = 1; k < sampleIndices.length; k++) {
+    const prev = alignedAdjPoints[sampleIndices[k - 1]];
+    const cur = alignedAdjPoints[sampleIndices[k]];
+    if (prev.canAdjClose > 0 && prev.subAdjClose > 0) {
+      const rc = cur.canAdjClose / prev.canAdjClose - 1;
+      const rs = cur.subAdjClose / prev.subAdjClose - 1;
+      if (Number.isFinite(rc) && Number.isFinite(rs)) diffs5d.push(rs - rc);
+    }
+  }
+  const periods5d = diffs5d.length;
+  const std5d = periods5d >= Math.min(2, minFallback5dPeriods) ? sampleStd(diffs5d) : null;
+  const fallback5dDec = std5d !== null ? Math.sqrt(252 / STEP) * std5d : null;
+  const fallback5dPct = fallback5dDec !== null ? Math.round(fallback5dDec * 100 * 10000) / 10000 : null;
+
   return {
-    tracking_error_annualized: Math.round(Math.sqrt(252) * std * 1e6) / 1e6,
-    overlap_days: n,
+    te_basis: 'close_5d_fallback',
+    tracking_error_annualized: fallback5dDec !== null ? Math.round(fallback5dDec * 1e6) / 1e6 : null,
+    tracking_error_annualized_pct: fallback5dPct,
+    nav_te_annualized_pct: navTePct,
+    fallback_5d_close_te_pct: fallback5dPct,
+    overlap_days: alignedAdjPoints.length,
+    fallback_5d_periods: periods5d,
+    mean_abs_close_nav_dev_bps: meanAbsCloseNavDevBps,
+    close_nav_dev_samples: closeNavDevSamples,
+    ipo_days_excluded: ipo.excludedDays,
   };
 }
 
@@ -837,6 +1115,8 @@ export function buildS5DomHrpReport(input: BuildS5DomHrpReportOptions): S5DomHrp
     defensive_reservoir_mode: defensiveMode,
     defensive_key: defensiveKey,
     etf_premium_guard_bps: policy.etfPremiumGuardBps,
+    etf_premium_hysteresis_unlock_bps: policy.etfPremiumHysteresisUnlockBps,
+    etf_premium_hysteresis_consecutive_closes: policy.etfPremiumHysteresisConsecutiveCloses,
     etf_nav_max_lag_trade_days: policy.etfNavMaxLagTradeDays,
     buy_chase_guard_bps: policy.buyChaseGuardBps,
   };
@@ -1448,6 +1728,8 @@ export function buildS5DomHrpReport(input: BuildS5DomHrpReportOptions): S5DomHrp
       asOf,
       policy.etfPremiumGuardBps,
       policy.etfNavMaxLagTradeDays,
+      policy.etfPremiumHysteresisUnlockBps,
+      policy.etfPremiumHysteresisConsecutiveCloses,
     );
     buyHysteresisCache.set(code, res);
     return res;
@@ -1462,9 +1744,14 @@ export function buildS5DomHrpReport(input: BuildS5DomHrpReportOptions): S5DomHrp
       asOf,
     });
     const superEtfWhitelist = feeRules.fee_model?.classification === 'SUPER_ETF';
-    const avg20dTurnover = compute20dAvgTurnoverCny(input.ashareDb, subCode, asOf);
-    const turnoverOk =
-      avg20dTurnover !== null && avg20dTurnover >= S5_EXECUTION_OVERLAY_THRESHOLDS.min20dAvgAmountCny;
+    const turnover = compute20dTurnoverStats(input.ashareDb, subCode, asOf);
+    const avgTurnoverOk =
+      turnover.avg_20d_amount_cny !== null
+      && turnover.avg_20d_amount_cny >= S5_EXECUTION_OVERLAY_THRESHOLDS.min_20d_avg_amount_cny;
+    const minDayTurnoverOk =
+      turnover.min_20d_single_day_amount_cny !== null
+      && turnover.min_20d_single_day_amount_cny >= S5_EXECUTION_OVERLAY_THRESHOLDS.min_20d_single_day_amount_cny;
+    const turnoverOk = avgTurnoverOk && minDayTurnoverOk;
 
     const subPriceInfo = priceMap.get(subCode);
     let navGuardOk = false;
@@ -1475,20 +1762,46 @@ export function buildS5DomHrpReport(input: BuildS5DomHrpReportOptions): S5DomHrp
       hysteresisOk = !check.hysteresisLocked && navGuardOk;
     }
 
-    const te = computeCausalPairTrackingError(input.ashareDb, canonicalCode, subCode, asOf, 250);
-    const teOk =
-      te.overlap_days >= S5_EXECUTION_OVERLAY_THRESHOLDS.minTrackingErrorOverlapDays
-      && te.tracking_error_annualized !== null
-      && te.tracking_error_annualized <= S5_EXECUTION_OVERLAY_THRESHOLDS.max250dTrackingErrorAnnualized;
+    const te = computeCausalPairTrackingError(input.ashareDb, canonicalCode, subCode, asOf);
+    const teOk = te.te_basis === 'unit_nav'
+      ? (
+        te.overlap_days >= S5_EXECUTION_OVERLAY_THRESHOLDS.min_overlap_days
+        && te.nav_te_annualized_pct !== null
+        && te.nav_te_annualized_pct <= S5_EXECUTION_OVERLAY_THRESHOLDS.max_nav_tracking_error_annualized_pct
+      )
+      : (
+        te.fallback_5d_periods >= S5_EXECUTION_OVERLAY_THRESHOLDS.min_fallback_5d_periods
+        && te.fallback_5d_close_te_pct !== null
+        && te.fallback_5d_close_te_pct <= S5_EXECUTION_OVERLAY_THRESHOLDS.max_fallback_5d_close_te_pct
+      );
+    const closeNavDevOk = te.te_basis === 'unit_nav'
+      ? (
+        te.close_nav_dev_samples >= 20
+        && te.mean_abs_close_nav_dev_bps !== null
+        && te.mean_abs_close_nav_dev_bps <= S5_EXECUTION_OVERLAY_THRESHOLDS.max_mean_abs_close_nav_dev_bps
+      )
+      : (
+        te.close_nav_dev_samples < 5
+        || (
+          te.mean_abs_close_nav_dev_bps !== null
+          && te.mean_abs_close_nav_dev_bps <= S5_EXECUTION_OVERLAY_THRESHOLDS.max_mean_abs_close_nav_dev_bps
+        )
+      );
 
     const rejectionReasons: string[] = [];
     if (!superEtfWhitelist) rejectionReasons.push('not_super_etf_whitelist');
-    if (!turnoverOk) rejectionReasons.push('turnover_20d_below_20m_or_missing');
+    if (turnover.avg_20d_amount_cny === null || turnover.min_20d_single_day_amount_cny === null) {
+      rejectionReasons.push('turnover_20d_missing');
+    } else {
+      if (!avgTurnoverOk) rejectionReasons.push('turnover_20d_avg_below_5m');
+      if (!minDayTurnoverOk) rejectionReasons.push('turnover_20d_min_day_below_2m');
+    }
     if (!navGuardOk) rejectionReasons.push('nav_or_premium_guard_blocked');
     else if (!hysteresisOk) rejectionReasons.push('premium_hysteresis_locked');
     if (!teOk) rejectionReasons.push('tracking_error_or_overlap_failed');
+    if (!closeNavDevOk) rejectionReasons.push('mean_abs_close_nav_dev_above_25bps');
 
-    const eligible = superEtfWhitelist && turnoverOk && navGuardOk && hysteresisOk && teOk;
+    const eligible = superEtfWhitelist && turnoverOk && navGuardOk && hysteresisOk && teOk && closeNavDevOk;
     const selectedBuyCode = eligible ? subCode : canonicalCode;
     selectedBuyCodeByCanonical.set(canonicalCode, selectedBuyCode);
 
@@ -1499,12 +1812,22 @@ export function buildS5DomHrpReport(input: BuildS5DomHrpReportOptions): S5DomHrp
       selected_buy_code: selectedBuyCode,
       checks: {
         super_etf_whitelist: superEtfWhitelist,
-        avg_20d_turnover_cny: avg20dTurnover,
+        avg_20d_turnover_cny: turnover.avg_20d_amount_cny,
+        avg_20d_amount_cny: turnover.avg_20d_amount_cny,
+        min_20d_single_day_amount_cny: turnover.min_20d_single_day_amount_cny,
         turnover_ok: turnoverOk,
         nav_guard_ok: navGuardOk,
         hysteresis_ok: hysteresisOk,
+        te_basis: te.te_basis,
         tracking_error_annualized: te.tracking_error_annualized,
+        tracking_error_annualized_pct: te.tracking_error_annualized_pct,
+        nav_te_annualized_pct: te.nav_te_annualized_pct,
+        fallback_5d_close_te_pct: te.fallback_5d_close_te_pct,
         tracking_error_overlap_days: te.overlap_days,
+        fallback_5d_periods: te.fallback_5d_periods,
+        mean_abs_close_nav_dev_bps: te.mean_abs_close_nav_dev_bps,
+        close_nav_dev_ok: closeNavDevOk,
+        ipo_days_excluded: te.ipo_days_excluded,
         tracking_error_ok: teOk,
       },
       rejection_reasons: rejectionReasons,
@@ -2093,7 +2416,7 @@ export function renderS5DomHrpMarkdown(report: S5DomHrpReport): string {
   }
   if (report.blocked_buys.length > 0) {
     lines.push('');
-    lines.push('### 拦截买入 (NAV / 溢价 / 迟滞风控)');
+    lines.push(`### 拦截买入 (NAV / 溢价上限 +${report.config.etf_premium_guard_bps}bps / 迟滞解锁 <=+${report.config.etf_premium_hysteresis_unlock_bps}bps)`);
     for (const b of report.blocked_buys) {
       lines.push(`- \`${b.ts_code}\`: ${b.reason} (溢价 ${b.nav_check.premium_bps ?? 'N/A'} bps, 净值滞后 ${b.nav_check.lag_trade_days ?? 'N/A'} 交易日)`);
     }

@@ -1713,10 +1713,13 @@ export interface S5BackfillSummary {
   errors: string[];
 }
 
+const S5_BACKFILL_DEFAULT_CALENDAR_DAYS = 450;
+
 /**
  * Backfill `fund_daily`, continuous re-chained causal `fund_adj`, and `fund_nav` for all 15
  * S5 domestic ETFs (`S5_DOM_HRP_ALL_CODES`: 8 risk + 2 defensive + 3 execution substitutes +
- * 2 transition factor proxies, defaulting to ~400 calendar days before `endDate`).
+ * 2 transition factor proxies, defaulting to 450 calendar days / ~300 trading days before `endDate`
+ * so steady-state `unit_nav` tracking error has full 250-day + 40-day post-IPO headroom).
  */
 export async function backfillS5EtfHistory(
   db: DatabaseSync,
@@ -1741,7 +1744,9 @@ export async function backfillS5EtfHistory(
         : (latestTradeDay(db, addDays(candidate, -1)) ?? addDays(candidate, -1));
     };
     const endDate = options.endDate ?? defaultClosedEndDate();
-    const startDate = options.startDate ?? addDays(endDate, -400);
+    const minNavStartDate = addDays(endDate, -S5_BACKFILL_DEFAULT_CALENDAR_DAYS);
+    const startDate = options.startDate ?? minNavStartDate;
+    const navStartDate = startDate < minNavStartDate ? startDate : minNavStartDate;
     const closedAdjEndDate = isFinalAshareClose(endDate, nowMs)
       ? endDate
       : (latestTradeDay(db, addDays(endDate, -1)) ?? addDays(endDate, -1));
@@ -1807,8 +1812,14 @@ export async function backfillS5EtfHistory(
       }
 
       try {
-        const navRows = (await router('fund_nav', { ts_code: code, end_date: endDate, limit: 30 }, db))
-          .filter(r => r.nav_date && r.nav_date <= endDate && r.unit_nav != null && Number(r.unit_nav) > 0)
+        const navRows = (await router('fund_nav', { ts_code: code, start_date: navStartDate, end_date: endDate, limit: 360 }, db))
+          .filter(
+            r => r.nav_date
+              && r.nav_date >= navStartDate
+              && r.nav_date <= endDate
+              && r.unit_nav != null
+              && Number(r.unit_nav) > 0,
+          )
           .map(r => ({
             ts_code: r.ts_code || code,
             ann_date: r.ann_date ?? null,
@@ -1819,12 +1830,12 @@ export async function backfillS5EtfHistory(
           }));
         const navWritten = upsertRows(db, 'fund_nav', FUND_NAV_COLS, navRows);
         fund_nav_rows[code] = navWritten;
-        logFundSync(db, 'fund_nav_s5', `${code}:${endDate}`, navWritten, navWritten ? 'ok' : 'empty');
+        logFundSync(db, 'fund_nav_s5', `${code}:${navStartDate}-${endDate}`, navWritten, navWritten ? 'ok' : 'empty');
       } catch (e: any) {
         const msg = String(e?.message ?? e);
         fund_nav_rows[code] = 0;
         errors.push(`fund_nav ${code}: ${msg}`);
-        logFundSync(db, 'fund_nav_s5', `${code}:${endDate}`, 0, 'failed', msg);
+        logFundSync(db, 'fund_nav_s5', `${code}:${navStartDate}-${endDate}`, 0, 'failed', msg);
       }
     }
 

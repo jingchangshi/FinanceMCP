@@ -7,6 +7,7 @@ import {
   S5_DOM_HRP_RELEASE,
   S5_DOM_HRP_RELEASE_SHA256,
 } from '../contracts/s5DomHrpRelease.js';
+import { S5_EXECUTION_OVERLAY_THRESHOLDS } from '../contracts/s5ExecutionOverlay.js';
 import {
   StrategyAdmissionStore,
   type AdmissionAction,
@@ -45,6 +46,8 @@ export interface S5DomHrpPolicy {
   defensiveTreasuryEtf: string;
   defensiveCashProxyEtf: string;
   etfPremiumGuardBps: number;
+  etfPremiumHysteresisUnlockBps: number;
+  etfPremiumHysteresisConsecutiveCloses: number;
   etfNavMaxLagTradeDays: number;
   buyChaseGuardBps: number;
 }
@@ -186,8 +189,18 @@ export function loadS5DomHrpPolicy(options: {
     defensiveReservoirMode: defensiveMode,
     defensiveTreasuryEtf: p.defensive_treasury_etf,
     defensiveCashProxyEtf: p.defensive_cash_proxy_etf,
-    etfPremiumGuardBps: parseIntParam(p, 'etf_premium_guard_bps'),
-    etfNavMaxLagTradeDays: parseIntParam(p, 'etf_nav_max_lag_trade_days'),
+    // Validate signed release fields while applying empirically calibrated execution-overlay overrides
+    // (400 bps buy limit / 150 bps hysteresis unlock) without mutating TactiCore's signed bundle.
+    etfPremiumGuardBps: (() => {
+      parseIntParam(p, 'etf_premium_guard_bps');
+      return S5_EXECUTION_OVERLAY_THRESHOLDS.premium_guard_buy_max_bps;
+    })(),
+    etfPremiumHysteresisUnlockBps: S5_EXECUTION_OVERLAY_THRESHOLDS.premium_hysteresis_unlock_max_bps,
+    etfPremiumHysteresisConsecutiveCloses: S5_EXECUTION_OVERLAY_THRESHOLDS.premium_hysteresis_consecutive_closes,
+    etfNavMaxLagTradeDays: (() => {
+      parseIntParam(p, 'etf_nav_max_lag_trade_days');
+      return S5_EXECUTION_OVERLAY_THRESHOLDS.premium_nav_max_lag_trading_days;
+    })(),
     buyChaseGuardBps: parseIntParam(p, 'buy_chase_guard_bps'),
   };
 }

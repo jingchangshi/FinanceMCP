@@ -23,7 +23,7 @@
 | **Release 文件字节 SHA-256** | `e1d5f628bc7655d1eb22f1993661effde4c78f2f4482ae1ec60036c2829ebb55` |
 | **Canonical `content_hash`** | `0bf998c73861072fd537b15e5fbeb5e94dfd377e1721cc9e4eeece3603196628` |
 | **`strategy.implementation_sha256`** | `e72ad8e26d15b3bacc8038f1c86da4858a5ce1cdd9f95577dd08409c2ca6aef7`（`tacticore/strategies/domestic_hrp_allocation.py`） |
-| **`S5_EXECUTION_OVERLAY_SHA256`** | `cc130538d5053b9a232d85d7835afabef7c81dc60dabdf44c68fb84f6af44491`（`src/contracts/s5ExecutionOverlay.ts`） |
+| **`S5_EXECUTION_OVERLAY_SHA256`** | `c6d32212bcab80a6ad62416e9001b7d450d0f560d53c7a5c7ca2e3c54476a7de`（`src/contracts/s5ExecutionOverlay.ts`） |
 | **Golden Parity Fixture SHA-256** | `862e20800a5ca30a0c3842d85db425618b99551054d796ff9e09d443c41972e7`（`research/ashare/releases/s5_dom_hrp_golden_parity_v1.json`） |
 | **Validation Summary SHA-256** | `c3b3be1d0687d5421f9a91300d1d0b6f9b1b659ad648a00036d8591369e27464`（`docs/S5_DOM_HRP_VALIDATION_SUMMARY.md`） |
 | **Shadow Activation SHA-256** | `5154e44533e3a2eab59c6ba5a2dc286c72562516e70e3235e0e508203d6ae3da`（`research/shadow/s5_dom_hrp_r1/activation.json`） |
@@ -92,7 +92,7 @@ HRP 信号计算**严格且仅在**以下 8 只规范代码上运行，绝不因
 
 ### 2.3 3 组同指数低费率执行替代品（P0 Execution Overlay）
 
-为消除小资金在普通 ETF 上单边 `2.5 bps` 且最低 `¥5` 佣金的摩擦拖累，`src/contracts/s5ExecutionOverlay.ts`（`S5_EXECUTION_OVERLAY_SHA256 = cc130538d5053b9a232d85d7835afabef7c81dc60dabdf44c68fb84f6af44491`）定义了 3 组宽基同指数低费率执行替代映射（均在东方财富 33 只超级 ETF 免五白名单内，单边 `0.5 bps`、最低 `¥0`）：
+为消除小资金在普通 ETF 上单边 `2.5 bps` 且最低 `¥5` 佣金的摩擦拖累，`src/contracts/s5ExecutionOverlay.ts`（`S5_EXECUTION_OVERLAY_SHA256 = c6d32212bcab80a6ad62416e9001b7d450d0f560d53c7a5c7ca2e3c54476a7de`）定义了 3 组宽基同指数低费率执行替代映射（均在东方财富 33 只超级 ETF 免五白名单内，单边 `0.5 bps`、最低 `¥0`）：
 
 | 规范信号 ETF | 同指数低费率执行替代品 | 跟踪指数 |
 |---|---|---|
@@ -100,12 +100,15 @@ HRP 信号计算**严格且仅在**以下 8 只规范代码上运行，绝不因
 | `510500.SH`（中证500ETF） | `159337.SZ`（东财中证500ETF） | 中证 500 指数 |
 | `159915.SZ`（创业板ETF） | `159205.SZ`（东财创业板ETF） | 创业板指 |
 
-**4 项硬性准入条件**（`buildS5DomHrpReport` 每次生成报告时实时逐项核验并输出于 `substitute_diagnostics`，**必须 4 项全部通过**才将买入腿路由至替代品；任一失败则自动回退买入规范主品）：
+**5 项硬性准入条件**（`buildS5DomHrpReport` 每次生成报告时实时逐项核验并输出于 `substitute_diagnostics`，**必须全部通过**才将买入腿路由至替代品；任一失败则自动回退买入规范主品）：
 
 1. **免五白名单校验**（`super_etf_whitelist`）：替代品在当前账户费率模型中被识别为 `SUPER_ETF`（东财免五白名单）。
-2. **流动性门槛**（`turnover_ok`）：严格因果过去 20 个有效交易日均成交额 **`>= ¥20,000,000`**（2,000 万元，不足 20 日视为不通过）。
-3. **溢价与迟滞护栏通过**（`nav_guard_ok && hysteresis_ok`）：替代品当日通过同日价/净值折溢价护栏（`<= +250 bps` 且净值滞后 `<= 3` 交易日），且未处于连续 2 日收盘 `<= +100 bps` 迟滞解锁锁定期。
-4. **因果跟踪误差门槛**（`tracking_error_ok`）：与规范主品在过去最多 250 个对齐交易日内的复权日收益差年化跟踪误差 **`<= 2.0%`**（`0.02`，`sqrt(252) * std`），且有效重合交易日数 **`>= 60`** 天。
+2. **双层流动性门槛**（`turnover_ok`）：严格因果过去 20 个有效交易日均成交额 **`>= ¥5,000,000`**（500 万元，`min_20d_avg_amount_cny`），且近 20 日**单日最低成交额 `>= ¥2,000,000`**（200 万元，`min_20d_single_day_amount_cny`；不足 20 日或任一日成交额缺失视为不通过）。
+3. **溢价与迟滞护栏通过**（`nav_guard_ok && hysteresis_ok`）：替代品当日通过同日价/净值折溢价护栏（`<= +400 bps` / `+4.0%` 且净值滞后 `<= 3` 交易日），且未处于连续 2 个独立净值日收盘 `<= +150 bps`（`+1.5%`）迟滞解锁锁定期。
+4. **稳态净值因果跟踪误差门槛**（`tracking_error_ok`）：
+   - **主口径（`te_basis: 'unit_nav'`）**：先剔除替代品上市初期前 **`40` 个交易日**（`exclude_ipo_days = 40`），对过去最多 250 个对齐 `fund_nav` 交易日计算复权单位净值年化跟踪误差 **`<= 1.5%`**（`max_nav_tracking_error_annualized_pct = 1.5`，`sqrt(252) * std`），且有效稳态重合交易日数 **`>= 60`** 天（`min_overlap_days = 60`）。
+   - **回退口径（`te_basis: 'close_5d_fallback'`）**：仅当稳态 `fund_nav` 重合交易日不足 `60` 天时启用；同样剔除上市前 `40` 个交易日，按不重叠 5 交易日复权收盘价计算年化跟踪误差 **`<= 3.5%`**（`max_fallback_5d_close_te_pct = 3.5`，`sqrt(252/5) * std`），要求至少 **`12`** 个不重叠 5 日区间（`min_fallback_5d_periods = 12`）。
+5. **收盘价-净值微结构偏离护栏**（`close_nav_dev_ok`）：稳态近 250 个对齐日均绝对折溢价 **`mean(|close / unit_nav - 1|) <= 25 bps`**（`max_mean_abs_close_nav_dev_bps = 25`），防止低流动性宽点差 ETF 混入。
 
 **执行一致性与防双买规则**：
 
@@ -200,14 +203,15 @@ $$w_{\text{def}} = \max\!\left(0,\; 1 - \sum_{i} w_{\text{target}}[i]\right)$$
 ### 4.3 价格追高、同日折溢价、迟滞解锁与每日净值自动刷新
 
 1. **买入追价上限**：`buy_chase_guard_bps = 200`（`+2.0%`），每条买入腿自动标注 `max_buy_price_cny = round4(ref_price_cny * 1.02)`；盘中相对参考价涨幅 `> +2.0%` 触发 `SKIP_CHASE_ABOVE_2PCT`。
-2. **境内 ETF 折溢价与净值滞后护栏**：
-   - `etf_premium_guard_bps = 250`（`+2.5%`）、`etf_nav_max_lag_trade_days = 3`（最新单位净值滞后超过 3 个交易日或缺失即拦截 `ETF_NAV_STALE_OR_MISSING`）。
+2. **境内 ETF 折溢价与净值滞后护栏（执行层覆盖校准）**：
+   - 执行层覆盖 `S5_EXECUTION_OVERLAY_THRESHOLDS` 将买入溢价上限从上游签名基线 `250 bps` 校准为 **`etf_premium_guard_bps = 400`（`+4.0%`）**（保持上游 `TactiCore` 签名发布件字节不变），`etf_nav_max_lag_trade_days = 3`（最新单位净值滞后超过 3 个交易日或缺失即拦截 `ETF_NAV_STALE_OR_MISSING`；超 `+4.0%` 溢价拦截为 `ETF_PREMIUM_ABOVE_LIMIT`）。
    - **同净值日期口径（`sameDateNavClose: true`）**：当 `nav_date < as_of` 时，`resolveFundNavPremium`（`src/ashare/etf.ts`）优先读取 `nav_date` 当日收盘价与同日单位净值计算折溢价，消除跨交易日市场涨跌引发的伪溢价误拦截。
 3. **连续 2 日迟滞解锁（Hysteresis Lock）**：
-   - 检查含 `as_of` 在内的最近 **`5` 个开市交易日**（`HYSTERESIS_WINDOW_SESSIONS = 5`）；一旦窗口内任一日同日口径收盘溢价 `> +250 bps`，即激活迟滞锁。
-   - 仅当**最近连续 2 个交易日**（含 `as_of`）均净值未陈旧且收盘溢价 **`<= +100 bps`（`+1.0%`）** 时方解除锁定；否则买入被拦截为 `ETF_PREMIUM_HYSTERESIS_LOCKED`。
-4. **每晚盘后全池 10 日净值自动刷新**：
+   - 检查含 `as_of` 在内的最近 **`5` 个开市交易日**（`HYSTERESIS_WINDOW_SESSIONS = 5`）；一旦窗口内任一日同日口径收盘溢价 `> +400 bps`（`+4.0%`），即激活迟滞锁。
+   - 仅当**最近连续 2 个独立净值日**（含 `as_of`）均净值未陈旧且收盘溢价 **`<= +150 bps`（`+1.5%`，`premium_hysteresis_unlock_max_bps`）** 时方解除锁定；否则买入被拦截为 `ETF_PREMIUM_HYSTERESIS_LOCKED`。
+4. **每晚盘后全池 10 日净值自动刷新与 450 自然日历史回补**：
    - 日常 `syncEtfForDaily -> syncFundNav` 将 `S5_DOM_HRP_ALL_CODES`（全部 15 只代码：8 只风险 + 2 只防御 + 3 只执行替代 + 2 只过渡代理）作为 `refreshCodes` **无条件逐只刷新**最近 **`10` 个自然日**（`FUND_NAV_REFRESH_WINDOW_DAYS = 10`）的单位净值，严格过滤 `nav_date <= end` 并汇总于 `fund_nav.s5_refresh`，根治非 V3 候选池 ETF 净值滞后触发陈旧拦截的问题。
+   - `backfillS5EtfHistory`（`etf-backfill-s5`）默认向前回补至少 **`450` 个自然日（约 `300` 个交易日）** 的 `fund_daily`、`fund_adj` 与分页 `fund_nav`，为稳态 `unit_nav` 250 日跟踪误差与 40 日次新期剔除提供完整本地历史基座。
 
 ### 4.4 资金三层隔离与执行时间窗
 
@@ -232,7 +236,7 @@ $$w_{\text{def}} = \max\!\left(0,\; 1 - \sum_{i} w_{\text{target}}[i]\right)$$
    - `transition_state_hash === priorTransitionStateHash`（覆盖过渡事件状态与 `anchor_date`）
    - `admission_status === liveS5Policy.admissionStatus`（对外展示时还须同盘后报告核对 `prior_report_id`）
 2. **当日已成交份额扣减**：查询 `account_event` 当日未冲正的 `TRADE_BUY` / `TRADE_SELL` 成交记录，按 `(ts_code, side)` 扣减 `executed_today_shares`，输出 `remaining_shares` 与 `ALREADY_EXECUTED` / `PARTIAL_EXECUTED` 判定，避免重复下单。
-3. **严格 T+1 可卖份额与实时买腿护栏**：基于当日 `liveReplay` 核验每只持仓的实时 `sellable_quantity`，并对剩余买腿实时计算追高偏离（`+2.0%` 上限）与 ETF 实时溢价（`+2.5%` 上限、净值滞后 `<= 3` 交易日）。
+3. **严格 T+1 可卖份额与实时买腿护栏**：基于当日 `liveReplay` 核验每只持仓的实时 `sellable_quantity`，并对剩余买腿实时计算追高偏离（`+2.0%` 上限）与 ETF 实时溢价（`+4.0%` 上限、净值滞后 `<= 3` 交易日）。
 
 ### 4.6 三批渐进过渡方案（`TRANSITION_GLIDE_K3`）
 
@@ -347,7 +351,7 @@ $$w_{\text{def}} = \max\!\left(0,\; 1 - \sum_{i} w_{\text{target}}[i]\right)$$
 3. **样本外统计显著性尚未达标与回顾性数据偏差**：
    - 历史回测基于截至 `2026-12-08` 的存活 ETF 与重构复权因子，尚未纳入发行人原始 PIT 退市记录；10,000 次配对自助法 Holm-Bonferroni 校正 `p >= 0.3784` 未达 `p < 0.05` 显著性。当前前瞻 OOS 处于早期阶段，`production_admission` 仍为 `NOT_APPROVED`，实盘运行完全依赖 `live_override: true` 的人工特批与持续影子跟踪。
 4. **商品 ETF 溢价截断与现金滞留效应**：
-   - 豆粕（`159985.SZ`）与有色（`159980.SZ`）等期货商品 ETF 在阶段性申购受限或资金拥挤时容易出现 `> +2.5%` 溢价，触发买入拦截及连续 2 日 `<= +1.0%` 迟滞锁定。在锁定解除前，对应目标权重将滞留于现金/天天宝，造成实盘组合与理论 HRP 权重之间的阶段性跟踪误差。
+   - 豆粕（`159985.SZ`）与有色（`159980.SZ`）等期货商品 ETF 在阶段性申购受限或资金拥挤时可能出现 `> +4.0%` 溢价，触发买入拦截及连续 2 个独立净值日 `<= +1.5%` 迟滞锁定。在锁定解除前，对应目标权重将滞留于现金/天天宝，造成实盘组合与理论 HRP 权重之间的阶段性跟踪误差。
 5. **前瞻真实收益预期（严禁外推历史高收益）**：
    - 过去十年叠加了黄金超级牛市与特定红利周期（反事实测试显示黄金年化回落 `-3%/年` 即拖累组合 `0.83%–0.93%` 年化），再叠加 8 资产期权益暴露抬升、实盘盘口冲击与溢价拦截损耗，**本策略合理的前瞻真实名义年化收益预期应审慎锚定在 `6%–9%` 区间，绝不承诺或按 `10%+` 做长期财务规划**。
 6. **人工执行与对账不可越界边界**：
@@ -364,7 +368,7 @@ $$w_{\text{def}} = \max\!\left(0,\; 1 - \sum_{i} w_{\text{target}}[i]\right)$$
 | **上游验证摘要（只读）** | `submodules/TactiCore/docs/S5_DOM_HRP_VALIDATION_SUMMARY.md` | Batch 1–3 与部署加固实证汇总 |
 | **L0 生成契约** | `src/contracts/generated/s5ActiveBundle.ts` | Bottom-Up 自动同步的 S5 签名发布件与哈希常量 |
 | **L0 契约再导出** | `src/contracts/s5DomHrpRelease.ts` | S5 发布件 L0 导出入口 |
-| **L0 执行层覆盖契约** | `src/contracts/s5ExecutionOverlay.ts` | 3 组同指数替代、2 只过渡代理、4 项准入门槛与 `S5_EXECUTION_OVERLAY_SHA256` |
+| **L0 执行层覆盖契约** | `src/contracts/s5ExecutionOverlay.ts` | 3 组同指数替代、2 只过渡代理、5 项替代准入门槛（¥500万/¥200万、稳态 `unit_nav` TE <= 1.5%、`|close/NAV-1| <= 25 bps`）、溢价护栏（+4.0% / +1.5%）与 `S5_EXECUTION_OVERLAY_SHA256` |
 | **L2 声明式资产池** | `src/ashare/etfDeclarations.ts` | `S5_DOM_HRP_RISK_CODES`、`S5_DOM_HRP_DEFENSIVE_CODES`、`S5_DOM_HRP_ALL_CODES` |
 | **L2 因果收益率面板** | `src/ashare/etfReturns.ts` | 严格 `<= as_of` 复权日收益加载、零填充禁令与 `min_eligible_assets` 判定 |
 | **L2 行情/净值与收盘守卫** | `src/ashare/etf.ts`<br>`src/ashare/freeProviderRouter.ts` | `resolveFundNavPremium`（同日净值口径）、`syncFundNav`（S5 10 日全池刷新）、`isFinalAshareClose` |

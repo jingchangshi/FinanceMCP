@@ -360,7 +360,7 @@ test('S5 midday brief_source: cached s5-<prevDate>.json vs live recomputed fallb
   assert.equal(cached.rebalance_decision, s5Report.cadence.rebalance_decision);
 });
 
-test('S5 midday execution guards & admission: SHADOW_ONLY vs APPROVED_LIVE, +2.5% chase, +3.5% premium, stale NAV', async t => {
+test('S5 midday execution guards & admission: SHADOW_ONLY vs APPROVED_LIVE, +2.5% chase, +4.5% premium, stale NAV', async t => {
   const {
     marketDb,
     portfolioDb,
@@ -398,10 +398,10 @@ test('S5 midday execution guards & admission: SHADOW_ONLY vs APPROVED_LIVE, +2.5
   const staleClose = Number((staleNavLeg.ref_price_cny * 1.005).toFixed(4));
   const okClose = Number((okBuyLeg.ref_price_cny * 1.005).toFixed(4));
 
-  // Keep chase/ok NAV aligned to live price, set > +2.5% premium on premiumLeg, make staleNavLeg NAV > 3 trade days old
+  // Keep chase/ok NAV aligned to live price, set > +4.0% premium (+4.5%) on premiumLeg, make staleNavLeg NAV > 3 trade days old
   marketDb.prepare('UPDATE fund_nav SET unit_nav = ?, accum_nav = ?, adj_nav = ? WHERE ts_code = ? AND nav_date = ?')
     .run(chaseClose, chaseClose, chaseClose, chaseLeg.ts_code, todayDate);
-  const premNav = Number((premClose / 1.035).toFixed(4));
+  const premNav = Number((premClose / 1.045).toFixed(4));
   marketDb.prepare('UPDATE fund_nav SET unit_nav = ?, accum_nav = ?, adj_nav = ? WHERE ts_code = ? AND nav_date = ?')
     .run(premNav, premNav, premNav, premiumLeg.ts_code, todayDate);
   const cutoffDate = days[prevIdx - 4];

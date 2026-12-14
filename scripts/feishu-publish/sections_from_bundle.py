@@ -1009,7 +1009,7 @@ _S5_BLOCKED_REASON_ZH: Dict[str, str] = {
     "ETF_PREMIUM_ABOVE_250BPS": "场内溢价超过 +2.5% 保护上限，暂缓买入",
     "ETF_PREMIUM_ABOVE_LIMIT": "场内溢价超过保护上限，暂缓买入",
     "ETF_NAV_STALE_OR_MISSING": "基金参考净值滞后或缺失，暂缓买入",
-    "ETF_PREMIUM_HYSTERESIS_LOCKED": "近 5 日曾触发高溢价，尚未连续两日收盘回落至 +1.0% 以内，暂缓买入",
+    "ETF_PREMIUM_HYSTERESIS_LOCKED": "近 5 日曾触发高溢价，尚未连续两日收盘回落至 +1.5% 以内，暂缓买入",
 }
 
 _S5_SKIPPED_REASON_ZH: Dict[str, str] = {
@@ -1059,7 +1059,7 @@ _S5_TEXT_REPLACEMENTS: List[tuple] = [
     ("SKIPPED_T1_LOCKED", "受当日买入 T+1 锁仓限制"),
     ("SKIPPED_TRANCHE_LEG_CAP", "超出单批调仓 10 笔上限"),
     ("SKIPPED_SUSPENDED", "标的停牌冻结"),
-    ("ETF_PREMIUM_HYSTERESIS_LOCKED", "近 5 日曾触发高溢价且尚未连续两日回落至 +1.0% 以内"),
+    ("ETF_PREMIUM_HYSTERESIS_LOCKED", "近 5 日曾触发高溢价且尚未连续两日回落至 +1.5% 以内"),
     ("ETF_PREMIUM_ABOVE_250BPS", "场内溢价超过 +2.5% 保护上限"),
     ("ETF_PREMIUM_ABOVE_LIMIT", "场内溢价超过保护上限"),
     ("ETF_NAV_STALE_OR_MISSING", "基金参考净值滞后或缺失"),
@@ -1223,6 +1223,17 @@ def _build_s5_sections(bundle: Dict[str, Any], *, generated_at: str = "") -> Dic
     deadband_txt = f"{deadband_bps / 100.0:.1f}%" if isinstance(deadband_bps, (int, float)) else "5.0%"
     min_leg_cny = config.get("min_leg_notional_cny")
     min_leg_txt = f"{int(min_leg_cny):,}" if isinstance(min_leg_cny, (int, float)) else "1,000"
+    prem_bps = config.get("etf_premium_guard_bps")
+    prem_txt = f"+{prem_bps / 100.0:.1f}%" if isinstance(prem_bps, (int, float)) else "+4.0%"
+    hyst_bps = config.get("etf_premium_hysteresis_unlock_bps")
+    hyst_txt = f"+{hyst_bps / 100.0:.1f}%" if isinstance(hyst_bps, (int, float)) else "+1.5%"
+    nav_lag_days_cfg = config.get("etf_nav_max_lag_trade_days")
+    nav_lag_txt = str(int(nav_lag_days_cfg)) if isinstance(nav_lag_days_cfg, (int, float)) else "3"
+    chase_bps = config.get("buy_chase_guard_bps")
+    if isinstance(chase_bps, (int, float)):
+        chase_txt = f"+{chase_bps / 100.0:.0f}%" if chase_bps % 100 == 0 else f"+{chase_bps / 100.0:.1f}%"
+    else:
+        chase_txt = "+2%"
     l1_dist = allocation.get("l1_distance")
     l1_txt = _fmt_pct_01(l1_dist) if isinstance(l1_dist, (int, float)) else "数据不足"
     overflow_w = allocation.get("defensive_overflow_weight")
@@ -1312,7 +1323,7 @@ def _build_s5_sections(bundle: Dict[str, Any], *, generated_at: str = "") -> Dic
             f"（单资产目标上限 {cap_txt}）；需防场内溢价与跨日净值波动风险。"
         )
     else:
-        max_risk = f"单资产权重硬上限 {cap_txt}，场内买入严格执行超 +2.5% 溢价拦截与净值时效校验。"
+        max_risk = f"单资产权重硬上限 {cap_txt}，场内买入严格执行超 {prem_txt} 溢价拦截与净值时效校验。"
 
     change_condition = (
         f"当到达月末最后一个交易日且组合偏离超过 {deadband_txt}、出现待清退非策略存量持仓、"
@@ -1377,7 +1388,7 @@ def _build_s5_sections(bundle: Dict[str, Any], *, generated_at: str = "") -> Dic
                 f"生成委托 {len(legs)} 笔、溢价拦截 {len(blocked_buys)} 笔、跳过 {len(skipped_legs)} 笔。"
             ),
             "why": "仅在月末最后一个交易日、首次建仓或存在待清退存量持仓时触发调仓，有效控制换手成本与噪音交易。",
-            "rule_note": "所有买入委托均附带 +2% 防追高限价、超 +2.5% 溢价阻断及净值滞后不超过 3 个交易日校验。",
+            "rule_note": f"所有买入委托均附带 {chase_txt} 防追高限价、超 {prem_txt} 溢价阻断及净值滞后不超过 {nav_lag_txt} 个交易日校验。",
         },
         {
             "label": "③ 账户资金可信度与准入护栏",
@@ -1484,12 +1495,19 @@ def _build_s5_sections(bundle: Dict[str, Any], *, generated_at: str = "") -> Dic
             detail_bits.append(f"当前溢价 {prem_bps / 100.0:+.2f}%")
         if isinstance(lag_days, (int, float)):
             detail_bits.append(f"净值滞后 {int(lag_days)} 个交易日")
+        reason_code = str(b.get("reason") or "")
+        if reason_code == "ETF_PREMIUM_ABOVE_LIMIT":
+            blocked_gap_zh = f"场内溢价超过 {prem_txt} 保护上限，暂缓买入"
+        elif reason_code == "ETF_PREMIUM_HYSTERESIS_LOCKED":
+            blocked_gap_zh = f"近 5 日曾触发高溢价，尚未连续两日收盘回落至 {hyst_txt} 以内，暂缓买入"
+        else:
+            blocked_gap_zh = _S5_BLOCKED_REASON_ZH.get(reason_code, "触发买入风控拦截，本日暂缓买入。")
         options.append(
             {
                 "name": f"买入风控拦截｜{s5_asset_label(b.get('ts_code'))}",
                 "upside": "目标权重高于当前配置，存在补仓需求。",
                 "cost": "；".join(detail_bits) if detail_bits else "触发净值或溢价风控拦截。",
-                "gap": _S5_BLOCKED_REASON_ZH.get(str(b.get("reason") or ""), "触发买入风控拦截，本日暂缓买入。"),
+                "gap": blocked_gap_zh,
             }
         )
     for s in skipped_legs:
@@ -1522,7 +1540,7 @@ def _build_s5_sections(bundle: Dict[str, Any], *, generated_at: str = "") -> Dic
     # 6. 下一交易日关注 (must always have >= 1 item)
     next_label = _ymd(expected_next) or "下一交易日"
     conditions: List[str] = [
-        f"{next_label}：监控场内买入标的溢价率（超过 +2.5% 自动阻断）与基金参考净值更新时效（滞后超 3 个交易日禁买）。",
+        f"{next_label}：监控场内买入标的溢价率（超过 {prem_txt} 自动阻断）与基金参考净值更新时效（滞后超 {nav_lag_txt} 个交易日禁买）。",
     ]
     if legs:
         conditions.append(

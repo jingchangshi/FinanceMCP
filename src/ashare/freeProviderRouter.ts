@@ -1278,21 +1278,41 @@ async function resolveFundNav(
   const reqCode = typeof params.ts_code === 'string' && params.ts_code.trim() ? params.ts_code.trim().toUpperCase() : null;
   if (reqCode) {
     const endDate = params.end_date ? String(params.end_date) : shanghaiTodayYmd();
+    const startDate = typeof params.start_date === 'string' && /^\d{8}$/.test(params.start_date.trim())
+      ? params.start_date.trim()
+      : null;
     const limit = Math.max(1, Number(params.limit || 20));
-    // Eastmoney lsjz pages newest-first from *today*; when `end_date` is in the past, widen the
-    // page by the calendar-day lag so `limit` rows at/before `end_date` are still covered.
     const todayYmd = shanghaiTodayYmd();
+    const utcDayMs = (ymd: string) =>
+      Date.UTC(+ymd.slice(0, 4), +ymd.slice(4, 6) - 1, +ymd.slice(6, 8));
+
+    if (startDate && /^\d{8}$/.test(endDate)) {
+      const spanCalDays = Math.max(1, Math.round((utcDayMs(endDate) - utcDayMs(startDate)) / 86_400_000) + 1);
+      const maxPages = Math.min(40, Math.max(1, Math.ceil(Math.max(spanCalDays, limit) / 15)));
+      const targetRows = Math.max(limit, Math.min(800, spanCalDays));
+      const rows = await fetchEastmoneyFundNav(reqCode, targetRows, {
+        startDate,
+        endDate,
+        maxPages,
+      });
+      return rows.filter(r => r.nav_date >= startDate && r.nav_date <= endDate);
+    }
+
+    // Eastmoney lsjz pages newest-first from *today*; when `end_date` is in the past, widen the
+    // request by the calendar-day lag and paginate up to ceil(days / 15) pages so `limit` rows
+    // at/before `end_date` are still covered.
     const lagDays = /^\d{8}$/.test(endDate) && endDate < todayYmd
-      ? Math.round(
-        (Date.UTC(+todayYmd.slice(0, 4), +todayYmd.slice(4, 6) - 1, +todayYmd.slice(6, 8))
-          - Date.UTC(+endDate.slice(0, 4), +endDate.slice(4, 6) - 1, +endDate.slice(6, 8))) / 86_400_000,
-      )
+      ? Math.round((utcDayMs(todayYmd) - utcDayMs(endDate)) / 86_400_000)
       : 0;
-    const pageSize = Math.min(limit + Math.max(0, lagDays), 500);
+    const targetRows = Math.min(limit + Math.max(0, lagDays), 800);
+    const maxPages = Math.min(40, Math.max(1, Math.ceil(targetRows / 15)));
     const cachedList = lagDays <= 0 && limit <= 20 && isFresh(cachedNavByCode)
       ? cachedNavByCode!.map.get(reqCode)
       : undefined;
-    const rows = cachedList ?? await fetchEastmoneyFundNav(reqCode, pageSize);
+    const rows = cachedList ?? await fetchEastmoneyFundNav(reqCode, targetRows, {
+      ...(lagDays > 0 && /^\d{8}$/.test(endDate) ? { endDate } : {}),
+      maxPages,
+    });
     return rows.filter(r => r.nav_date <= endDate);
   }
 

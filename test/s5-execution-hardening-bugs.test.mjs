@@ -622,8 +622,8 @@ test('P0-5 & P1-1: frozen anchor w*, exact target weight sum === 1.0, overdue wa
   assert.equal(rD2Overdue.transition_glide.is_tranche_overdue, true);
   assert.equal(rD2Overdue.transition_glide.next_tranche_date, d2);
   assert.ok(
-    rD2Overdue.blocked_buys.some(b => b.ts_code === '159985.SZ' && b.reason === 'ETF_PREMIUM_ABOVE_250BPS'),
-    '159985.SZ should remain premium-blocked',
+    rD2Overdue.blocked_buys.some(b => b.ts_code === '159985.SZ' && b.reason === 'ETF_PREMIUM_ABOVE_LIMIT'),
+    '159985.SZ should remain premium-blocked (> 400bps)',
   );
   assert.equal(rD2Overdue.legs.length, 0, `expected zero actionable legs left, got ${JSON.stringify(rD2Overdue.legs.map(l => `${l.ts_code}:${l.gross_cents}`))}`);
   assert.equal(
@@ -675,8 +675,8 @@ test('P1-2: executionGuard fails closed on missing NAV when requested; S5 midday
   const lagDate = days[prevIdx - 1];
   const lagCloseOk = marketDb.prepare('SELECT close FROM fund_daily WHERE ts_code = ? AND trade_date = ?')
     .get(lagRallyOkLeg.ts_code, lagDate).close;
-  // On lagDate: unit_nav === close (0% same-date premium); on prevDate: +1.8% close; today: +1.5% intraday rally -> raw live/staleNav = +3.33% > 2.5%, implied = +1.5% <= 2.5%!
-  const prevCloseOk = Number((lagCloseOk * 1.018).toFixed(4));
+  // On lagDate: unit_nav === close (0% same-date premium); on prevDate: +3.0% close; today: +1.5% intraday rally -> raw live/staleNav = +4.55% > 4.0%, implied = +1.5% <= 4.0%!
+  const prevCloseOk = Number((lagCloseOk * 1.03).toFixed(4));
   const liveCloseOk = Number((prevCloseOk * 1.015).toFixed(4));
   marketDb.prepare('DELETE FROM fund_nav WHERE ts_code = ? AND nav_date > ?').run(lagRallyOkLeg.ts_code, lagDate);
   marketDb.prepare('UPDATE fund_nav SET unit_nav = ?, accum_nav = ?, adj_nav = ? WHERE ts_code = ? AND nav_date = ?')
@@ -684,11 +684,11 @@ test('P1-2: executionGuard fails closed on missing NAV when requested; S5 midday
   marketDb.prepare('UPDATE fund_daily SET close = ? WHERE ts_code = ? AND trade_date = ?')
     .run(prevCloseOk, lagRallyOkLeg.ts_code, prevDate);
 
-  // For lagSpikeBadLeg: 0% same-date premium on lagDate, +3.0% intraday spike above priorClose -> MUST be blocked!
+  // For lagSpikeBadLeg: 0% same-date premium on lagDate, +4.5% intraday spike above priorClose -> MUST be blocked (> +4.0%)!
   const lagCloseBad = marketDb.prepare('SELECT close FROM fund_daily WHERE ts_code = ? AND trade_date = ?')
     .get(lagSpikeBadLeg.ts_code, lagDate).close;
   const prevCloseBad = lagSpikeBadLeg.ref_price_cny;
-  const liveCloseBad = Number((prevCloseBad * 1.03).toFixed(4));
+  const liveCloseBad = Number((prevCloseBad * 1.045).toFixed(4));
   marketDb.prepare('DELETE FROM fund_nav WHERE ts_code = ? AND nav_date > ?').run(lagSpikeBadLeg.ts_code, lagDate);
   marketDb.prepare('UPDATE fund_nav SET unit_nav = ?, accum_nav = ?, adj_nav = ? WHERE ts_code = ? AND nav_date = ?')
     .run(lagCloseBad, lagCloseBad, lagCloseBad, lagSpikeBadLeg.ts_code, lagDate);
@@ -758,7 +758,7 @@ test('P1-2: executionGuard fails closed on missing NAV when requested; S5 midday
     [missingNavLeg.ts_code, quoteRow({ ts_code: missingNavLeg.ts_code, trade_date: todayDate, close: missingNavLeg.ref_price_cny, pre_close: missingNavLeg.ref_price_cny, pct_chg: 0 })],
     [hysteresisLeg.ts_code, quoteRow({ ts_code: hysteresisLeg.ts_code, trade_date: todayDate, close: hysteresisLeg.ref_price_cny, pre_close: hysteresisLeg.ref_price_cny, pct_chg: 0 })],
     [lagRallyOkLeg.ts_code, quoteRow({ ts_code: lagRallyOkLeg.ts_code, trade_date: todayDate, close: liveCloseOk, pre_close: prevCloseOk, pct_chg: 1.5 })],
-    [lagSpikeBadLeg.ts_code, quoteRow({ ts_code: lagSpikeBadLeg.ts_code, trade_date: todayDate, close: liveCloseBad, pre_close: prevCloseBad, pct_chg: 3.0 })],
+    [lagSpikeBadLeg.ts_code, quoteRow({ ts_code: lagSpikeBadLeg.ts_code, trade_date: todayDate, close: liveCloseBad, pre_close: prevCloseBad, pct_chg: 4.5 })],
   ]);
   const quotes = buildQuotes(patchedReport, todayDate, closeOnPrev, overrides);
 
@@ -788,11 +788,11 @@ test('P1-2: executionGuard fails closed on missing NAV when requested; S5 midday
   assert.ok(Math.abs((checkLagOk?.live_premium_pct ?? 99) - 1.5) < 0.05);
 
   const checkLagBad = res.planned_legs_check.find(l => l.ts_code === lagSpikeBadLeg.ts_code);
-  assert.equal(checkLagBad?.premium_blocked, true, '+3.0% genuine intraday spike must STILL be blocked');
+  assert.equal(checkLagBad?.premium_blocked, true, '+4.5% genuine intraday spike must STILL be blocked (> +4.0%)');
   assert.equal(checkLagBad?.verdict, 'BLOCKED_ETF_PREMIUM_OR_STALE_NAV');
 });
 
-test('P1-3: 1-day NAV lag repeating d4 <= +1% NAV on d5 does not double-count to unlock hysteresis prematurely', t => {
+test('P1-3: 1-day NAV lag repeating d4 <= +1.5% NAV on d5 does not double-count to unlock hysteresis prematurely', t => {
   const { marketDb, portfolioDb, researchDb, admissionDbPath, days, prevIdx, prevDate } = setupFixture(t);
 
   // Trailing 5 sessions ending on prevDate (d5): [d1, d2, d3, d4, d5]
@@ -803,9 +803,9 @@ test('P1-3: 1-day NAV lag repeating d4 <= +1% NAV on d5 does not double-count to
   const targetCode = '518880.SH';
 
   const closeAt = d => marketDb.prepare('SELECT close FROM fund_daily WHERE ts_code = ? AND trade_date = ?').get(targetCode, d).close;
-  // d2: +300 bps breach; d3: +180 bps; d4: +40 bps; d5: NO NAV row (1-day lag repeats d4!)
+  // d2: +450 bps breach (> 400 bps); d3: +180 bps (> 150 bps unlock); d4: +40 bps (<= 150 bps); d5: NO NAV row (1-day lag repeats d4!)
   marketDb.prepare('UPDATE fund_nav SET unit_nav = ? WHERE ts_code = ? AND nav_date = ?')
-    .run(Number((closeAt(d2) / 1.03).toFixed(4)), targetCode, d2);
+    .run(Number((closeAt(d2) / 1.045).toFixed(4)), targetCode, d2);
   marketDb.prepare('UPDATE fund_nav SET unit_nav = ? WHERE ts_code = ? AND nav_date = ?')
     .run(Number((closeAt(d3) / 1.018).toFixed(4)), targetCode, d3);
   marketDb.prepare('UPDATE fund_nav SET unit_nav = ? WHERE ts_code = ? AND nav_date = ?')
@@ -826,8 +826,8 @@ test('P1-3: 1-day NAV lag repeating d4 <= +1% NAV on d5 does not double-count to
     'single d4 NAV repeated on d5 under 1-day lag MUST NOT double-count to unlock hysteresis',
   );
 
-  // Now publish genuine distinct d5 NAV at +30 bps -> 2 distinct nav_dates (d4, d5) <= +100 bps -> UNLOCKS!
-  const d5Nav = Number((closeAt(d5) / 1.003).toFixed(4));
+  // Now publish genuine distinct d5 NAV at +120 bps -> 2 distinct nav_dates (d4, d5) <= +150 bps -> UNLOCKS!
+  const d5Nav = Number((closeAt(d5) / 1.012).toFixed(4));
   upsertRows(marketDb, 'fund_nav', ['ts_code', 'ann_date', 'nav_date', 'unit_nav', 'accum_nav', 'adj_nav'], [{
     ts_code: targetCode,
     ann_date: d5,
@@ -847,7 +847,7 @@ test('P1-3: 1-day NAV lag repeating d4 <= +1% NAV on d5 does not double-count to
   assert.equal(
     unlockedReport.blocked_buys.some(b => b.ts_code === targetCode),
     false,
-    '2 distinct nav_dates (d4, d5) <= +100 bps must unlock hysteresis',
+    '2 distinct nav_dates (d4, d5) <= +150 bps must unlock hysteresis',
   );
 });
 
