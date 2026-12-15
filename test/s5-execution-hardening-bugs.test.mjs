@@ -19,7 +19,7 @@ import {
   renderS5DomHrpMarkdown,
 } from '../build/portfolio/s5DomHrpEngine.js';
 import { recordS5AdmissionAction } from '../build/portfolio/s5Policy.js';
-import { startS5Transition } from '../build/portfolio/s5TransitionGlide.js';
+import { advanceS5Transition, startS5Transition } from '../build/portfolio/s5TransitionGlide.js';
 import { weekdays } from './ashare-fixture.mjs';
 
 function quoteRow(over) {
@@ -1132,4 +1132,344 @@ test('R2 P2-3c: same-day bought substitute ETF (159330.SZ) displays canonical 51
     canonicalTargetWeight,
     'substitute ETF 159330.SZ must display canonical 510300.SH target_weight',
   );
+});
+
+function setupProxyTrimFixture(t, { divVolAmplitude, positions, cashCents, extraCloseTargets = {} }) {
+  const dir = mkdtempSync(join(tmpdir(), 'ashare-s5-proxy-trim-'));
+  const prevEnv = {
+    ASHARE_PRIMARY_STRATEGY: process.env.ASHARE_PRIMARY_STRATEGY,
+    ASHARE_S5_ADMISSION_DB: process.env.ASHARE_S5_ADMISSION_DB,
+    ASHARE_STRATEGY_ADMISSION_DB_PATH: process.env.ASHARE_STRATEGY_ADMISSION_DB_PATH,
+    ASHARE_PORTFOLIO_DB_PATH: process.env.ASHARE_PORTFOLIO_DB_PATH,
+    ASHARE_DB_PATH: process.env.ASHARE_DB_PATH,
+  };
+  t.after(() => {
+    for (const [key, val] of Object.entries(prevEnv)) {
+      if (val === undefined) delete process.env[key];
+      else process.env[key] = val;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const marketDbPath = join(dir, 'ashare.sqlite');
+  const portfolioDbPath = join(dir, 'portfolio.sqlite');
+  const researchDbPath = join(dir, 'research.sqlite');
+  const admissionDir = join(dir, 'admission');
+  mkdirSync(admissionDir, { recursive: true, mode: 0o700 });
+  chmodSync(admissionDir, 0o700);
+  const admissionDbPath = join(admissionDir, 'strategy-admission.sqlite');
+  const briefDir = join(dir, 'daily-briefs');
+  mkdirSync(briefDir, { recursive: true });
+
+  process.env.ASHARE_DB_PATH = marketDbPath;
+  process.env.ASHARE_PORTFOLIO_DB_PATH = portfolioDbPath;
+  process.env.ASHARE_S5_ADMISSION_DB = admissionDbPath;
+  delete process.env.ASHARE_STRATEGY_ADMISSION_DB_PATH;
+  delete process.env.ASHARE_PRIMARY_STRATEGY;
+
+  const marketDb = openAshareDb(marketDbPath);
+  t.after(() => marketDb.close());
+  const portfolioDb = openPortfolioDb(portfolioDbPath, { writable: true, marketPath: marketDbPath });
+  t.after(() => portfolioDb.close());
+  const researchDb = openResearchDb(researchDbPath, marketDbPath);
+  t.after(() => researchDb.close());
+
+  // Calendar covering 2026-09-01 through late Jan 2027 (>85 trading days, includes 20261229..20261231 and 20270104..20270115)
+  const { days, calRows } = buildCalendar('20260901', 105);
+  upsertRows(marketDb, 'trade_cal', ['cal_date', 'is_open', 'pretrade_date'], calRows);
+  assert.ok(days.includes('20261231'), 'expected 20261231 in weekday calendar');
+  assert.ok(days.includes('20261229'), 'expected 20261229 in weekday calendar');
+  assert.ok(days.includes('20261230'), 'expected 20261230 in weekday calendar');
+
+  const allCodes = [...new Set([...S5_DOM_HRP_RISK_CODES, ...S5_DOM_HRP_DEFENSIVE_CODES, '159207.SZ', '159549.SZ'])];
+  const barRows = [];
+  const adjRows = [];
+  const navRows = [];
+  const idxRows = [];
+  const closeByDate = new Map();
+
+  const targetCloseIdx = days.indexOf('20261231');
+  for (let idx = 0; idx < allCodes.length; idx++) {
+    const code = allCodes[idx];
+    const rawSeries = [];
+    let px = code === '511010.SH' || code === '511880.SH' ? 100.0 : 1.0 + idx * 0.1;
+    for (let tIdx = 0; tIdx < days.length; tIdx++) {
+      let ret;
+      if (code === '511010.SH' || code === '511880.SH') {
+        ret = 0.0001;
+      } else if (code === '510880.SH') {
+        // High volatility on 510880.SH drives a controlled low HRP target weight
+        ret = tIdx >= targetCloseIdx - 2 && tIdx <= targetCloseIdx
+          ? 0
+          : Math.sin((tIdx + 1) * 1.37) * divVolAmplitude;
+      } else if (code === '159207.SZ') {
+        ret = tIdx >= targetCloseIdx - 2 && tIdx <= targetCloseIdx ? 0 : 0.0002;
+      } else {
+        ret = Math.sin((tIdx + 1) * (idx + 2) * 0.41) * 0.008;
+      }
+      px = px * (1 + ret);
+      rawSeries.push(px);
+    }
+    const desiredClose = extraCloseTargets[code];
+    const scale = desiredClose ? desiredClose / rawSeries[targetCloseIdx] : 1;
+    for (let tIdx = 0; tIdx < days.length; tIdx++) {
+      const d = days[tIdx];
+      const finalPx = Number((rawSeries[tIdx] * scale).toFixed(4));
+      if (!closeByDate.has(d)) closeByDate.set(d, new Map());
+      closeByDate.get(d).set(code, finalPx);
+      barRows.push({
+        ts_code: code,
+        trade_date: d,
+        open: finalPx,
+        high: Number((finalPx * 1.01).toFixed(4)),
+        low: Number((finalPx * 0.99).toFixed(4)),
+        close: finalPx,
+        pre_close: finalPx,
+        change: 0,
+        pct_chg: 0,
+        vol: 50000,
+        amount: 20000,
+      });
+      adjRows.push({ ts_code: code, trade_date: d, adj_factor: 1.0 });
+      navRows.push({
+        ts_code: code,
+        ann_date: d,
+        nav_date: d,
+        unit_nav: finalPx,
+        accum_nav: finalPx,
+        adj_nav: finalPx,
+      });
+    }
+  }
+  for (const d of days) {
+    idxRows.push({ ts_code: '000300.SH', trade_date: d, open: 3900, high: 3920, low: 3880, close: 3900, pre_close: 3900, pct_chg: 0, vol: 100000, amount: 50000000 });
+    idxRows.push({ ts_code: '000905.SH', trade_date: d, open: 5900, high: 5920, low: 5880, close: 5900, pre_close: 5900, pct_chg: 0, vol: 100000, amount: 40000000 });
+    idxRows.push({ ts_code: '399006.SZ', trade_date: d, open: 2200, high: 2220, low: 2180, close: 2200, pre_close: 2200, pct_chg: 0, vol: 100000, amount: 30000000 });
+  }
+  upsertRows(marketDb, 'fund_daily', ['ts_code', 'trade_date', 'open', 'high', 'low', 'close', 'pre_close', 'change', 'pct_chg', 'vol', 'amount'], barRows);
+  upsertRows(marketDb, 'fund_adj', ['ts_code', 'trade_date', 'adj_factor'], adjRows);
+  upsertRows(marketDb, 'fund_nav', ['ts_code', 'ann_date', 'nav_date', 'unit_nav', 'accum_nav', 'adj_nav'], navRows);
+  upsertRows(marketDb, 'index_daily', ['ts_code', 'trade_date', 'open', 'high', 'low', 'close', 'pre_close', 'pct_chg', 'vol', 'amount'], idxRows);
+
+  const baselineDate = days[10];
+  const baselineDash = `${baselineDate.slice(0, 4)}-${baselineDate.slice(4, 6)}-${baselineDate.slice(6, 8)}`;
+  const secMv = positions.reduce((s, p) => s + p.market_value_cents, 0);
+  importSnapshot(portfolioDb, {
+    snapshot_id: 'snap-proxy-trim',
+    as_of: baselineDash,
+    source: 'test_fixture',
+    note: 'proxy trimOrder regression fixture',
+    warnings: [],
+    is_current: true,
+    positions,
+    totals: {
+      total_assets_cents: secMv + cashCents,
+      securities_mv_cents: secMv,
+      cash_cents: cashCents,
+      wealth_cents: 0,
+      unrealized_pnl_cents: 0,
+    },
+  }, { confirmCurrent: true, confirmedBy: 'tester' });
+  initBaseline(portfolioDb, 'real-main', { asOf: baselineDate, snapshotId: 'snap-proxy-trim', cashCents });
+  confirmRealAccount(portfolioDb, 'real-main', { confirm: true, note: 'test' });
+  recordS5AdmissionAction({
+    action: 'GRANT',
+    accountId: 'real-main',
+    reason: 'proxy trim regression live grant',
+    operator: 'tester',
+    validFrom: '2026-01-01T00:00:00.000Z',
+    validUntil: '2099-01-01T00:00:00.000Z',
+    admissionDbPath,
+  });
+
+  return { marketDb, portfolioDb, researchDb, admissionDbPath, briefDir, days, closeByDate };
+}
+
+test('R3 Test A: non-final Tranche 2 net trim sells transition proxy 159207.SZ FIRST and does NOT sell canonical 510880.SH when excess < proxy MV', async t => {
+  const { marketDb, portfolioDb, researchDb, admissionDbPath, briefDir, days, closeByDate } = setupProxyTrimFixture(t, {
+    divVolAmplitude: 0.0175,
+    extraCloseTargets: { '510880.SH': 1.0, '159207.SZ': 1.0 },
+    positions: [
+      {
+        ts_code: '510880.SH',
+        name: '红利ETF',
+        quantity: 5_000,
+        ref_price_milli: 1000,
+        ref_cost_milli: 1000,
+        market_value_cents: 500_000, // ¥5,000
+      },
+      {
+        ts_code: '159207.SZ',
+        name: '广发智选高股息ETF',
+        quantity: 2_600,
+        ref_price_milli: 1000,
+        ref_cost_milli: 1000,
+        market_value_cents: 260_000, // ¥2,600
+      },
+    ],
+    cashCents: 9_240_000, // total ¥100,000
+  });
+
+  startS5Transition(researchDb, {
+    accountId: 'real-main',
+    tranches: 3,
+    dates: ['20261215', '20261231', '20270115'],
+    note: 'proxy trim test A',
+  });
+  advanceS5Transition(researchDb, { accountId: 'real-main', asOf: '20261215', note: 'advance to tranche 2' });
+
+  const report = buildS5DomHrpReport({
+    portfolioDb,
+    ashareDb: marketDb,
+    researchDb,
+    accountId: 'real-main',
+    asOf: '20261231',
+    admissionDbPath,
+  });
+
+  assert.equal(report.status, 'OK');
+  assert.equal(report.cadence.rebalance_decision, 'REBALANCE');
+  assert.equal(report.transition_glide?.tranche_index, 2);
+  assert.equal(report.transition_glide?.total_tranches, 3);
+
+  const managed = report.account.managed_assets_cents;
+  const targetWeight510880 = report.transition_glide.tranche_target_weights['510880.SH'];
+  const targetCents510880 = Math.round(targetWeight510880 * managed);
+  const excessCents = 760_000 - targetCents510880;
+  assert.ok(
+    excessCents >= 100_000 && excessCents < 260_000,
+    `expected excess between ¥1,000 and ¥2,600 (target ~¥5,600), got target=${targetCents510880}c excess=${excessCents}c`,
+  );
+
+  const proxyTrimLeg = report.legs.find(l => l.ts_code === '159207.SZ' && l.side === 'SELL');
+  const canonicalSellLeg = report.legs.find(l => l.ts_code === '510880.SH' && l.side === 'SELL');
+  assert.ok(proxyTrimLeg, 'expected REBALANCE_TRIM SELL leg on transition proxy 159207.SZ');
+  assert.equal(proxyTrimLeg.action, 'REBALANCE_TRIM');
+  assert.equal(proxyTrimLeg.canonical_signal_code, '510880.SH');
+  assert.equal(proxyTrimLeg.shares % 100, 0, 'partial proxy trim must use 100-share lots');
+  assert.equal(proxyTrimLeg.shares, Math.floor(excessCents / 10_000) * 100);
+  assert.ok(proxyTrimLeg.shares < 2_600, 'partial proxy trim must not over-sell proxy');
+  assert.ok(proxyTrimLeg.gross_cents >= 100_000, 'partial proxy trim must respect minLegCents');
+  assert.ok(proxyTrimLeg.note.includes('过渡期代理'), `expected clear proxy trim note, got: ${proxyTrimLeg.note}`);
+  assert.equal(canonicalSellLeg, undefined, 'canonical 510880.SH must NOT be sold while proxy 159207.SZ absorbs the trim');
+
+  const proxyHolding = report.holdings.find(h => h.ts_code === '159207.SZ');
+  assert.ok(proxyHolding && proxyHolding.target_weight < proxyHolding.current_weight);
+
+  // Confirm middayCheck on next trading day handles REBALANCE_TRIM SELL on 159207.SZ cleanly
+  const nextDate = days[days.indexOf('20261231') + 1];
+  writeDailyBrief(join(briefDir, 's5-20261231.json'), report);
+  const quotes = buildQuotes(report, nextDate, closeByDate.get('20261231'));
+  const midday = await buildIntradayMiddayCheck({
+    portfolioDb,
+    marketDb,
+    researchDb,
+    accountId: 'real-main',
+    briefDir,
+    nowMs: shanghaiMs(nextDate, 10, 30),
+    strategy: 's5',
+    fetchQuotes: async () => quotes,
+  });
+  assert.equal(midday.status, 'OK');
+  const checkedProxyLeg = midday.planned_legs_check.find(l => l.ts_code === '159207.SZ' && l.side === 'SELL');
+  assert.equal(checkedProxyLeg?.action, 'REBALANCE_TRIM');
+  assert.equal(checkedProxyLeg?.verdict, 'SELL_READY');
+  assert.equal(checkedProxyLeg?.shares, proxyTrimLeg.shares);
+});
+
+test('R3 Test B: non-final Tranche 2 net trim where target < proxy MV liquidates 159207.SZ completely (incl. odd lot) FIRST, then trims 510880.SH only for remaining excess', t => {
+  const proxyPriceCny = 1.2683;
+  const proxyPriceMilli = Math.round(proxyPriceCny * 1000); // 1268
+  const proxyShares = 2_050; // includes 50-share odd lot!
+  const proxyMvCents = Math.round((proxyShares * proxyPriceMilli) / 10); // 259,940c (~¥2,600)
+
+  const { marketDb, portfolioDb, researchDb, admissionDbPath } = setupProxyTrimFixture(t, {
+    divVolAmplitude: 0.032,
+    extraCloseTargets: { '510880.SH': 1.0, '159207.SZ': proxyPriceCny },
+    positions: [
+      {
+        ts_code: '159207.SZ',
+        name: '广发智选高股息ETF',
+        quantity: proxyShares,
+        ref_price_milli: proxyPriceMilli,
+        ref_cost_milli: proxyPriceMilli,
+        market_value_cents: proxyMvCents,
+      },
+    ],
+    cashCents: 10_000_000 - proxyMvCents, // total ¥100,000
+  });
+
+  // Tranche 2 anchored at 20261229 (before 510880.SH buy on 20261230), so Tranche 2 target drops below proxy MV (~¥2,000 < ¥2,600)
+  startS5Transition(researchDb, {
+    accountId: 'real-main',
+    tranches: 3,
+    dates: ['20261215', '20261229', '20270115'],
+    note: 'proxy trim test B',
+  });
+  advanceS5Transition(researchDb, { accountId: 'real-main', asOf: '20261215', note: 'advance to tranche 2' });
+
+  // Buy ¥5,000 of canonical 510880.SH on 20261230 (settled / sellable on 20261231, after anchor 20261229)
+  recordEvent(portfolioDb, {
+    event_id: 'buy-510880-post-anchor',
+    account_id: 'real-main',
+    event_type: 'TRADE_BUY',
+    occurred_on: '20261230',
+    ts_code: '510880.SH',
+    quantity: 5_000,
+    price_milli: 1000,
+    gross_cents: 500_000,
+    fee_cents: 500,
+    tax_cents: 0,
+    source: 'synthetic',
+    note: 'post-anchor canonical buy before tranche 2 evaluation',
+  });
+
+  const report = buildS5DomHrpReport({
+    portfolioDb,
+    ashareDb: marketDb,
+    researchDb,
+    accountId: 'real-main',
+    asOf: '20261231',
+    admissionDbPath,
+  });
+
+  assert.equal(report.status, 'OK');
+  assert.equal(report.cadence.rebalance_decision, 'REBALANCE');
+  assert.equal(report.transition_glide?.tranche_index, 2);
+  assert.equal(report.transition_glide?.total_tranches, 3);
+
+  const managed = report.account.managed_assets_cents;
+  const targetWeight510880 = report.transition_glide.tranche_target_weights['510880.SH'];
+  const targetCents510880 = Math.round(targetWeight510880 * managed);
+  const proxyHolding = report.holdings.find(h => h.ts_code === '159207.SZ');
+  const canHolding = report.holdings.find(h => h.ts_code === '510880.SH');
+  assert.ok(proxyHolding && canHolding);
+  const actualProxyMv = proxyHolding.market_value_cents;
+  const actualCombinedMv = actualProxyMv + canHolding.market_value_cents;
+  const totalExcessCents = actualCombinedMv - targetCents510880;
+  assert.ok(
+    targetCents510880 < actualProxyMv && targetCents510880 > 100_000,
+    `expected target (${targetCents510880}c) strictly below proxy MV (${actualProxyMv}c) and above ¥1,000`,
+  );
+
+  const proxyIdx = report.legs.findIndex(l => l.ts_code === '159207.SZ' && l.side === 'SELL');
+  const canIdx = report.legs.findIndex(l => l.ts_code === '510880.SH' && l.side === 'SELL');
+  assert.ok(proxyIdx >= 0, 'expected REBALANCE_TRIM SELL on transition proxy 159207.SZ');
+  assert.ok(canIdx >= 0, 'expected REBALANCE_TRIM SELL on canonical 510880.SH for remaining excess');
+  assert.ok(proxyIdx < canIdx, `proxy 159207.SZ (idx ${proxyIdx}) must be sold strictly BEFORE canonical 510880.SH (idx ${canIdx})`);
+
+  const proxyLeg = report.legs[proxyIdx];
+  const canLeg = report.legs[canIdx];
+  assert.equal(proxyLeg.action, 'REBALANCE_TRIM');
+  assert.equal(proxyLeg.canonical_signal_code, '510880.SH');
+  assert.equal(proxyLeg.shares, proxyShares, 'proxy 159207.SZ must be FULLY liquidated including odd lot (2050 shares)');
+  assert.equal(proxyLeg.lots, Math.ceil(proxyShares / 100));
+  assert.ok(proxyLeg.note.includes('过渡期代理'), `expected clear proxy liquidation note, got: ${proxyLeg.note}`);
+  assert.equal(proxyHolding.target_weight, 0, 'fully liquidated proxy target_weight must be 0');
+
+  const expectedRemainingExcess = totalExcessCents - proxyLeg.gross_cents;
+  const expectedCanShares = Math.floor(expectedRemainingExcess / 10_000) * 100;
+  assert.equal(canLeg.action, 'REBALANCE_TRIM');
+  assert.equal(canLeg.shares, expectedCanShares, 'canonical 510880.SH must be trimmed ONLY for remaining excess after proxy full liquidation');
+  assert.ok(canLeg.shares < 5_000, 'canonical 510880.SH must preserve target position rather than liquidating 100%');
 });

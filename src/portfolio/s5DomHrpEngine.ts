@@ -1912,7 +1912,9 @@ export function buildS5DomHrpReport(input: BuildS5DomHrpReportOptions): S5DomHrp
         ...(defensiveMode === 'TREASURY_ETF' ? [policy.defensiveTreasuryEtf] : []),
       ];
 
-      // 2) REBALANCE_TRIM: trim S5 canonical + substitute holdings above target (selling non-whitelist canonical FIRST)
+      // 2) REBALANCE_TRIM: trim S5 canonical + substitute holdings above target
+      //    (during non-final glide tranches, sell matching transition proxies FIRST,
+      //     then non-whitelist canonical, then whitelist substitute)
       for (const canonicalCode of activeManagedCanonical) {
         const subCode = S5_EXECUTION_SUBSTITUTES[canonicalCode as keyof typeof S5_EXECUTION_SUBSTITUTES];
         const canPos = heldByCode.get(canonicalCode);
@@ -1932,26 +1934,42 @@ export function buildS5DomHrpReport(input: BuildS5DomHrpReportOptions): S5DomHrp
         if (targetCents >= combinedMv) continue;
 
         let remainingExcessCents = combinedMv - targetCents;
-        // Sell non-whitelist canonical first, then whitelist substitute
-        const trimOrder = [canPos, subPos].filter(
-          (p): p is S5HoldingValuation => Boolean(p && p.quantity > 0 && !p.suspended_frozen),
+        // Sell transition proxies first (non-final glide tranches), then non-whitelist canonical, then whitelist substitute
+        const trimOrder = [...proxyHoldings, canPos, subPos].filter(
+          (p): p is S5HoldingValuation => Boolean(p && p.quantity > 0),
         );
 
         for (const pos of trimOrder) {
           if (remainingExcessCents <= 0) break;
+          const posMvCents = pos.market_value_cents ?? 0;
+          if (pos.suspended_frozen) {
+            skippedLegs.push({
+              ts_code: pos.ts_code,
+              intended_action: 'REBALANCE_TRIM',
+              reason: 'SKIPPED_SUSPENDED',
+              intended_notional_cents: Math.min(remainingExcessCents, posMvCents),
+            });
+            continue;
+          }
+          if (pos.is_transition_proxy) {
+            const proxyExcessCents = Math.min(posMvCents, remainingExcessCents);
+            pos.target_weight = Math.max(0, posMvCents - proxyExcessCents) / managedAssetsCents;
+          }
+
           const closeCny = pos.close_cny!;
           const priceMilli = pos.price_milli!;
           const lotCostCents = 10 * priceMilli;
+          const isFullProxyLiquidation = pos.is_transition_proxy && remainingExcessCents >= posMvCents;
 
-          if (targetWeight === 0) {
-            // Full liquidation of target=0 slot uses full sellable_quantity incl. odd lots
+          if (targetWeight === 0 || isFullProxyLiquidation) {
+            // Full liquidation of target=0 slot or fully-consumed transition proxy uses full sellable_quantity incl. odd lots
             if (pos.sellable_quantity <= 0) {
               warnings.push(`t1_locked_trim:${pos.ts_code} 需减持但可用份额受 T+1 锁仓限制`);
               skippedLegs.push({
                 ts_code: pos.ts_code,
                 intended_action: 'REBALANCE_TRIM',
                 reason: 'SKIPPED_T1_LOCKED',
-                intended_notional_cents: Math.min(remainingExcessCents, pos.market_value_cents ?? 0),
+                intended_notional_cents: Math.min(remainingExcessCents, posMvCents),
               });
               continue;
             }
@@ -1967,7 +1985,7 @@ export function buildS5DomHrpReport(input: BuildS5DomHrpReportOptions): S5DomHrp
               action: 'REBALANCE_TRIM',
               side: 'SELL',
               ts_code: pos.ts_code,
-              ...(pos.is_s5_substitute ? { canonical_signal_code: canonicalCode } : {}),
+              ...(pos.is_s5_substitute || pos.is_transition_proxy ? { canonical_signal_code: canonicalCode } : {}),
               shares,
               lots,
               ref_price_cny: closeCny,
@@ -1980,7 +1998,9 @@ export function buildS5DomHrpReport(input: BuildS5DomHrpReportOptions): S5DomHrp
               buy_chase_guard_bps: null,
               max_buy_price_cny: null,
               nav_check: null,
-              note: '目标权重为 0，全额清退（含零股）',
+              note: pos.is_transition_proxy
+                ? '非末批净减仓优先减持过渡期代理（全额清退含零股），再动规范主品'
+                : '目标权重为 0，全额清退（含零股）',
             });
             continue;
           }
@@ -2004,7 +2024,7 @@ export function buildS5DomHrpReport(input: BuildS5DomHrpReportOptions): S5DomHrp
               ts_code: pos.ts_code,
               intended_action: 'REBALANCE_TRIM',
               reason: 'SKIPPED_T1_LOCKED',
-              intended_notional_cents: remainingExcessCents,
+              intended_notional_cents: Math.min(remainingExcessCents, posMvCents),
             });
             continue;
           }
@@ -2029,7 +2049,7 @@ export function buildS5DomHrpReport(input: BuildS5DomHrpReportOptions): S5DomHrp
             action: 'REBALANCE_TRIM',
             side: 'SELL',
             ts_code: pos.ts_code,
-            ...(pos.is_s5_substitute ? { canonical_signal_code: canonicalCode } : {}),
+            ...(pos.is_s5_substitute || pos.is_transition_proxy ? { canonical_signal_code: canonicalCode } : {}),
             shares,
             lots,
             ref_price_cny: closeCny,
@@ -2042,7 +2062,9 @@ export function buildS5DomHrpReport(input: BuildS5DomHrpReportOptions): S5DomHrp
             buy_chase_guard_bps: null,
             max_buy_price_cny: null,
             nav_check: null,
-            note: `减仓至目标权重 ${(targetWeight * 100).toFixed(2)}%`,
+            note: pos.is_transition_proxy
+              ? '非末批净减仓优先减持过渡期代理，再动规范主品'
+              : `减仓至目标权重 ${(targetWeight * 100).toFixed(2)}%`,
           });
         }
       }

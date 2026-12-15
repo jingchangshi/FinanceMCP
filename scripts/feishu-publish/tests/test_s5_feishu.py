@@ -770,6 +770,58 @@ class TestS5Feishu(unittest.TestCase):
         self.assertEqual(holding_row["judgment"], "按计划清退卖出")
         self.assertNotIn("过渡期因子代理持有", strip_tags(xml_text))
 
+    def test_non_final_tranche_proxy_rebalance_trim_renders_cleanly(self):
+        report = _s5_rebalance_report()
+        report["holdings"] = [
+            {
+                "ts_code": "159207.SZ",
+                "quantity": 2050,
+                "sellable_quantity": 2050,
+                "t1_locked_quantity": 0,
+                "settlement_rule": "T+1",
+                "close_cny": 1.268,
+                "price_milli": 1268,
+                "market_value_cents": 259_940,
+                "current_weight": 0.026,
+                "target_weight": 0.0,
+                "is_s5_risk": False,
+                "is_s5_substitute": False,
+                "canonical_signal_code": "510880.SH",
+                "is_defensive_treasury": False,
+                "is_legacy": False,
+                "is_unmanaged": False,
+                "is_transition_proxy": True,
+                "is_deferred_legacy": False,
+                "suspended_frozen": False,
+            }
+        ]
+        report["legs"] = [
+            {
+                "action": "REBALANCE_TRIM",
+                "side": "SELL",
+                "ts_code": "159207.SZ",
+                "canonical_signal_code": "510880.SH",
+                "shares": 2050,
+                "lots": 21,
+                "ref_price_cny": 1.268,
+                "ref_price_milli": 1268,
+                "gross_cents": 259_940,
+                "fees": {"commission_cents": 65, "transfer_fee_cents": 0, "stamp_duty_cents": 0, "actual_fee_estimate_cents": 65},
+                "net_cash_delta_cents": 259_875,
+                "funding_status": "SELL_PROCEEDS",
+                "execution_window": "09:15-09:25_OPEN_OR_CONTINUOUS",
+                "buy_chase_guard_bps": None,
+                "max_buy_price_cny": None,
+                "nav_check": None,
+                "note": "非末批净减仓优先减持过渡期代理（全额清退含零股），再动规范主品",
+            }
+        ]
+        sections, xml_text, _ = self._assert_clean_s5_render_and_notify(report, label="NON_FINAL_PROXY_TRIM")
+        holding_row = sections["sections"]["持仓判断"]["holdings"][0]
+        self.assertEqual(holding_row["judgment"], "按计划减仓")
+        self.assertIn("广发智选高股息ETF", holding_row["symbol"])
+        self.assertNotIn("过渡期因子代理持有", strip_tags(xml_text))
+
     def test_state_basis_engine_keys_action_mode_and_min_leg_fallback(self):
         for basis_key, expected_zh in (
             ("ledger_reconstruction", "账本流水重建"),
