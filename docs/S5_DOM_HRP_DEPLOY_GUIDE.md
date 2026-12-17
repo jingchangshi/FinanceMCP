@@ -283,6 +283,26 @@ docker exec finance-mcp-ashare node build/cli/ashareCli.js portfolio-s5-admit re
        # 如需指定 S5 刷新日期或跳过刷新：--s5-date YYYYMMDD / --no-refresh-s5
        ```
     - 客户端默认请求 `ASHARE_PRIVATE_MCP_URL`（默认 `http://127.0.0.1:8130/private/mcp`），从环境变量 `ASHARE_PRIVATE_PORTFOLIO_TOKEN` 或仓库相对路径 `deploy/ashare/.env` 静默读取令牌，绝不打印任何凭据。
+- **受控 S5 过渡滑道管理（默认关闭，Opt-In）**: `ashare_portfolio_s5_glide_manage`（`readOnlyHint: false`，`idempotentHint: true`，与 `ashare_portfolio_record_events` 共用 `ASHARE_ENABLE_LEDGER_WRITE_TOOL=1` 与 `portfolio:admin` / 静态令牌门控；`portfolio:read` 与 `research:append` 均返回 HTTP 403）。
+  - **自然语言推进/管理三批次过渡滑道（通过本机客户端 `scripts/manage-private-glide.mjs`）**:
+    1. 查看当前过渡滑道状态（只读，不落库）：
+       ```bash
+       node scripts/manage-private-glide.mjs --account real-main --status
+       ```
+    2. 预演推进批次（携带 `--from-tranche <N>` 幂等守卫防止重复推进，默认 `--dry-run` 不写入 `research.sqlite`，返回 `before`、`preview_after` 与 `confirmation_digest`）：
+       ```bash
+       node scripts/manage-private-glide.mjs \
+         --account real-main --action advance --from-tranche 1 \
+         --note "tranche 1 fills recorded" --dry-run
+       ```
+    3. 确认无误后显式提交（追加写入不可变 `s5_transition_events`，默认自动刷新 `s5-<date>.json` 与 `s5_shadow_observations`；亦支持 `--action accelerate` 加速至末批或 `--action cancel` 中止当前滑道）：
+       ```bash
+       node scripts/manage-private-glide.mjs \
+         --account real-main --action advance --from-tranche 1 \
+         --note "tranche 1 fills recorded" --recorded-by owner --commit
+       # 如需指定评估/刷新日期或跳过 S5 刷新：--s5-date YYYYMMDD / --no-refresh-s5
+       ```
+    - 与 `scripts/record-private-events.mjs` 相同，默认请求 `ASHARE_PRIVATE_MCP_URL`（默认 `http://127.0.0.1:8130/private/mcp`），静默读取环境变量或仓库相对路径 `deploy/ashare/.env` 中的令牌，绝不向日志或终端泄露凭据。
 
 ---
 

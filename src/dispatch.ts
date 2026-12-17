@@ -30,6 +30,8 @@ export const MIDDAY_CHECK_TOOL_NAME = 'ashare_intraday_midday_check';
 export const S5_REPORT_TOOL_NAME = 'ashare_portfolio_s5_report';
 /** 受控账本批量写入工具：只在私有端点且显式 ASHARE_ENABLE_LEDGER_WRITE_TOOL=1 时暴露。 */
 export const LEDGER_RECORD_EVENTS_TOOL_NAME = 'ashare_portfolio_record_events';
+/** 受控 S5 过渡滑道管理工具：只在私有端点且显式 ASHARE_ENABLE_LEDGER_WRITE_TOOL=1 时暴露。 */
+export const S5_GLIDE_MANAGE_TOOL_NAME = 'ashare_portfolio_s5_glide_manage';
 
 export const toolList = [
   { name: timestampTool.name, description: timestampTool.description, inputSchema: timestampTool.parameters },
@@ -262,6 +264,10 @@ export async function dispatchPrivateTool(name: string, args: Record<string, any
   if (name === LEDGER_RECORD_EVENTS_TOOL_NAME) {
     const { runLedgerRecordEventsTool } = await import('./portfolio/ledgerWriteTools.js');
     return runLedgerRecordEventsTool(args ?? {});
+  }
+  if (name === S5_GLIDE_MANAGE_TOOL_NAME) {
+    const { runS5GlideManageTool } = await import('./portfolio/ledgerWriteTools.js');
+    return runS5GlideManageTool(args ?? {});
   }
   // V1.0 研究/日报工具（C2/C6/D1）：与账本工具分开实现，同样只读。
   const { RESEARCH_PRIVATE_TOOLS, runPortfolioResearchTool } = await import('./portfolio/researchTools.js');

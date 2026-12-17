@@ -127,13 +127,13 @@ test('priority: code rule > broker category rule > category rule > default', () 
 
 test('fee administration is a local confirmed CLI; no public or private MCP tool can write it', () => {
   for (const tool of [...portfolioToolDefinitions, ...ashareToolDefinitions]) {
-    // 允许的例外是三个 append-only 研究写工具（研究日志/判断单元/Combined）以及受控 opt-in 账本
-    // 事件批量记录工具（仅 portfolio:admin / 静态令牌，绝不写费用配置表）。
+    // 允许的例外是三个 append-only 研究写工具（研究日志/判断单元/Combined）以及受控 opt-in
+    // 账本/滑道管理工具（仅 portfolio:admin / 静态令牌，绝不写费用配置表）。
     if (tool.name === 'ashare_chatgpt_research_record_append' || tool.name === 'ashare_research_thesis_append'
       || tool.name === 'ashare_research_combined_append') {
       assert.equal(tool.annotations.readOnlyHint, false); continue;
     }
-    if (tool.name === 'ashare_portfolio_record_events') {
+    if (tool.name === 'ashare_portfolio_record_events' || tool.name === 'ashare_portfolio_s5_glide_manage') {
       assert.equal(tool.annotations.readOnlyHint, false);
       assert.deepEqual(tool.securitySchemes, [{ type: 'oauth2', scopes: ['portfolio:admin'] }]);
       assert.doesNotMatch(tool.name, /fee|profile/, tool.name);

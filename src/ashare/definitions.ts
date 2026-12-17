@@ -592,6 +592,37 @@ export const portfolioToolDefinitions: { name: string; description: string; inpu
     annotations: APPEND_ONLY,
     securitySchemes: PRIVATE_ADMIN_SCHEMES,
   },
+  {
+    name: 'ashare_portfolio_s5_glide_manage',
+    description: '受控 S5 三批次过渡滑道管理工具（默认关闭，需显式设置 ASHARE_ENABLE_LEDGER_WRITE_TOOL=1）：支持查询当前滑道状态（status），以及在显式确认下推进（advance）、加速至末批（accelerate）或中止（cancel）处于 ACTIVE 状态的过渡滑道。支持 expected_from_tranche 幂等守卫防止重复推进；写操作默认 dry_run=true 仅做状态校验与前后预览（不写入 research.sqlite）；仅当 dry_run=false、confirm=true 且提供非空 recorded_by 与 note 时写入不可变 s5_transition_events 并默认刷新 S5 简报缓存与影子观察。仅限 /private/mcp 且必须持有 portfolio:admin scope 或已认证静态私有令牌（portfolio:read 与 research:append 均无权调用）。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['account_id', 'action'],
+      properties: {
+        account_id: { type: 'string', description: '目标账户标识（必填）' },
+        action: {
+          type: 'string',
+          enum: ['status', 'advance', 'accelerate', 'cancel'],
+          description: '滑道操作：status（查询状态）、advance（推进至下一批）、accelerate（加速至最后一批）、cancel（中止当前滑道）',
+        },
+        expected_from_tranche: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 10,
+          description: '可选：幂等守卫，要求当前 ACTIVE 批次索引等于该值才允许执行（防止重复推进）',
+        },
+        dry_run: { type: 'boolean', description: '写操作是否预演模式，默认 true（不写入 research.sqlite）' },
+        confirm: { type: 'boolean', description: '写操作是否显式确认提交，默认 false；dry_run=false 时必须为 true' },
+        recorded_by: { type: 'string', description: '操作人标识；写操作且 dry_run=false 时必填且非空' },
+        note: { type: 'string', description: '操作说明；advance/accelerate/cancel 必填且非空' },
+        refresh_s5: { type: 'boolean', description: '提交后是否刷新 S5 简报缓存与影子观察，默认 true' },
+        s5_date: { type: 'string', description: '可选：评估与刷新 S5 的目标交易日 YYYYMMDD' },
+      },
+    },
+    annotations: APPEND_ONLY,
+    securitySchemes: PRIVATE_ADMIN_SCHEMES,
+  },
 ];
 
 export const PORTFOLIO_TOOL_NAMES = new Set(portfolioToolDefinitions.map(t => t.name));
@@ -611,7 +642,10 @@ export const WRITE_SCOPE_TOOL_NAMES: ReadonlySet<string> = new Set(
  * 受控账本写入工具集：默认隐藏并拒绝，须同时满足 `ASHARE_ENABLE_LEDGER_WRITE_TOOL=1`
  * 以及 `portfolio:admin` scope 或已认证静态私有令牌（绝不允许 `research:append` 调用）。
  */
-export const LEDGER_WRITE_TOOL_NAMES: ReadonlySet<string> = new Set(['ashare_portfolio_record_events']);
+export const LEDGER_WRITE_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'ashare_portfolio_record_events',
+  'ashare_portfolio_s5_glide_manage',
+]);
 
 export function ledgerWriteToolEnabled(): boolean {
   return (process.env.ASHARE_ENABLE_LEDGER_WRITE_TOOL ?? '').trim() === '1';

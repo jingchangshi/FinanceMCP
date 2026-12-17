@@ -19,6 +19,7 @@ import {
   getAvailableToolList,
   getPrivateToolList,
   LEDGER_RECORD_EVENTS_TOOL_NAME,
+  S5_GLIDE_MANAGE_TOOL_NAME,
 } from '../build/dispatch.js';
 import { importSnapshot } from '../build/portfolio/account.js';
 import { openPortfolioDb } from '../build/portfolio/db.js';
@@ -28,12 +29,18 @@ import {
   readAccountCompleteness,
   replayAccount,
 } from '../build/portfolio/ledger.js';
-import { ledgerWriteToolEnabled, runLedgerRecordEventsTool } from '../build/portfolio/ledgerWriteTools.js';
+import {
+  ledgerWriteToolEnabled,
+  runLedgerRecordEventsTool,
+  runS5GlideManageTool,
+} from '../build/portfolio/ledgerWriteTools.js';
 import { buildS5DomHrpReport, recordS5ShadowObservation } from '../build/portfolio/s5DomHrpEngine.js';
+import { evaluateActiveS5Transition, startS5Transition } from '../build/portfolio/s5TransitionGlide.js';
 import { weekdays } from './ashare-fixture.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const CLIENT_SCRIPT = join(REPO_ROOT, 'scripts', 'record-private-events.mjs');
+const GLIDE_CLIENT_SCRIPT = join(REPO_ROOT, 'scripts', 'manage-private-glide.mjs');
 const RESOURCE_PATH = '/private/mcp';
 const STATIC_TOKEN = 'test-static-admin-token-4f9e2b8c1d7a6e03';
 const OAUTH_PASSWORD = 'correct-horse-battery-staple';
@@ -921,4 +928,521 @@ test('6. scripts/record-private-events.mjs parses text/event-stream responses cl
   assert.equal(proc.stdout.includes(mockToken), false);
   assert.equal(proc.stderr.includes(mockToken), false);
   assert.deepEqual(JSON.parse(proc.stdout), { ok: true, committed: false, dry_run: true, account_id: 'real-main' });
+});
+
+// -----------------------------------------------------------------------------
+// 6. Controlled S5 transition glide management (ashare_portfolio_s5_glide_manage)
+// -----------------------------------------------------------------------------
+
+function addCalendarDaysYmd(ymd, deltaDays) {
+  const dt = new Date(Date.UTC(+ymd.slice(0, 4), +ymd.slice(4, 6) - 1, +ymd.slice(6, 8) + deltaDays));
+  return dt.toISOString().slice(0, 10).replace(/-/g, '');
+}
+
+function seedActiveGlide(ws, { tranches = 3, dates } = {}) {
+  const effectiveDates = dates ?? [
+    ws.asOf,
+    addCalendarDaysYmd(ws.asOf, 14),
+    addCalendarDaysYmd(ws.asOf, 28),
+  ];
+  const rdb = openResearchDb(ws.researchPath, ws.marketPath);
+  try {
+    return startS5Transition(rdb, {
+      accountId: ws.accountId,
+      tranches,
+      dates: effectiveDates,
+      note: 'seed 3-tranche glide for MCP test',
+    });
+  } finally {
+    rdb.close();
+  }
+}
+
+test('7. Glide manage tool: public rejection, default hiding & 403, OAuth scope isolation', async t => {
+  const saved = {
+    ASHARE_ENABLE_LEDGER_WRITE_TOOL: process.env.ASHARE_ENABLE_LEDGER_WRITE_TOOL,
+    ASHARE_PORTFOLIO_ENABLED: process.env.ASHARE_PORTFOLIO_ENABLED,
+  };
+  t.after(() => {
+    closeAshareDb();
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  // Static registration invariants
+  assert.equal(S5_GLIDE_MANAGE_TOOL_NAME, 'ashare_portfolio_s5_glide_manage');
+  assert.ok(PORTFOLIO_TOOL_NAMES.has(S5_GLIDE_MANAGE_TOOL_NAME));
+  assert.ok(LEDGER_WRITE_TOOL_NAMES.has(S5_GLIDE_MANAGE_TOOL_NAME));
+  assert.equal(WRITE_SCOPE_TOOL_NAMES.has(S5_GLIDE_MANAGE_TOOL_NAME), false, 'must NEVER be in research:append set');
+
+  // Default (unset and '0'): hidden from private list & rejected by runner
+  delete process.env.ASHARE_ENABLE_LEDGER_WRITE_TOOL;
+  assert.equal(getPrivateToolList().some(tool => tool.name === S5_GLIDE_MANAGE_TOOL_NAME), false);
+
+  process.env.ASHARE_ENABLE_LEDGER_WRITE_TOOL = '0';
+  assert.equal(getPrivateToolList().some(tool => tool.name === S5_GLIDE_MANAGE_TOOL_NAME), false);
+  const disabledRes = await runS5GlideManageTool({ account_id: 'real-main', action: 'status' });
+  assert.equal(disabledRes.isError, true);
+  assert.equal(JSON.parse(disabledRes.content[0].text).error, 'ledger_write_tool_disabled');
+
+  // Even when enabled, public /mcp + stdio NEVER advertise or execute it
+  process.env.ASHARE_ENABLE_LEDGER_WRITE_TOOL = '1';
+  process.env.ASHARE_PORTFOLIO_ENABLED = '1';
+  assert.equal(getAvailableToolList().some(tool => tool.name === S5_GLIDE_MANAGE_TOOL_NAME), false);
+  await assert.rejects(
+    () => dispatchTool(S5_GLIDE_MANAGE_TOOL_NAME, { account_id: 'real-main', action: 'status' }),
+    /private_endpoint_required/,
+  );
+
+  const privTool = getPrivateToolList().find(tool => tool.name === S5_GLIDE_MANAGE_TOOL_NAME);
+  assert.ok(privTool, 'expected tool in getPrivateToolList when ASHARE_ENABLE_LEDGER_WRITE_TOOL=1');
+  assert.deepEqual(privTool.securitySchemes, [{ type: 'oauth2', scopes: ['portfolio:admin'] }]);
+
+  // HTTP server: disabled by default -> hidden in tools/list & HTTP 403 on tools/call
+  const ws = seedS5Workspace(t);
+  seedActiveGlide(ws);
+  const disabledServer = await startServer(ws, {
+    ASHARE_PRIVATE_PORTFOLIO_TOKEN: STATIC_TOKEN,
+    ASHARE_ENABLE_LEDGER_WRITE_TOOL: '0',
+  });
+  t.after(() => disabledServer.stop());
+
+  const hiddenList = await disabledServer.rpc('tools/list', {}, STATIC_TOKEN);
+  assert.equal(hiddenList.status, 200, hiddenList.text);
+  assert.equal(hiddenList.body.result.tools.some(tool => tool.name === S5_GLIDE_MANAGE_TOOL_NAME), false);
+
+  const disabledHttp = await disabledServer.rpc('tools/call', {
+    name: S5_GLIDE_MANAGE_TOOL_NAME,
+    arguments: { account_id: ws.accountId, action: 'status', s5_date: ws.asOf },
+  }, STATIC_TOKEN);
+  assert.equal(disabledHttp.status, 403, disabledHttp.text);
+  assert.match(disabledHttp.body.error.message, /ledger_write_tool_disabled/);
+
+  const pubRejected = await disabledServer.rpc('tools/call', {
+    name: S5_GLIDE_MANAGE_TOOL_NAME,
+    arguments: { account_id: ws.accountId, action: 'status' },
+  }, undefined, '/mcp');
+  assert.equal(pubRejected.status, 400, pubRejected.text);
+  assert.match(pubRejected.body.error.message, /private_endpoint_required/);
+
+  // OAuth scope isolation: portfolio:read and research:append MUST get HTTP 403; portfolio:admin & static token get HTTP 200
+  const oauthServer = await startServer(ws, {
+    ASHARE_OAUTH_ENABLED: '1',
+    ASHARE_OAUTH_REQUIRE_WRITE_SCOPE: '0',
+    ASHARE_PRIVATE_PORTFOLIO_TOKEN: STATIC_TOKEN,
+    ASHARE_PRIVATE_ALLOW_STATIC_TOKEN: '1',
+    ASHARE_ENABLE_LEDGER_WRITE_TOOL: '1',
+  });
+  t.after(() => oauthServer.stop());
+
+  const readOnlyToken = oauthServer.mintOAuthToken('portfolio:read');
+  const researchAppendToken = oauthServer.mintOAuthToken('portfolio:read research:append');
+  const adminToken = oauthServer.mintOAuthToken('portfolio:admin');
+
+  for (const [label, tok] of [['portfolio:read', readOnlyToken], ['portfolio:read research:append', researchAppendToken]]) {
+    const denied = await oauthServer.rpc('tools/call', {
+      name: S5_GLIDE_MANAGE_TOOL_NAME,
+      arguments: { account_id: ws.accountId, action: 'status', s5_date: ws.asOf },
+    }, tok);
+    assert.equal(denied.status, 403, `${label} must be denied: ${denied.text}`);
+    const wwwAuth = denied.headers.get('www-authenticate') ?? '';
+    assert.match(wwwAuth, /error="insufficient_scope"/);
+    assert.match(wwwAuth, /scope="portfolio:admin"/);
+    assert.equal(denied.body.result.isError, true);
+  }
+
+  for (const [label, tok] of [['portfolio:admin', adminToken], ['static token', STATIC_TOKEN]]) {
+    const okRes = await oauthServer.rpc('tools/call', {
+      name: S5_GLIDE_MANAGE_TOOL_NAME,
+      arguments: { account_id: ws.accountId, action: 'status', s5_date: ws.asOf },
+    }, tok);
+    assert.equal(okRes.status, 200, `${label}: ${okRes.text}`);
+    const body = JSON.parse(okRes.body.result.content[0].text);
+    assert.equal(body.ok, true, label);
+    assert.equal(body.action, 'status', label);
+    assert.equal(body.state.status, 'ACTIVE', label);
+    assert.equal(body.state.tranche_index, 1, label);
+  }
+
+  // Strict additionalProperties & guard validation
+  const badKey = await oauthServer.rpc('tools/call', {
+    name: S5_GLIDE_MANAGE_TOOL_NAME,
+    arguments: { account_id: ws.accountId, action: 'status', rogue_field: true },
+  }, adminToken);
+  assert.equal(badKey.status, 200);
+  assert.equal(badKey.body.result.isError, true);
+  assert.equal(JSON.parse(badKey.body.result.content[0].text).error, 'invalid_arguments');
+
+  const noNote = await oauthServer.rpc('tools/call', {
+    name: S5_GLIDE_MANAGE_TOOL_NAME,
+    arguments: { account_id: ws.accountId, action: 'advance', dry_run: true, s5_date: ws.asOf },
+  }, adminToken);
+  assert.equal(noNote.body.result.isError, true);
+  assert.equal(JSON.parse(noNote.body.result.content[0].text).error, 'glide_note_required');
+
+  const noConfirm = await oauthServer.rpc('tools/call', {
+    name: S5_GLIDE_MANAGE_TOOL_NAME,
+    arguments: { account_id: ws.accountId, action: 'advance', dry_run: false, confirm: false, recorded_by: 'jcshi', note: 'try', s5_date: ws.asOf },
+  }, adminToken);
+  assert.equal(noConfirm.body.result.isError, true);
+  assert.equal(JSON.parse(noConfirm.body.result.content[0].text).error, 'glide_confirmation_required');
+
+  const noRecBy = await oauthServer.rpc('tools/call', {
+    name: S5_GLIDE_MANAGE_TOOL_NAME,
+    arguments: { account_id: ws.accountId, action: 'advance', dry_run: false, confirm: true, note: 'try', s5_date: ws.asOf },
+  }, adminToken);
+  assert.equal(noRecBy.body.result.isError, true);
+  assert.equal(JSON.parse(noRecBy.body.result.content[0].text).error, 'glide_recorded_by_required');
+});
+
+test('8. Glide lifecycle via scripts/manage-private-glide.mjs: status, dry-run, commit 1->2 + S5 refresh, idempotency guard, 2->3->COMPLETED', async t => {
+  const ws = seedS5Workspace(t);
+  const d1 = ws.asOf;
+  const d2 = addCalendarDaysYmd(ws.asOf, 14);
+  const d3 = addCalendarDaysYmd(ws.asOf, 28);
+  const started = seedActiveGlide(ws, { tranches: 3, dates: [d1, d2, d3] });
+  assert.equal(started.state.tranche_index, 1);
+
+  const server = await startServer(ws, {
+    ASHARE_OAUTH_ENABLED: '1',
+    ASHARE_PRIVATE_PORTFOLIO_TOKEN: STATIC_TOKEN,
+    ASHARE_PRIVATE_ALLOW_STATIC_TOKEN: '1',
+    ASHARE_ENABLE_LEDGER_WRITE_TOOL: '1',
+  });
+  t.after(() => server.stop());
+
+  const runGlideCli = args => {
+    const proc = spawnSync(process.execPath, [GLIDE_CLIENT_SCRIPT, ...args], {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        ASHARE_PRIVATE_MCP_URL: server.url,
+        ASHARE_PRIVATE_PORTFOLIO_TOKEN: STATIC_TOKEN,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(proc.stdout.includes(STATIC_TOKEN), false, 'token must never appear in stdout');
+    assert.equal(proc.stderr.includes(STATIC_TOKEN), false, 'token must never appear in stderr');
+    let json = null;
+    try { json = JSON.parse(proc.stdout); } catch {}
+    return { status: proc.status, stdout: proc.stdout, stderr: proc.stderr, json };
+  };
+
+  const countGlideEvents = () => {
+    const rdb = new DatabaseSync(ws.researchPath, { readOnly: true });
+    try {
+      const count = rdb.prepare('SELECT COUNT(*) AS n FROM s5_transition_events WHERE account_id = ?').get(ws.accountId).n;
+      const state = evaluateActiveS5Transition(rdb, ws.accountId, ws.asOf);
+      return { count, state };
+    } finally {
+      rdb.close();
+    }
+  };
+
+  // (2) status action returns active glide state
+  const statusRes = runGlideCli(['--account', ws.accountId, '--status', '--s5-date', ws.asOf]);
+  assert.equal(statusRes.status, 0, statusRes.stdout + statusRes.stderr);
+  assert.equal(statusRes.json.ok, true);
+  assert.equal(statusRes.json.action, 'status');
+  assert.equal(statusRes.json.committed, false);
+  assert.equal(statusRes.json.state.status, 'ACTIVE');
+  assert.equal(statusRes.json.state.tranche_index, 1);
+  assert.equal(statusRes.json.state.total_tranches, 3);
+  assert.equal(statusRes.json.state.scheduled_date, d1);
+  assert.equal(statusRes.json.state.is_tranche_due, true);
+
+  // (3) advance --from-tranche 1 --dry-run previews 1 -> 2 without mutating research.sqlite
+  const dryRes = runGlideCli([
+    '--account', ws.accountId,
+    '--action', 'advance',
+    '--from-tranche', '1',
+    '--note', 'tranche 1 fills completed',
+    '--dry-run',
+    '--s5-date', ws.asOf,
+  ]);
+  assert.equal(dryRes.status, 0, dryRes.stdout + dryRes.stderr);
+  assert.equal(dryRes.json.ok, true);
+  assert.equal(dryRes.json.committed, false);
+  assert.equal(dryRes.json.dry_run, true);
+  assert.equal(dryRes.json.before.tranche_index, 1);
+  assert.equal(dryRes.json.preview_after.status, 'ACTIVE');
+  assert.equal(dryRes.json.preview_after.tranche_index, 2);
+  assert.equal(dryRes.json.preview_after.scheduled_date, d2);
+  assert.equal(dryRes.json.preview_after.is_tranche_due, false);
+  assert.match(dryRes.json.confirmation_digest, /^[0-9a-f]{64}$/);
+  assert.equal(dryRes.json.s5_refresh, undefined);
+
+  const afterDry = countGlideEvents();
+  assert.equal(afterDry.count, 1, 'dry-run must NOT mutate research.sqlite');
+  assert.equal(afterDry.state.tranche_index, 1);
+
+  // (4) advance --from-tranche 1 --commit advances 1 -> 2 and refreshes s5-<date>.json to WAITING / HOLD_OFF_CADENCE with skipped_legs=[]
+  const commit1 = runGlideCli([
+    '--account', ws.accountId,
+    '--action', 'advance',
+    '--from-tranche', '1',
+    '--note', 'tranche 1 fills completed',
+    '--recorded-by', 'jcshi',
+    '--s5-date', ws.asOf,
+    '--commit',
+  ]);
+  assert.equal(commit1.status, 0, commit1.stdout + commit1.stderr);
+  assert.equal(commit1.json.ok, true);
+  assert.equal(commit1.json.committed, true);
+  assert.equal(commit1.json.dry_run, false);
+  assert.equal(commit1.json.confirmation_digest, dryRes.json.confirmation_digest);
+  assert.equal(commit1.json.before.tranche_index, 1);
+  assert.equal(commit1.json.after.status, 'ACTIVE');
+  assert.equal(commit1.json.after.tranche_index, 2);
+  assert.equal(commit1.json.after.scheduled_date, d2);
+  assert.equal(commit1.json.after.is_tranche_due, false);
+  assert.match(commit1.json.after.note, /^\[jcshi\] tranche 1 fills completed$/);
+
+  assert.ok(commit1.json.s5_refresh, 'expected s5_refresh on commit');
+  assert.equal(commit1.json.s5_refresh.refreshed, true, JSON.stringify(commit1.json.s5_refresh));
+  assert.equal(commit1.json.s5_refresh.date, ws.asOf);
+  assert.equal(commit1.json.s5_refresh.error, null);
+  assert.equal(commit1.json.s5_refresh.shadow_superseded, true);
+
+  const briefPath = join(ws.dir, 'daily-briefs', `s5-${ws.asOf}.json`);
+  assert.equal(existsSync(briefPath), true, `expected refreshed S5 brief at ${briefPath}`);
+  const brief = JSON.parse(readFileSync(briefPath, 'utf8'));
+  assert.equal(brief.report_id, commit1.json.s5_refresh.report_id);
+  assert.equal(brief.transition_glide.status, 'ACTIVE');
+  assert.equal(brief.transition_glide.tranche_index, 2);
+  assert.equal(brief.transition_glide.tranche_status, 'WAITING');
+  assert.equal(brief.cadence.rebalance_decision, 'HOLD_OFF_CADENCE');
+  assert.deepEqual(brief.legs, []);
+  assert.deepEqual(brief.skipped_legs, []);
+
+  // (5) Duplicate advance --from-tranche 1 --commit returns glide_tranche_mismatch (expected 1, actual 2) without skipping to tranche 3!
+  const dupRes = runGlideCli([
+    '--account', ws.accountId,
+    '--action', 'advance',
+    '--from-tranche', '1',
+    '--note', 'accidental retry of tranche 1',
+    '--recorded-by', 'jcshi',
+    '--s5-date', ws.asOf,
+    '--commit',
+  ]);
+  assert.equal(dupRes.status, 1, 'duplicate advance must exit non-zero');
+  assert.equal(dupRes.json.ok, false);
+  assert.equal(dupRes.json.committed, false);
+  assert.equal(dupRes.json.error, 'glide_tranche_mismatch');
+  assert.equal(dupRes.json.expected_from_tranche, 1);
+  assert.equal(dupRes.json.actual, 2);
+  const afterDup = countGlideEvents();
+  assert.equal(afterDup.count, 2, 'mismatch must NOT append any row');
+  assert.equal(afterDup.state.tranche_index, 2, 'must stay at tranche 2, NOT skip to tranche 3');
+
+  // (6) Advancing 2 -> 3 and 3 -> 4 reaches COMPLETED
+  const commit2 = runGlideCli([
+    '--account', ws.accountId,
+    '--action', 'advance',
+    '--from-tranche', '2',
+    '--note', 'tranche 2 done',
+    '--recorded-by', 'jcshi',
+    '--no-refresh-s5',
+    '--s5-date', ws.asOf,
+    '--commit',
+  ]);
+  assert.equal(commit2.status, 0, commit2.stdout + commit2.stderr);
+  assert.equal(commit2.json.ok, true);
+  assert.equal(commit2.json.committed, true);
+  assert.equal(commit2.json.before.tranche_index, 2);
+  assert.equal(commit2.json.after.status, 'ACTIVE');
+  assert.equal(commit2.json.after.tranche_index, 3);
+  assert.equal(commit2.json.s5_refresh, undefined);
+
+  const dry3 = runGlideCli([
+    '--account', ws.accountId,
+    '--action', 'advance',
+    '--from-tranche', '3',
+    '--note', 'final tranche done',
+    '--dry-run',
+    '--s5-date', ws.asOf,
+  ]);
+  assert.equal(dry3.status, 0, dry3.stdout + dry3.stderr);
+  assert.equal(dry3.json.preview_after.status, 'COMPLETED');
+
+  const commit3 = runGlideCli([
+    '--account', ws.accountId,
+    '--action', 'advance',
+    '--from-tranche', '3',
+    '--note', 'final tranche done',
+    '--recorded-by', 'jcshi',
+    '--no-refresh-s5',
+    '--s5-date', ws.asOf,
+    '--commit',
+  ]);
+  assert.equal(commit3.status, 0, commit3.stdout + commit3.stderr);
+  assert.equal(commit3.json.ok, true);
+  assert.equal(commit3.json.committed, true);
+  assert.equal(commit3.json.after.status, 'COMPLETED');
+  assert.equal(commit3.json.after.tranche_index, 3);
+
+  // Subsequent advance after COMPLETED returns glide_not_active
+  const afterDone = runGlideCli([
+    '--account', ws.accountId,
+    '--action', 'advance',
+    '--note', 'should fail',
+    '--s5-date', ws.asOf,
+    '--commit',
+  ]);
+  assert.equal(afterDone.status, 1);
+  assert.equal(afterDone.json.error, 'glide_not_active');
+  assert.equal(afterDone.json.state.status, 'COMPLETED');
+
+  // Verify zero secrets in server logs
+  assert.equal(server.logs().includes(STATIC_TOKEN), false, 'server logs must never leak auth secrets');
+});
+
+test('9. Glide accelerate, cancel, and SSE parsing via scripts/manage-private-glide.mjs', async t => {
+  const ws = seedS5Workspace(t);
+  seedActiveGlide(ws);
+  const server = await startServer(ws, {
+    ASHARE_PRIVATE_PORTFOLIO_TOKEN: STATIC_TOKEN,
+    ASHARE_ENABLE_LEDGER_WRITE_TOOL: '1',
+  });
+  t.after(() => server.stop());
+
+  const runGlide = args => {
+    const proc = spawnSync(process.execPath, [GLIDE_CLIENT_SCRIPT, ...args], {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        ASHARE_PRIVATE_MCP_URL: server.url,
+        ASHARE_PRIVATE_PORTFOLIO_TOKEN: STATIC_TOKEN,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(proc.stdout.includes(STATIC_TOKEN), false);
+    assert.equal(proc.stderr.includes(STATIC_TOKEN), false);
+    return { status: proc.status, json: JSON.parse(proc.stdout), stderr: proc.stderr };
+  };
+
+  // Accelerate dry-run + commit: jumps tranche 1 -> tranche 3 (ACTIVE)
+  const accDry = runGlide([
+    '--account', ws.accountId,
+    '--action', 'accelerate',
+    '--from-tranche', '1',
+    '--note', 'jump to final tranche',
+    '--dry-run',
+    '--s5-date', ws.asOf,
+  ]);
+  assert.equal(accDry.status, 0);
+  assert.equal(accDry.json.preview_after.status, 'ACTIVE');
+  assert.equal(accDry.json.preview_after.tranche_index, 3);
+  assert.equal(accDry.json.preview_after.scheduled_date, ws.asOf);
+  assert.equal(accDry.json.preview_after.is_tranche_due, true);
+
+  const accCommit = runGlide([
+    '--account', ws.accountId,
+    '--action', 'accelerate',
+    '--from-tranche', '1',
+    '--note', 'jump to final tranche',
+    '--recorded-by', 'jcshi',
+    '--no-refresh-s5',
+    '--s5-date', ws.asOf,
+    '--commit',
+  ]);
+  assert.equal(accCommit.status, 0);
+  assert.equal(accCommit.json.committed, true);
+  assert.equal(accCommit.json.after.status, 'ACTIVE');
+  assert.equal(accCommit.json.after.tranche_index, 3);
+
+  // Cancel dry-run + commit: transitions to ABORTED
+  const cancelDry = runGlide([
+    '--account', ws.accountId,
+    '--action', 'cancel',
+    '--from-tranche', '3',
+    '--note', 'abort glide plan',
+    '--dry-run',
+    '--s5-date', ws.asOf,
+  ]);
+  assert.equal(cancelDry.status, 0);
+  assert.equal(cancelDry.json.preview_after.status, 'ABORTED');
+
+  const cancelCommit = runGlide([
+    '--account', ws.accountId,
+    '--action', 'cancel',
+    '--from-tranche', '3',
+    '--note', 'abort glide plan',
+    '--recorded-by', 'jcshi',
+    '--no-refresh-s5',
+    '--s5-date', ws.asOf,
+    '--commit',
+  ]);
+  assert.equal(cancelCommit.status, 0);
+  assert.equal(cancelCommit.json.committed, true);
+  assert.equal(cancelCommit.json.after.status, 'ABORTED');
+  assert.equal(cancelCommit.json.after.last_action, 'ABORT');
+
+  // Verify SSE (text/event-stream) response parsing in scripts/manage-private-glide.mjs
+  const port = await reservePort();
+  const mockToken = 'mock-glide-sse-token-9f8e7d6c5b4a';
+  const mockServer = http.createServer((req, res) => {
+    assert.equal(req.headers.authorization, `Bearer ${mockToken}`);
+    let raw = '';
+    req.on('data', chunk => { raw += chunk; });
+    req.on('end', () => {
+      const msg = JSON.parse(raw);
+      if (msg.method === 'initialize') {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Mcp-Session-Id': 'glide-sse-99',
+        });
+        res.end(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} } } })}\n\n`);
+        return;
+      }
+      if (msg.method === 'notifications/initialized') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      if (msg.method === 'tools/call') {
+        assert.equal(msg.params.name, S5_GLIDE_MANAGE_TOOL_NAME);
+        assert.equal(msg.params.arguments.action, 'status');
+        res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+        const payload = { ok: true, action: 'status', account_id: 'real-main', committed: false, dry_run: true, state: null };
+        res.end(`event: message\ndata: ${JSON.stringify({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { content: [{ type: 'text', text: JSON.stringify(payload) }], isError: false },
+        })}\n\n`);
+        return;
+      }
+      res.writeHead(400);
+      res.end();
+    });
+  });
+  await new Promise(resolveListen => mockServer.listen(port, '127.0.0.1', resolveListen));
+  t.after(() => new Promise(resolveClose => {
+    mockServer.closeAllConnections?.();
+    mockServer.close(resolveClose);
+  }));
+
+  const sseProc = await new Promise((resolveProc, rejectProc) => {
+    const child = spawn(process.execPath, [GLIDE_CLIENT_SCRIPT, '--status'], {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        ASHARE_PRIVATE_MCP_URL: `http://127.0.0.1:${port}/private/mcp`,
+        ASHARE_PRIVATE_PORTFOLIO_TOKEN: mockToken,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.on('error', rejectProc);
+    child.on('close', status => resolveProc({ status, stdout, stderr }));
+  });
+  assert.equal(sseProc.status, 0, sseProc.stdout + sseProc.stderr);
+  assert.equal(sseProc.stdout.includes(mockToken), false);
+  assert.equal(sseProc.stderr.includes(mockToken), false);
+  assert.deepEqual(JSON.parse(sseProc.stdout), { ok: true, action: 'status', account_id: 'real-main', committed: false, dry_run: true, state: null });
 });
