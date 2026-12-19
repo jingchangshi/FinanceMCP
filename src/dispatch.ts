@@ -28,6 +28,8 @@ export const DECISION_TOOL_NAME = 'ashare_portfolio_decision';
 export const MIDDAY_CHECK_TOOL_NAME = 'ashare_intraday_midday_check';
 /** S5 国内 8-ETF Ward HRP 月度调仓报告工具：只在私有端点提供，纯只读。 */
 export const S5_REPORT_TOOL_NAME = 'ashare_portfolio_s5_report';
+/** 可选 HiThink 只读 A 股市场情绪与商品期货工具：只在私有端点提供，纯只读不落库。 */
+export const MARKET_SENTIMENT_FUTURES_TOOL_NAME = 'ashare_market_sentiment_and_futures';
 /** 受控账本批量写入工具：只在私有端点且显式 ASHARE_ENABLE_LEDGER_WRITE_TOOL=1 时暴露。 */
 export const LEDGER_RECORD_EVENTS_TOOL_NAME = 'ashare_portfolio_record_events';
 /** 受控 S5 过渡滑道管理工具：只在私有端点且显式 ASHARE_ENABLE_LEDGER_WRITE_TOOL=1 时暴露。 */
@@ -260,6 +262,10 @@ export async function dispatchPrivateTool(name: string, args: Record<string, any
   if (name === S5_REPORT_TOOL_NAME) {
     const { runS5ReportTool } = await import('./portfolio/s5Tools.js');
     return runS5ReportTool(args ?? {});
+  }
+  if (name === MARKET_SENTIMENT_FUTURES_TOOL_NAME) {
+    const { runMarketSentimentAndFuturesTool } = await import('./portfolio/hithinkTools.js');
+    return runMarketSentimentAndFuturesTool(args ?? {});
   }
   if (name === LEDGER_RECORD_EVENTS_TOOL_NAME) {
     const { runLedgerRecordEventsTool } = await import('./portfolio/ledgerWriteTools.js');

@@ -17,6 +17,7 @@ import {
   type EastmoneyCrossRow,
   type EastmoneyFundNavRow,
 } from './providers/eastmoneyClient.js';
+import { fetchHithinkFundNav, hithinkEnabled } from './providers/hithinkClient.js';
 import { fetchSwIndexDailyFree, fetchThsIndexDailyFree } from './providers/hotspotFreeClient.js';
 import { TdxSession, withTdxSession, type TdxBar, type TdxQuote, type TdxSecurityItem, type TdxXdxrEvent } from './providers/tdxClient.js';
 import { fetchTencentDailyBars, fetchTencentQuotes, type TencentQuoteRow } from './providers/tencentClient.js';
@@ -1290,12 +1291,28 @@ async function resolveFundNav(
       const spanCalDays = Math.max(1, Math.round((utcDayMs(endDate) - utcDayMs(startDate)) / 86_400_000) + 1);
       const maxPages = Math.min(40, Math.max(1, Math.ceil(Math.max(spanCalDays, limit) / 15)));
       const targetRows = Math.max(limit, Math.min(800, spanCalDays));
-      const rows = await fetchEastmoneyFundNav(reqCode, targetRows, {
-        startDate,
-        endDate,
-        maxPages,
-      });
-      return rows.filter(r => r.nav_date >= startDate && r.nav_date <= endDate);
+      let emErr: unknown = null;
+      let emFiltered: EastmoneyFundNavRow[] = [];
+      try {
+        const rows = await fetchEastmoneyFundNav(reqCode, targetRows, {
+          startDate,
+          endDate,
+          maxPages,
+        });
+        emFiltered = rows.filter(r => r.nav_date >= startDate && r.nav_date <= endDate);
+      } catch (err) {
+        emErr = err;
+      }
+      if (emFiltered.length > 0) return emFiltered;
+      if (hithinkEnabled()) {
+        try {
+          const fallbackRows = await fetchHithinkFundNav(reqCode, targetRows, { startDate, endDate });
+          const filtered = fallbackRows.filter(r => r.nav_date >= startDate && r.nav_date <= endDate);
+          if (filtered.length > 0) return filtered;
+        } catch { /* preserve primary Eastmoney outcome below */ }
+      }
+      if (emErr !== null) throw emErr;
+      return emFiltered;
     }
 
     // Eastmoney lsjz pages newest-first from *today*; when `end_date` is in the past, widen the
@@ -1309,11 +1326,33 @@ async function resolveFundNav(
     const cachedList = lagDays <= 0 && limit <= 20 && isFresh(cachedNavByCode)
       ? cachedNavByCode!.map.get(reqCode)
       : undefined;
-    const rows = cachedList ?? await fetchEastmoneyFundNav(reqCode, targetRows, {
-      ...(lagDays > 0 && /^\d{8}$/.test(endDate) ? { endDate } : {}),
-      maxPages,
-    });
-    return rows.filter(r => r.nav_date <= endDate);
+    if (cachedList) {
+      const cachedFiltered = cachedList.filter(r => r.nav_date <= endDate);
+      if (cachedFiltered.length > 0) return cachedFiltered;
+    }
+    let emErr: unknown = null;
+    let emFiltered: EastmoneyFundNavRow[] = [];
+    try {
+      const rows = await fetchEastmoneyFundNav(reqCode, targetRows, {
+        ...(lagDays > 0 && /^\d{8}$/.test(endDate) ? { endDate } : {}),
+        maxPages,
+      });
+      emFiltered = rows.filter(r => r.nav_date <= endDate);
+    } catch (err) {
+      emErr = err;
+    }
+    if (emFiltered.length > 0) return emFiltered;
+    if (hithinkEnabled()) {
+      try {
+        const fallbackRows = await fetchHithinkFundNav(reqCode, limit, {
+          ...(/^\d{8}$/.test(endDate) ? { endDate } : {}),
+        });
+        const filtered = fallbackRows.filter(r => r.nav_date <= endDate);
+        if (filtered.length > 0) return filtered;
+      } catch { /* preserve primary Eastmoney outcome below */ }
+    }
+    if (emErr !== null) throw emErr;
+    return emFiltered;
   }
 
   const navDate = String(params.nav_date ?? shanghaiTodayYmd());
@@ -1329,10 +1368,16 @@ async function resolveFundNav(
     const targetCodes = [...pipelineSet];
     const map = new Map<string, EastmoneyFundNavRow[]>();
     await runPool(targetCodes, 8, async code => {
+      let list: EastmoneyFundNavRow[] = [];
       try {
-        const list = await fetchEastmoneyFundNav(code, 20);
-        if (list.length) map.set(code, list);
+        list = await fetchEastmoneyFundNav(code, 20);
       } catch { /* isolate single fund failure */ }
+      if (list.length === 0 && hithinkEnabled()) {
+        try {
+          list = await fetchHithinkFundNav(code, 20);
+        } catch { /* isolate single fund failure */ }
+      }
+      if (list.length) map.set(code, list);
     });
     navCache = { at: Date.now(), map };
     cachedNavByCode = navCache;

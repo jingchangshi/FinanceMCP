@@ -527,6 +527,35 @@ export const portfolioToolDefinitions: { name: string; description: string; inpu
     securitySchemes: PRIVATE_READ_SCHEMES,
   },
   {
+    name: 'ashare_market_sentiment_and_futures',
+    description: `只读 A 股市场情绪与商品期货基差/资金流参考（基于可选 HiThink 扶摇只读接口，零写库）：返回 A 股涨停统计（封板率、涨停/触及/炸板家数）、连板天梯最高板与梯队、跌停池与炸板池规模，以及商品期货（默认 AU 黄金 / CU 沪铜 / AL 沪铝 / M 豆粕）主力连续基差、现价/结算价、现货价、资金流向与多空比。未配置 HITHINK_FINANCE_API_KEY 时温和返回 available=false（reason=hithink_api_key_not_configured）。仅作研究辅助背景参考，不改变任何策略权重、护栏或委托清单，不写库、不下单。只在 /private/mcp 提供。`,
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        date: { type: 'string', description: '可选：目标交易日 YYYYMMDD；省略取最新交易日数据' },
+        varieties: {
+          type: 'array',
+          items: { type: 'string' },
+          minItems: 1,
+          maxItems: 20,
+          description: "可选：商品期货品种代码列表，默认 ['AU','CU','AL','M']（对应黄金/有色/豆粕期货）",
+        },
+        include_sentiment: {
+          type: 'boolean',
+          description: '可选：是否包含 A 股情绪指标（涨停统计/封板率/连板天梯/跌停池/炸板池），默认 true',
+        },
+        include_futures: {
+          type: 'boolean',
+          description: '可选：是否包含商品期货主力连续基差、资金流向与多空比，默认 true',
+        },
+      },
+      required: [],
+    },
+    annotations: READ_ONLY,
+    securitySchemes: PRIVATE_READ_SCHEMES,
+  },
+  {
     name: 'ashare_portfolio_record_events',
     description: '受控私有账本批量记账工具（默认关闭，需显式设置 ASHARE_ENABLE_LEDGER_WRITE_TOOL=1）：单事务原子记录一组账本事件与可选的完整性声明（completeness），默认 dry_run=true 仅做完整校验、不变量核对与前后重放差异预览（回滚不落库）；仅当 dry_run=false、confirm=true 且提供非空 recorded_by 时提交落库，并默认刷新 S5 简报缓存与影子观察。任一事件冲突或不变量违背即整批回滚；禁止自动新建缺失的 portfolio.sqlite，绝不修改费率配置或下单。仅限 /private/mcp 且必须持有 portfolio:admin scope 或已认证静态私有令牌（research:append 与 portfolio:read 均无权调用）。',
     inputSchema: {

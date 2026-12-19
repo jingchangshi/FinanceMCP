@@ -165,6 +165,11 @@ docker exec finance-mcp-ashare node build/cli/ashareCli.js etf-backfill-s5
 > **净值日更**：日常 `finance-ashare daily` 的 `syncEtfForDaily → syncFundNav` 会对 `S5_DOM_HRP_ALL_CODES` 中每一只代码（含执行替代与过渡期因子代理）**无条件逐只**刷新 `fund_nav`，保留 `end-10 天 ≤ nav_date ≤ end` 的行（upsert，绝不写入未来日期），汇总见 `fund_nav.s5_refresh`。此前仅 V3 持仓（`ETF_UNIVERSE`）与跨境 ETF 走逐只兜底，S5 非候选池代码只能依赖全市场 nav_date 批次（候选池 + 成交额前 80），导致净值滞后并触发 3 个交易日陈旧拦截。
 >
 > **按代码净值请求**：免费路由在 `end_date` 早于今日时，会按自然日滞后自动扩大东方财富历史净值分页（上限 500 行），保证 `etf-backfill-s5 --end <历史日期>` 依然能取到 `end_date` 及之前的 `limit` 条净值；`limit > 20` 或历史 `end_date` 不再复用 45 秒内的 20 行缓存。
+>
+> **可选 HiThink 末级兜底（默认关闭）**：若在 `deploy/ashare/.env` 中配置了 `HITHINK_FINANCE_API_KEY`（并由 `deploy/ashare/docker-compose.yml` 注入容器），系统仅在以下两种失败场景按需启用 HiThink（`fuyao.aicubes.cn`）只读末级兜底，**绝不改动** TDX / 腾讯 / 东方财富主路径：
+> - `resolveFundNav`：仅当东方财富基金净值接口抛错或返回空数组时，回退至 HiThink 基金历史净值接口；
+> - `middayCheck`：仅当腾讯实时行情缺失或未返回当日有效报价时，对场内 ETF/LOF 代码（`^(51|56|58|15|16)\d{4}\.(SH|SZ)$`）回退至 HiThink 基金快照接口（跳过指数与股票代码）。
+> - 未设置 `HITHINK_FINANCE_API_KEY` 时完全关闭且零外呼；触发日配额限流（`429` / `code=4001` `daily_limited`）时自动按上海自然日熔断，密钥永不写入日志或报错。
 
 ### 3.3 前瞻逐日 PIT 快照归档 (`collect-forward-pit-snapshot.mjs`)
 
@@ -262,6 +267,9 @@ docker exec finance-mcp-ashare node build/cli/ashareCli.js portfolio-s5-admit re
     - `format`: `json`（默认）或 `markdown`
 - **盘中实时风控核对**: `ashare_intraday_midday_check`（`readOnlyHint: true`，要求 OAuth scope `portfolio:read`）。
   - **可选入参**: `account_id`、`extra_codes`（最多 10 只）、`strategy`（`auto` | `s5` | `v3`；`auto` 按容器 `ASHARE_PRIMARY_STRATEGY` 自动路由至 `ashare-s5-intraday-midday-check/1.0`）。
+- **市场情绪与商品期货基差/资金流参考（可选，只读）**: `ashare_market_sentiment_and_futures`（`readOnlyHint: true`，要求 OAuth scope `portfolio:read`，零数据库写入）。
+  - **可选入参**: `date`（`YYYYMMDD`）、`varieties`（字符串数组，默认 `['AU','CU','AL','M']`，对应黄金/有色/豆粕商品期货）、`include_sentiment`（默认 `true`）、`include_futures`（默认 `true`）。
+  - **启用方式**: 在 `deploy/ashare/.env` 中可选配置 `HITHINK_FINANCE_API_KEY`；未配置时工具温和返回 `{ available: false, reason: "hithink_api_key_not_configured" }`，不报错、不外呼、不写库。仅在 `/private/mcp` 暴露，公网 `/mcp` 调用会立即被 `private_endpoint_required` 拒绝。
 - **受控账本批量记账（默认关闭，Opt-In）**: `ashare_portfolio_record_events`（`readOnlyHint: false`，`idempotentHint: true`，仅限 `portfolio:admin` OAuth scope 或已认证静态私有令牌；`portfolio:read` 与 `research:append` 均返回 HTTP 403）。
   - **启用方式**: 在 `deploy/ashare/.env` 中显式设置：
     ```bash

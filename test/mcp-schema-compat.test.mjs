@@ -42,6 +42,7 @@ const FROZEN_REQUIRED = {
   ashare_research_combined_append: ['as_of_trade_date'],
   ashare_intraday_midday_check: [],
   ashare_portfolio_s5_report: [],
+  ashare_market_sentiment_and_futures: [],
   ashare_portfolio_record_events: ['account_id'],
   ashare_portfolio_s5_glide_manage: ['account_id', 'action'],
 };

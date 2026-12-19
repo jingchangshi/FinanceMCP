@@ -63,6 +63,9 @@ services:
       FINANCE_TOOL_PROFILE: ashare_daily
       # Free multi-source router (TDX TCP + Tencent + Eastmoney) is the only supported provider.
       ASHARE_DATA_PROVIDER: ${ASHARE_DATA_PROVIDER:-free}
+      # Optional HiThink (fuyao.aicubes.cn) read-only API key for last-resort ETF NAV/quote fallback
+      # and the private ashare_market_sentiment_and_futures tool. Empty = disabled.
+      HITHINK_FINANCE_API_KEY: ${HITHINK_FINANCE_API_KEY:-}
       # Never take data-source credentials from requests.
       MCP_ACCEPT_REQUEST_CREDENTIALS: "0"
       MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-mcp.1031989.xyz,share.shijingchang.cn,localhost,127.0.0.1}

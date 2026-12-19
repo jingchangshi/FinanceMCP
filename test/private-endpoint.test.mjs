@@ -39,6 +39,8 @@ const ACCOUNT_TOOLS = [
   'ashare_intraday_midday_check',
   // S5 国内 8-ETF Ward HRP 月度再平衡只读报告（私有只读）。
   'ashare_portfolio_s5_report',
+  // 可选 HiThink A 股情绪与商品期货基差/资金流参考（私有只读）。
+  'ashare_market_sentiment_and_futures',
 ];
 
 // 先准备好合成账户库（CLI 导入，幂等）。

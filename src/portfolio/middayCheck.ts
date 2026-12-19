@@ -13,6 +13,7 @@ import { ashareDbPath, ashareResearchDbPath, getAshareDb } from '../ashare/db.js
 import { S5_DOM_HRP_RISK_CODES } from '../ashare/etfDeclarations.js';
 import { previousTradeDay } from '../ashare/ingest.js';
 import { rightSideInflectionWatchHintZh } from '../ashare/marketRegime.js';
+import { fetchHithinkFundSnapshot, hithinkEnabled, isHithinkFundCode } from '../ashare/providers/hithinkClient.js';
 import { fetchTencentQuotes, type TencentQuoteRow } from '../ashare/providers/tencentClient.js';
 import { isExchangeFundCode, parseTsCode, roundTo } from '../ashare/providers/types.js';
 import { accountSummary, valueCents } from './account.js';
@@ -240,6 +241,48 @@ type LiveQuote = TencentQuoteRow & { close: number };
 function validLiveQuote(quote: TencentQuoteRow | undefined, code: string, tradeDate: string): quote is LiveQuote {
   return quote?.ts_code === code && quote.trade_date === tradeDate
     && quote.close !== null && Number.isFinite(quote.close) && quote.close > 0;
+}
+
+/**
+ * 盘中实时行情默认拉取器：始终优先腾讯行情；仅当 `HITHINK_FINANCE_API_KEY` 已配置、
+ * 且腾讯缺失/无效（或抛错）时，对符合 `^(51|56|58|15|16)\d{4}\.(SH|SZ)$` 的 ETF/LOF
+ * 使用 HiThink 基金快照做末级兜底，绝不影响指数或股票主路径。
+ */
+export async function fetchQuotesWithHithinkFallback(
+  codes: readonly string[],
+  tradeDate: string,
+  primaryFetcher: (codes: readonly string[]) => Promise<Map<string, TencentQuoteRow>> = fetchTencentQuotes,
+): Promise<Map<string, TencentQuoteRow>> {
+  let primaryMap: Map<string, TencentQuoteRow> | null = null;
+  let primaryErr: unknown = null;
+  try {
+    primaryMap = await primaryFetcher(codes);
+  } catch (err) {
+    primaryErr = err;
+  }
+
+  const normalizedCodes = [...new Set(codes.map(c => String(c ?? '').trim().toUpperCase()).filter(Boolean))];
+  const missingEtfCodes = normalizedCodes.filter(code =>
+    isHithinkFundCode(code) && !validLiveQuote(primaryMap?.get(code), code, tradeDate),
+  );
+
+  if (missingEtfCodes.length > 0 && hithinkEnabled()) {
+    try {
+      const fallbackMap = await fetchHithinkFundSnapshot(missingEtfCodes);
+      if (fallbackMap.size > 0) {
+        const merged = primaryMap ? new Map(primaryMap) : new Map<string, TencentQuoteRow>();
+        for (const [code, row] of fallbackMap.entries()) {
+          if (validLiveQuote(row, code, tradeDate) || !merged.has(code)) {
+            merged.set(code, row);
+          }
+        }
+        return merged;
+      }
+    } catch { /* preserve primary outcome below */ }
+  }
+
+  if (primaryMap !== null) return primaryMap;
+  throw primaryErr;
 }
 
 function quoteCoverage(codes: Iterable<string>, quotes: ReadonlyMap<string, LiveQuote>) {
@@ -543,7 +586,9 @@ async function buildS5IntradayMiddayCheckInner(
 
   let fetchedQuotes: Map<string, TencentQuoteRow>;
   try {
-    fetchedQuotes = await (opts.fetchQuotes ?? fetchTencentQuotes)([...codeSet]);
+    fetchedQuotes = opts.fetchQuotes
+      ? await opts.fetchQuotes([...codeSet])
+      : await fetchQuotesWithHithinkFallback([...codeSet], clock.date_ymd);
   } catch (err: any) {
     return {
       schema: S5_MIDDAY_CHECK_SCHEMA,
@@ -1120,7 +1165,9 @@ export async function buildIntradayMiddayCheck(opts: MiddayCheckOptions): Promis
 
   let fetchedQuotes: Map<string, TencentQuoteRow>;
   try {
-    fetchedQuotes = await (opts.fetchQuotes ?? fetchTencentQuotes)([...codeSet]);
+    fetchedQuotes = opts.fetchQuotes
+      ? await opts.fetchQuotes([...codeSet])
+      : await fetchQuotesWithHithinkFallback([...codeSet], clock.date_ymd);
   } catch (err: any) {
     return {
       schema: MIDDAY_CHECK_SCHEMA,
