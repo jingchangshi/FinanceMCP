@@ -129,6 +129,52 @@ export interface S5SubstituteDiagnostic {
   rejection_reasons: string[];
 }
 
+export interface S5AccountDeclaration {
+  policy: 'implicit_no_new_trades_unless_reported';
+  risk_basis: 'undeclared' | 'explicit' | 'expired' | null;
+  blocks_execution: boolean;
+  implicit_no_new_trades_assumed: boolean;
+  reported_events_through: string | null;
+  note: string;
+}
+
+export type S5PremiumGapAlertLevel = 'ACTIVE_BLOCK' | 'WATCH' | 'PROLONGED_GAP';
+
+export interface S5PremiumGapItem {
+  ts_code: string;
+  name: string;
+  final_target_weight: number;
+  tranche_target_weight: number;
+  current_weight: number;
+  weight_gap: number;
+  tranche_weight_gap: number;
+  final_weight_gap: number;
+  final_gap_notional_cny: number;
+  block_reason: S5BlockedBuy['reason'];
+  current_premium_bps: number | null;
+  hysteresis_locked: boolean;
+  consecutive_blocked_trade_days: number;
+  first_blocked_date: string;
+  missed_month_end_rebalances: number;
+  missed_nav_return_pct: number | null;
+  missed_price_return_pct: number | null;
+  alert_level: S5PremiumGapAlertLevel;
+  lookback_truncated: boolean;
+}
+
+export interface S5PremiumGapTracking {
+  observational_only: true;
+  summary: {
+    tracked_count: number;
+    watch_count: number;
+    prolonged_gap_count: number;
+    max_consecutive_blocked_trade_days: number;
+    max_missed_month_end_rebalances: number;
+    total_final_weight_gap: number;
+  };
+  items: S5PremiumGapItem[];
+}
+
 export interface S5DomHrpReport {
   schema: 's5-dom-hrp-report/1.0';
   provenance_tag: 'RETROSPECTIVE_RESEARCH_DIAGNOSTIC_NOT_QUALIFIED_PIT_NOT_PROSPECTIVE_OOS';
@@ -194,7 +240,9 @@ export interface S5DomHrpReport {
     account_verified: boolean;
     state_basis: string | null;
     unreported_trade_risk: boolean | null;
+    effective_unreported_trade_risk: boolean | null;
     reported_events_through: string | null;
+    declaration: S5AccountDeclaration;
     projected_cash_after_legs_cents: number | null;
     projected_defensive_weight_after_legs: number | null;
   };
@@ -223,6 +271,7 @@ export interface S5DomHrpReport {
   legs: S5OrderLeg[];
   blocked_buys: S5BlockedBuy[];
   skipped_legs: S5SkippedLeg[];
+  premium_gap_tracking: S5PremiumGapTracking;
   summary: {
     total_sell_gross_cents: number;
     total_buy_gross_cents: number;
@@ -257,6 +306,219 @@ export type S5TransitionGlideOutput = S5TransitionState & {
 
 const MAX_GLIDE_LEGS_PER_TRANCHE = 10;
 const HYSTERESIS_WINDOW_SESSIONS = 5;
+const MAX_PREMIUM_GAP_LOOKBACK = 120;
+
+const S5_ETF_NAME_FALLBACK: Readonly<Record<string, string>> = {
+  '510300.SH': '沪深300ETF',
+  '510500.SH': '中证500ETF',
+  '159915.SZ': '创业板ETF',
+  '510880.SH': '红利ETF',
+  '512890.SH': '红利低波ETF',
+  '518880.SH': '黄金ETF',
+  '159980.SZ': '有色ETF',
+  '159985.SZ': '豆粕ETF',
+  '159330.SZ': '东财沪深300ETF',
+  '159337.SZ': '东财中证500ETF',
+  '159205.SZ': '东财创业板ETF',
+};
+
+function round2(v: number): number {
+  const r = Math.round(v * 100) / 100;
+  return r === 0 ? 0 : r;
+}
+
+function round6(v: number): number {
+  const r = Math.round(v * 1_000_000) / 1_000_000;
+  return r === 0 ? 0 : r;
+}
+
+function emptyPremiumGapTracking(): S5PremiumGapTracking {
+  return {
+    observational_only: true,
+    summary: {
+      tracked_count: 0,
+      watch_count: 0,
+      prolonged_gap_count: 0,
+      max_consecutive_blocked_trade_days: 0,
+      max_missed_month_end_rebalances: 0,
+      total_final_weight_gap: 0,
+    },
+    items: [],
+  };
+}
+
+function lookupEtfDisplayName(db: DatabaseSync, tsCode: string): string {
+  try {
+    const hasFundBasic = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fund_basic'").get();
+    if (hasFundBasic) {
+      const row = db.prepare('SELECT name FROM fund_basic WHERE ts_code = ?').get(tsCode) as { name?: string | null } | undefined;
+      if (row?.name && String(row.name).trim()) return String(row.name).trim();
+    }
+  } catch {
+    /* fall back to static declaration map */
+  }
+  return S5_ETF_NAME_FALLBACK[tsCode] ?? tsCode;
+}
+
+/**
+ * Pure, strictly causal (`trade_date <= asOf`) observational tracker for prolonged ETF
+ * premium/NAV-guard allocation gaps. Zero side effects; never alters HRP weights or orders.
+ */
+function computePremiumGapTracking(args: {
+  ashareDb: DatabaseSync;
+  asOf: string;
+  managedAssetsCents: number;
+  finalTargetWeights: Readonly<Record<string, number>>;
+  effectiveTargetWeights: Readonly<Record<string, number>>;
+  currentWeights: Readonly<Record<string, number>>;
+  selectedBuyCodeByCanonical: ReadonlyMap<string, string>;
+  blockedBuys: readonly S5BlockedBuy[];
+  priceMap: ReadonlyMap<string, { close: number; priceDate: string; frozen: boolean }>;
+  checkNavAndHysteresis: (
+    code: string,
+    closeCny: number,
+  ) => ReturnType<typeof evaluateEtfBuyNavAndHysteresis>;
+  maxPremiumBps: number;
+  maxLagTradeDays: number;
+  hysteresisUnlockMaxPremiumBps: number;
+  hysteresisConsecutiveCloses: number;
+}): S5PremiumGapTracking {
+  const blockedBuyByCode = new Map<string, S5BlockedBuy>();
+  for (const b of args.blockedBuys) {
+    if (!blockedBuyByCode.has(b.ts_code)) blockedBuyByCode.set(b.ts_code, b);
+  }
+
+  const items: S5PremiumGapItem[] = [];
+
+  for (const canonicalCode of S5_DOM_HRP_RISK_CODES) {
+    const buyCode = args.selectedBuyCodeByCanonical.get(canonicalCode) ?? canonicalCode;
+    const blockedEntry = blockedBuyByCode.get(buyCode) ?? blockedBuyByCode.get(canonicalCode) ?? null;
+    const checkCode = blockedEntry ? blockedEntry.ts_code : buyCode;
+    const finalTargetWeight = args.finalTargetWeights[canonicalCode] ?? 0;
+    const trancheTargetWeight = args.effectiveTargetWeights[canonicalCode] ?? finalTargetWeight;
+    const currentWeight = args.currentWeights[canonicalCode] ?? 0;
+
+    const isBlockedBuy = Boolean(
+      blockedEntry
+      && (blockedEntry.reason.startsWith('ETF_PREMIUM_') || blockedEntry.reason.startsWith('ETF_NAV_')),
+    );
+    const isUnderAllocated = finalTargetWeight > 0 && currentWeight < trancheTargetWeight * 0.5;
+    if (!isBlockedBuy && !isUnderAllocated) continue;
+
+    const pxInfo = args.priceMap.get(checkCode);
+    const asOfClose = pxInfo && !pxInfo.frozen
+      ? pxInfo.close
+      : lookupAsOfClose(args.ashareDb, checkCode, args.asOf);
+    if (asOfClose === null) continue;
+
+    const asOfEval = args.checkNavAndHysteresis(checkCode, asOfClose);
+    if (!asOfEval.blocked || !asOfEval.reason) continue;
+
+    const rawSessions = trailingOpenSessions(args.ashareDb, checkCode, args.asOf, MAX_PREMIUM_GAP_LOOKBACK);
+    const sessions = rawSessions.length > 0 && rawSessions[rawSessions.length - 1] === args.asOf
+      ? rawSessions
+      : [...rawSessions.filter(d => d < args.asOf), args.asOf].slice(-MAX_PREMIUM_GAP_LOOKBACK);
+
+    let consecutiveBlockedDays = 1;
+    let firstBlockedDate = args.asOf;
+    let firstBlockedNav = asOfEval.navCheck.unit_nav;
+    let firstBlockedClose = asOfClose;
+
+    for (let i = sessions.length - 2; i >= 0; i--) {
+      const d = sessions[i];
+      const dayClose = lookupAsOfClose(args.ashareDb, checkCode, d);
+      if (dayClose === null) break;
+      const dayEval = evaluateEtfBuyNavAndHysteresis(
+        args.ashareDb,
+        checkCode,
+        dayClose,
+        d,
+        args.maxPremiumBps,
+        args.maxLagTradeDays,
+        args.hysteresisUnlockMaxPremiumBps,
+        args.hysteresisConsecutiveCloses,
+      );
+      if (!dayEval.blocked) break;
+      consecutiveBlockedDays += 1;
+      firstBlockedDate = d;
+      firstBlockedNav = dayEval.navCheck.unit_nav;
+      firstBlockedClose = dayClose;
+    }
+
+    const blockedSpan = sessions.slice(sessions.length - consecutiveBlockedDays);
+    let missedMonthEndRebalances = 0;
+    for (const d of blockedSpan) {
+      if (lastTradingDayOfMonth(args.ashareDb, d)?.last === true) {
+        missedMonthEndRebalances += 1;
+      }
+    }
+
+    const asOfNav = asOfEval.navCheck.unit_nav;
+    const missedNavReturnPct =
+      asOfNav !== null && firstBlockedNav !== null && firstBlockedNav > 0
+        ? round2(((asOfNav / firstBlockedNav) - 1) * 100)
+        : null;
+    const missedPriceReturnPct =
+      asOfClose > 0 && firstBlockedClose > 0
+        ? round2(((asOfClose / firstBlockedClose) - 1) * 100)
+        : null;
+
+    const alertLevel: S5PremiumGapAlertLevel =
+      consecutiveBlockedDays >= 20 || missedMonthEndRebalances >= 2
+        ? 'PROLONGED_GAP'
+        : consecutiveBlockedDays >= 10 || missedMonthEndRebalances >= 1
+          ? 'WATCH'
+          : 'ACTIVE_BLOCK';
+
+    const lookbackTruncated =
+      sessions.length >= MAX_PREMIUM_GAP_LOOKBACK && consecutiveBlockedDays >= MAX_PREMIUM_GAP_LOOKBACK;
+
+    const trancheWeightGap = Math.max(0, trancheTargetWeight - currentWeight);
+    const finalWeightGap = Math.max(0, finalTargetWeight - currentWeight);
+    const finalGapNotionalCny = round2((finalWeightGap * args.managedAssetsCents) / 100);
+
+    items.push({
+      ts_code: checkCode,
+      name: lookupEtfDisplayName(args.ashareDb, checkCode),
+      final_target_weight: round6(finalTargetWeight),
+      tranche_target_weight: round6(trancheTargetWeight),
+      current_weight: round6(currentWeight),
+      weight_gap: round6(trancheWeightGap),
+      tranche_weight_gap: round6(trancheWeightGap),
+      final_weight_gap: round6(finalWeightGap),
+      final_gap_notional_cny: finalGapNotionalCny,
+      block_reason: asOfEval.reason,
+      current_premium_bps: asOfEval.navCheck.premium_bps,
+      hysteresis_locked: asOfEval.hysteresisLocked,
+      consecutive_blocked_trade_days: consecutiveBlockedDays,
+      first_blocked_date: firstBlockedDate,
+      missed_month_end_rebalances: missedMonthEndRebalances,
+      missed_nav_return_pct: missedNavReturnPct,
+      missed_price_return_pct: missedPriceReturnPct,
+      alert_level: alertLevel,
+      lookback_truncated: lookbackTruncated,
+    });
+  }
+
+  return {
+    observational_only: true,
+    summary: {
+      tracked_count: items.length,
+      watch_count: items.filter(i => i.alert_level === 'WATCH').length,
+      prolonged_gap_count: items.filter(i => i.alert_level === 'PROLONGED_GAP').length,
+      max_consecutive_blocked_trade_days: items.reduce(
+        (m, i) => Math.max(m, i.consecutive_blocked_trade_days),
+        0,
+      ),
+      max_missed_month_end_rebalances: items.reduce(
+        (m, i) => Math.max(m, i.missed_month_end_rebalances),
+        0,
+      ),
+      total_final_weight_gap: round6(items.reduce((s, i) => s + i.final_weight_gap, 0)),
+    },
+    items,
+  };
+}
 
 const NON_ACTIONABLE_BLOCKED_BUY_REASONS = new Set<S5BlockedBuy['reason']>([
   'ETF_PREMIUM_ABOVE_250BPS',
@@ -1232,7 +1494,16 @@ export function buildS5DomHrpReport(input: BuildS5DomHrpReportOptions): S5DomHrp
         account_verified: false,
         state_basis: null,
         unreported_trade_risk: null,
+        effective_unreported_trade_risk: null,
         reported_events_through: null,
+        declaration: {
+          policy: 'implicit_no_new_trades_unless_reported',
+          risk_basis: null,
+          blocks_execution: true,
+          implicit_no_new_trades_assumed: false,
+          reported_events_through: null,
+          note: '尚未建立初始事件覆盖声明',
+        },
         projected_cash_after_legs_cents: null,
         projected_defensive_weight_after_legs: null,
       },
@@ -1245,6 +1516,7 @@ export function buildS5DomHrpReport(input: BuildS5DomHrpReportOptions): S5DomHrp
       legs: [],
       blocked_buys: [],
       skipped_legs: [],
+      premium_gap_tracking: emptyPremiumGapTracking(),
       summary: computeS5Summary(failHoldings, [], failSecMv),
       warnings,
       reasons,
@@ -1275,9 +1547,27 @@ export function buildS5DomHrpReport(input: BuildS5DomHrpReportOptions): S5DomHrp
     return failClosedReport('NOT_READY');
   }
 
-  for (const w of accountEval.warnings) warnings.push(`${w.code}: ${w.detail}`);
-  const brokerBlocked = !accountEval.ok;
+  const implicitNoNewTrades =
+    accountEval.declaration.risk_basis === 'expired' && !accountEval.declaration.blocks_execution;
+
+  for (const w of accountEval.warnings) {
+    if (implicitNoNewTrades && w.code === 'account_snapshot_stale') continue;
+    warnings.push(`${w.code}: ${w.detail}`);
+  }
   const brokerBlockers = accountEval.reasons.map(r => ({ code: r.code, detail: r.detail }));
+  let brokerBlocked = !accountEval.ok;
+  if (accountEval.declaration.blocks_execution) {
+    brokerBlocked = true;
+    if (!brokerBlockers.some(b => b.code === 'unreported_trade_risk')) {
+      brokerBlockers.push({
+        code: 'unreported_trade_risk',
+        detail: accountEval.declaration.reason?.detail
+          ?? (accountEval.declaration.risk_basis === 'explicit'
+            ? '用户显式声明存在未录入交易风险，需先补录核对'
+            : '完整性声明缺失或未覆盖决策日且账户可执行依据不成立'),
+      });
+    }
+  }
 
   const accountStateHash = computeS5AccountStateHash({
     account_id: accountId,
@@ -1423,6 +1713,21 @@ export function buildS5DomHrpReport(input: BuildS5DomHrpReportOptions): S5DomHrp
   const managedAssetsCents = totalAssetsCents !== null ? totalAssetsCents - unmanagedMvCents : null;
   const buyingPowerCents = replay.cash.buying_power_cents;
 
+  const accountDeclaration: S5AccountDeclaration = {
+    policy: 'implicit_no_new_trades_unless_reported',
+    risk_basis: accountEval.declaration.risk_basis,
+    blocks_execution: accountEval.declaration.blocks_execution,
+    implicit_no_new_trades_assumed: implicitNoNewTrades,
+    reported_events_through: accountEval.reported_events_through,
+    note: implicitNoNewTrades
+      ? `默认自 ${accountEval.reported_events_through} 之后无新增交易（不阻断执行，无需每日重复确认；仅发生新成交/资金变动时补录）`
+      : accountEval.declaration.risk_basis === 'explicit'
+        ? '用户显式声明存在未录入交易风险，需先补录核对'
+        : accountEval.reported_events_through
+          ? `事件覆盖已确认至 ${accountEval.reported_events_through}`
+          : '尚未建立初始事件覆盖声明',
+  };
+
   const accountSummaryBlock: S5DomHrpReport['account'] = {
     total_assets_cents: totalAssetsCents,
     securities_mv_cents: allHoldingsPriced ? securitiesMvCents : null,
@@ -1437,7 +1742,9 @@ export function buildS5DomHrpReport(input: BuildS5DomHrpReportOptions): S5DomHrp
     account_verified: accountEval.account_verified,
     state_basis: accountEval.state_basis,
     unreported_trade_risk: accountEval.unreported_trade_risk,
+    effective_unreported_trade_risk: accountEval.declaration.blocks_execution,
     reported_events_through: accountEval.reported_events_through,
+    declaration: accountDeclaration,
     projected_cash_after_legs_cents: totalCashEquivCents,
     projected_defensive_weight_after_legs:
       managedAssetsCents && managedAssetsCents > 0 ? totalCashEquivCents / managedAssetsCents : null,
@@ -2306,6 +2613,23 @@ export function buildS5DomHrpReport(input: BuildS5DomHrpReportOptions): S5DomHrp
     }
   }
 
+  const premiumGapTracking = computePremiumGapTracking({
+    ashareDb: input.ashareDb,
+    asOf,
+    managedAssetsCents,
+    finalTargetWeights,
+    effectiveTargetWeights,
+    currentWeights,
+    selectedBuyCodeByCanonical,
+    blockedBuys,
+    priceMap,
+    checkNavAndHysteresis,
+    maxPremiumBps: policy.etfPremiumGuardBps,
+    maxLagTradeDays: policy.etfNavMaxLagTradeDays,
+    hysteresisUnlockMaxPremiumBps: policy.etfPremiumHysteresisUnlockBps,
+    hysteresisConsecutiveCloses: policy.etfPremiumHysteresisConsecutiveCloses,
+  });
+
   const transitionGlideOut: S5TransitionGlideOutput | null = glideState
     ? {
         ...glideState,
@@ -2358,6 +2682,7 @@ export function buildS5DomHrpReport(input: BuildS5DomHrpReportOptions): S5DomHrp
     legs,
     blocked_buys: blockedBuys,
     skipped_legs: skippedLegs,
+    premium_gap_tracking: premiumGapTracking,
     summary,
     warnings,
     reasons,
@@ -2393,7 +2718,10 @@ export function renderS5DomHrpMarkdown(report: S5DomHrpReport): string {
   lines.push('');
   lines.push(`- 总资产: **${fmtCny(report.account.total_assets_cents)}** | 证券市值: ${fmtCny(report.account.securities_mv_cents)} | 现金: ${fmtCny(report.account.cash_cents)}（已交收现金: ${fmtCny(report.account.settled_cash_cents)}） | 天天宝/理财: ${fmtCny(report.account.wealth_cents)} | 可用购买力（含未交收）: ${fmtCny(report.account.buying_power_cents)}`);
   lines.push(`- 组合构成: S5 风险持仓 **${report.summary.s5_risk_holdings_count}** 只 / 存量非 S5 持仓 **${report.summary.legacy_holdings_count}** 只 | 调仓后预计证券市值: ${fmtCny(report.summary.projected_securities_mv_cents)}`);
-  lines.push(`- 状态依据: \`${report.account.state_basis ?? 'none'}\` | 账本已核实: \`${report.account.account_verified}\` | 未上报风险: \`${report.account.unreported_trade_risk}\` (申报至 \`${report.account.reported_events_through ?? '未申报'}\`)`);
+  const declarationSummary = report.account.declaration?.implicit_no_new_trades_assumed
+    ? `事件申报: 默认无新增交易（最近确认至 ${report.account.reported_events_through ?? '未申报'}，不阻断执行）`
+    : `未上报风险: \`${report.account.unreported_trade_risk}\` (申报至 \`${report.account.reported_events_through ?? '未申报'}\`)`;
+  lines.push(`- 状态依据: \`${report.account.state_basis ?? 'none'}\` | 账本已核实: \`${report.account.account_verified}\` | ${declarationSummary}`);
   if (report.broker_blockers.length > 0) {
     lines.push(`- **账户阻断**: ${report.broker_blockers.map(b => `${b.code}(${b.detail})`).join('；')}`);
   }
@@ -2448,6 +2776,23 @@ export function renderS5DomHrpMarkdown(report: S5DomHrpReport): string {
     lines.push('### 跳过腿 (最小金额 / T+1 / 现金 / 批数上限约束)');
     for (const s of report.skipped_legs) {
       lines.push(`- \`${s.ts_code}\` (${s.intended_action}): ${s.reason} (拟金额 ${fmtCny(s.intended_notional_cents)})`);
+    }
+  }
+  if (report.premium_gap_tracking && report.premium_gap_tracking.items.length > 0) {
+    lines.push('');
+    lines.push('### 持续溢价缺口观察（仅观测，不影响 HRP 权重与下单）');
+    for (const item of report.premium_gap_tracking.items) {
+      const navRet = item.missed_nav_return_pct !== null
+        ? `${item.missed_nav_return_pct >= 0 ? '+' : ''}${item.missed_nav_return_pct.toFixed(2)}%`
+        : 'N/A';
+      const pxRet = item.missed_price_return_pct !== null
+        ? `${item.missed_price_return_pct >= 0 ? '+' : ''}${item.missed_price_return_pct.toFixed(2)}%`
+        : 'N/A';
+      const premTxt = item.current_premium_bps !== null ? `${item.current_premium_bps} bps` : 'N/A';
+      const truncTxt = item.lookback_truncated ? '+' : '';
+      lines.push(
+        `- [${item.alert_level}] \`${item.ts_code}\` (${item.name}): 连续拦截 **${item.consecutive_blocked_trade_days}${truncTxt}** 交易日（自 \`${item.first_blocked_date}\` 起，错过月末调仓 **${item.missed_month_end_rebalances}** 次），目标缺口 ${fmtPct(item.final_weight_gap)}（约 ¥${item.final_gap_notional_cny.toFixed(2)}），当前溢价 ${premTxt}，期间净值/场内涨跌 ${navRet} / ${pxRet}`,
+      );
     }
   }
   if (report.warnings.length > 0 || report.reasons.length > 0) {

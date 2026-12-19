@@ -23,7 +23,9 @@
 【第二步：账本交叉核对】
 使用上一步返回的 account_id 与 as_of，原样调用 ashare_portfolio_summary({ account_id, as_of_trade_date: as_of, include_checks: true })：
 1. 核对账户标识、实际回放日 as_of_trade_date、各持仓证券数量、现金与天天宝/理财分项及内部勾稽结果 reconciliation。
-2. 明确区分账本复算日期、交易事件申报截止日（event_completeness.reported_events_through / account.reported_events_through）及未上报交易风险（account.unreported_trade_risk）。
+2. 明确区分账本复算日期、交易事件申报截止日（event_completeness.reported_events_through / account.reported_events_through）及事件声明策略（account.declaration / account.effective_unreported_trade_risk / event_completeness.implicit_no_new_trades_assumed）：
+   - 当 `account.declaration.implicit_no_new_trades_assumed === true` 且 `broker_blocked === false` 时，按**默认无新增交易**口径处理（最近确认日之后未录入新事件即默认未发生新成交，**不阻断执行**）——**不要**将其作为首屏风险提示，也**不要**要求用户每日重复确认“今日无交易”，仅在“三、账户与数据核验”中中性注明最近已确认的交易日期即可；
+   - 仅当 `account.declaration.blocks_execution === true`（例如用户显式声明存在未录入交易风险或尚未建立初始声明）或 `broker_blocked === true` 时，才作为阻断性风险在首屏突出提示。
 3. 内部账本勾稽通过不等于券商实盘对账；发现硬差异或核心数据未就绪时，只陈述可证实事实与差异，不输出交易清单。
 
 【第三步：按以下 5 个自然中文板块输出】
@@ -37,11 +39,11 @@
 二、目标权重与委托清单（仅在允许披露可执行时展示具体实盘委托手数；否则明确标为仅影子观察推演）
 1. 8 只境内风险 ETF（510300.SH 沪深300、510500.SH 中证500、159915.SZ 创业板、510880.SH 红利、512890.SH 红利低波、518880.SH 黄金、159980.SZ 有色金属、159985.SZ 豆粕）权重对照表：列出原始 HRP 权重、单资产 35% 上限后的目标权重、当前实际权重，以及因超 35% 上限而自动溢出到防御蓄水池的比例；若买入腿路由至执行层低费率同指数替代品（如 `159330.SZ` 替代 `510300.SH`、`159337.SZ` 替代 `510500.SH`、`159205.SZ` 替代 `159915.SZ`），需按规范资产合并口径列示汇总权重并单列 `substitute_diagnostics`（含 20 日均额 >= ¥500万 / 20 日单日最低 >= ¥200万、剔除上市前 40 日的稳态 `unit_nav` 年化 TE <= 1.5% 或 5 日收盘回退 <= 3.5%、250 日均 `|close/NAV-1| <= 25 bps`）与 `transition_glide` 分批过渡进度（如有），严禁将同资产主/替代双买。
 2. 调仓明细（保留服务端完整顺序，不自行改量、改序）：按“清退旧持仓（含 `EXIT_LEGACY_ONLY` 非月末纯清旧模式与整仓含碎股清退） / 减仓对齐 / 加仓对齐”分列方向、证券代码、100 股/份整数手数与实际股数、参考价、买入 +2%（+200bps）限追价上限、建议执行窗口（`execution_window`：`09:15-09:25_OPEN_OR_CONTINUOUS`、`09:30+_LIMIT_AT_OR_BELOW_MAX_BUY`、`AFTER_WEALTH_REDEMPTION_LIMIT`、`AFTER_SELL_PROCEEDS_CONFIRMED_LIMIT`）、预估成交额与预估费用、资金就绪状态（区分卖出回笼 `SELL_PROCEEDS`、现有现金已就绪 `CASH_READY`、依赖天天宝赎回 `FUNDING_DEPENDENT_ON_REDEMPTION`、依赖卖出回笼 `FUNDING_DEPENDENT_ON_SELLS`）；若账户存在 `ASHARE_S5_UNMANAGED_CODES` 标记的独立托管标的（`is_unmanaged: true`），明确说明不纳入清退或偏离计算。
-3. 拦截与跳过说明：如存在被拦截买入腿或跳过腿，逐项列明原因（如 ETF 同日净值折溢价超过 +4.0% 红线、基金净值滞后超过 3 个交易日上限、2 个独立净值日连收盘 `<= +1.5%`（`+150bps`）滞回解锁锁定 `ETF_PREMIUM_HYSTERESIS_LOCKED`、非清退单腿低于 ¥1,000 最小成交额、T+1 锁定份额不足、停牌冻结 `suspended_frozen`、日历缺失 fail-closed 或可用现金不足）。
+3. 拦截与跳过说明：如存在被拦截买入腿或跳过腿，逐项列明原因（如 ETF 同日净值折溢价超过 +4.0% 红线、基金净值滞后超过 3 个交易日上限、2 个独立净值日连收盘 `<= +1.5%`（`+150bps`）滞回解锁锁定 `ETF_PREMIUM_HYSTERESIS_LOCKED`、非清退单腿低于 ¥1,000 最小成交额、T+1 锁定份额不足、停牌冻结 `suspended_frozen`、日历缺失 fail-closed 或可用现金不足）；若 `premium_gap_tracking.items` 非空（含等待期 `WAITING` / 非月末期），客观列示持续溢价拦截天数、起始拦截日、错过月末次数与期间净值/场内涨跌（仅作观测参考，不改动 HRP 目标权重与下单规则）。
 
 三、账户与数据核验
 - 列出总资产、证券市值、可用现金及天天宝/理财余额（缺失写未知，不补零）。
-- 说明账本复算依据、复算截止日、交易事件已申报截止日以及是否存在未上报交易风险声明。
+- 说明账本复算依据、复算截止日、交易事件最近已确认日期与声明状态（当 `account.declaration.implicit_no_new_trades_assumed === true` 且 `broker_blocked === false` 时，中性表述为“默认自最近确认日之后无新增交易，仅发生新成交或资金变动时补录”，勿将其渲染为未上报交易警报）。
 - 说明因果收益样本窗口（对齐交易日数与起止日）、行情与净值数据就绪状态，并附带说明：当前报告按回溯研究诊断口径生成（非未来前瞻业绩保证）。
 
 四、公开资讯复核（可选，严格限定 L1 硬操作事实）

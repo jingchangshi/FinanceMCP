@@ -905,6 +905,76 @@ class TestS5Feishu(unittest.TestCase):
         self.assertNotIn("GLIDE_TRANCHE_OVERDUE", strip_tags(xml_w))
         self.assertIn("过渡期分批推进已逾期", "\n".join(sections_w["sections"]["数据说明与参考来源"]["notes"]))
 
+    def test_implicit_no_new_trades_and_premium_gap_tracking_render_clean(self):
+        report = _s5_hold_off_cadence_report(all_cash=False)
+        report["as_of"] = "20261218"
+        report["expected_next_trade_date"] = "20261221"
+        report["account"]["unreported_trade_risk"] = True
+        report["account"]["effective_unreported_trade_risk"] = False
+        report["account"]["reported_events_through"] = "20261215"
+        report["account"]["declaration"] = {
+            "policy": "implicit_no_new_trades_unless_reported",
+            "risk_basis": "expired",
+            "blocks_execution": False,
+            "implicit_no_new_trades_assumed": True,
+            "reported_events_through": "20261215",
+            "note": "默认自 20261215 之后无新增交易（不阻断执行，无需每日重复确认；仅发生新成交/资金变动时补录）",
+        }
+        report["premium_gap_tracking"] = {
+            "observational_only": True,
+            "summary": {
+                "tracked_count": 1,
+                "watch_count": 0,
+                "prolonged_gap_count": 1,
+                "max_consecutive_blocked_trade_days": 25,
+                "max_missed_month_end_rebalances": 2,
+                "total_final_weight_gap": 0.115,
+            },
+            "items": [
+                {
+                    "ts_code": "159985.SZ",
+                    "name": "豆粕ETF",
+                    "final_target_weight": 0.115,
+                    "tranche_target_weight": 0.115,
+                    "current_weight": 0.0,
+                    "weight_gap": 0.115,
+                    "tranche_weight_gap": 0.115,
+                    "final_weight_gap": 0.115,
+                    "final_gap_notional_cny": 7940.98,
+                    "block_reason": "ETF_PREMIUM_ABOVE_LIMIT",
+                    "current_premium_bps": 458,
+                    "hysteresis_locked": False,
+                    "consecutive_blocked_trade_days": 25,
+                    "first_blocked_date": "20261113",
+                    "missed_month_end_rebalances": 2,
+                    "missed_nav_return_pct": 10.0,
+                    "missed_price_return_pct": 10.53,
+                    "alert_level": "PROLONGED_GAP",
+                    "lookback_truncated": False,
+                }
+            ],
+        }
+
+        sections, xml_text, _ = self._assert_clean_s5_render_and_notify(
+            report, label="IMPLICIT_NO_NEW_TRADES_AND_PREMIUM_GAP"
+        )
+        vis = strip_tags(xml_text)
+
+        # Implicit no-new-trades wording rendered calmly without unreported-risk alarm
+        self.assertIn("默认无新增交易（最近确认至 2026年12月15日）", vis)
+        self.assertIn("默认无新增交易（最近确认至 2026年12月15日）", sections["sections"]["账户与风险"]["narrative"])
+        self.assertNotIn("未上报风险", vis)
+
+        # Observational premium gap tracking rendered cleanly in Chinese (zero raw enums)
+        self.assertIn("持续溢价缺口观察（持续缺口预警，仅观测不改权重）", vis)
+        self.assertIn("159985.SZ（豆粕ETF）", vis)
+        self.assertIn("连续拦截 25 个交易日", vis)
+        self.assertIn("错过月末调仓 2 次", vis)
+        self.assertIn("净值涨跌 +10.00%", vis)
+        self.assertIn("场内价涨跌 +10.53%", vis)
+        self.assertNotIn("PROLONGED_GAP", vis)
+        self.assertNotIn("implicit_no_new_trades", vis)
+
 
 if __name__ == "__main__":
     unittest.main()

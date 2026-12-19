@@ -212,6 +212,11 @@ $$w_{\text{def}} = \max\!\left(0,\; 1 - \sum_{i} w_{\text{target}}[i]\right)$$
 4. **每晚盘后全池 10 日净值自动刷新与 450 自然日历史回补**：
    - 日常 `syncEtfForDaily -> syncFundNav` 将 `S5_DOM_HRP_ALL_CODES`（全部 15 只代码：8 只风险 + 2 只防御 + 3 只执行替代 + 2 只过渡代理）作为 `refreshCodes` **无条件逐只刷新**最近 **`10` 个自然日**（`FUND_NAV_REFRESH_WINDOW_DAYS = 10`）的单位净值，严格过滤 `nav_date <= end` 并汇总于 `fund_nav.s5_refresh`，根治非 V3 候选池 ETF 净值滞后触发陈旧拦截的问题。
    - `backfillS5EtfHistory`（`etf-backfill-s5`）默认向前回补至少 **`450` 个自然日（约 `300` 个交易日）** 的 `fund_daily`、`fund_adj` 与分页 `fund_nav`，为稳态 `unit_nav` 250 日跟踪误差与 40 日次新期剔除提供完整本地历史基座。
+5. **纯观测“持续溢价缺口追踪”（`premium_gap_tracking`，零权重/下单改动）**：
+   - `buildS5DomHrpReport` 在每次报告生成时（**包括 `WAITING`、`HOLD_OFF_CADENCE` 等非调仓日**）对所有在 `as_of` 被折溢价或净值滞后护栏拦截、或存在显著低配缺口（`final_target_weight > 0` 且 `current_weight < effective_target_weight * 0.5`）的规范风险 ETF 运行纯因果（`trade_date <= as_of`）向后回溯（最多 `120` 个开市交易日）。
+   - 逐项输出 `consecutive_blocked_trade_days`、`first_blocked_date`、`missed_month_end_rebalances`（统计 `[first_blocked_date, as_of]` 内月末最后交易日个数）、`missed_nav_return_pct`、`missed_price_return_pct`、`tranche_weight_gap` / `final_weight_gap` / `final_gap_notional_cny` 及观测分级 `alert_level`（`PROLONGED_GAP`：连续拦截 `>= 20` 交易日或错过月末 `>= 2` 次；`WATCH`：`>= 10` 交易日或错过月末 `>= 1` 次；其余为 `ACTIVE_BLOCK`），并标注 `observational_only: true`——**绝不改变 HRP 目标权重、35% 上限、+4.0%/+1.5% 溢价/迟滞阈值或委托生成逻辑**。
+6. **默认无新增交易事件声明语义（`account.declaration`）**：
+   - 在已建立有效账户基线与初始完整性声明、且未显式声明未录入风险的前提下，S5 报告（`account.declaration`）与组合摘要（`event_completeness`）采用 **`policy: 'implicit_no_new_trades_unless_reported'`** 语义：若 `reported_events_through < as_of` 且 `blocks_execution === false`，标记 `implicit_no_new_trades_assumed: true`、`effective_unreported_trade_risk: false`，不阻断执行并抑制陈旧快照噪音提示（无需每日重复确认“无交易”，仅在发生新成交或资金变动时补录）；同时保留原始 `unreported_trade_risk` 字段以维持全量向后兼容，且当用户**显式声明**存在未录入风险（`risk_basis === 'explicit'`）或尚未建立初始声明导致 `blocks_execution === true` 时仍严格阻断执行（`broker_blocked = true`、`can_present_as_executable = false`）。
 
 ### 4.4 资金三层隔离与执行时间窗
 

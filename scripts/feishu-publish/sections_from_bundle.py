@@ -1033,10 +1033,20 @@ _S5_GLIDE_TRANCHE_STATUS_ZH: Dict[str, str] = {
     "TRANCHE_EXECUTED_PENDING_ADVANCE": "本批已执行完毕，待人工确认推进下一批",
 }
 
+_S5_GAP_ALERT_ZH: Dict[str, str] = {
+    "PROLONGED_GAP": "持续缺口预警",
+    "WATCH": "持续观察",
+    "ACTIVE_BLOCK": "当前拦截",
+}
+
 _S5_PROVENANCE_ZH = "历史样本回溯参考口径，实盘请以当日准入与账本核对状态为准"
 
 _S5_TEXT_REPLACEMENTS: List[tuple] = [
     ("RETROSPECTIVE_RESEARCH_DIAGNOSTIC_NOT_QUALIFIED_PIT_NOT_PROSPECTIVE_OOS", _S5_PROVENANCE_ZH),
+    ("PROLONGED_GAP", "持续缺口预警"),
+    ("ACTIVE_BLOCK", "当前拦截"),
+    ("implicit_no_new_trades_unless_reported", "默认无新增交易策略"),
+    ("account_snapshot_stale", "账户快照早于报告日"),
     ("TRANCHE_EXECUTED_PENDING_ADVANCE", _S5_GLIDE_TRANCHE_STATUS_ZH["TRANCHE_EXECUTED_PENDING_ADVANCE"]),
     ("TRANCHE_DUE", _S5_GLIDE_TRANCHE_STATUS_ZH["TRANCHE_DUE"]),
     ("GLIDE_TRANCHE_OVERDUE", "过渡期分批推进已逾期"),
@@ -1146,6 +1156,32 @@ def s5_glide_tranche_line(glide: Any) -> str:
             overdue_txt = "；逾期提醒：过渡期分批推进已逾期，请及时确认推进下一批"
     body = f"{progress}{status_zh}{anchor_txt}{overdue_txt}" if status_zh else f"{progress}{overdue_txt.lstrip('；')}{anchor_txt}"
     return f"过渡期分批：{body}。"
+
+
+def s5_premium_gap_lines(gap_tracking: Any) -> List[str]:
+    """Human-readable observational lines for prolonged ETF premium/NAV allocation gaps."""
+    if not isinstance(gap_tracking, dict):
+        return []
+    items = [it for it in (gap_tracking.get("items") or []) if isinstance(it, dict)]
+    lines: List[str] = []
+    for item in items:
+        alert_zh = _S5_GAP_ALERT_ZH.get(str(item.get("alert_level") or ""), "溢价拦截观察")
+        code_lbl = s5_asset_label(item.get("ts_code"))
+        days = int(item.get("consecutive_blocked_trade_days") or 0)
+        trunc = "+" if item.get("lookback_truncated") else ""
+        first_dt = _ymd(item.get("first_blocked_date")) or "未知日期"
+        missed_me = int(item.get("missed_month_end_rebalances") or 0)
+        gap_w = _fmt_pct_01(item.get("final_weight_gap"))
+        nav_ret = item.get("missed_nav_return_pct")
+        px_ret = item.get("missed_price_return_pct")
+        nav_txt = f"{nav_ret:+.2f}%" if isinstance(nav_ret, (int, float)) else "数据不足"
+        px_txt = f"{px_ret:+.2f}%" if isinstance(px_ret, (int, float)) else "数据不足"
+        lines.append(
+            f"持续溢价缺口观察（{alert_zh}，仅观测不改权重）：{code_lbl} 连续拦截 {days}{trunc} 个交易日"
+            f"（自 {first_dt} 起，错过月末调仓 {missed_me} 次），目标缺口 {gap_w}，"
+            f"期间净值涨跌 {nav_txt}、场内价涨跌 {px_txt}。"
+        )
+    return lines
 
 
 def s5_clean_text(text: Any, *, preserve_markdown: bool = False) -> str:
@@ -1357,10 +1393,18 @@ def _build_s5_sections(bundle: Dict[str, Any], *, generated_at: str = "") -> Dic
         ["预估总交易费用", _fmt_money(summary.get("estimated_fees_total_cents"))],
     ]
     basis_zh = _S5_STATE_BASIS_ZH.get(str(account.get("state_basis") or ""), "账本状态重估")
+    declaration = account.get("declaration") if isinstance(account.get("declaration"), dict) else {}
+    implicit_no_new_trades = bool(declaration.get("implicit_no_new_trades_assumed"))
+    reported_through_ymd = _ymd(account.get("reported_events_through")) or "未申报"
+    decl_status_zh = (
+        f"默认无新增交易（最近确认至 {reported_through_ymd}）"
+        if implicit_no_new_trades
+        else f"流水声明截止 {reported_through_ymd}"
+    )
     narrative_bits = [
         f"状态依据：{basis_zh}，风险资产持仓 {int(summary.get('s5_risk_holdings_count') or 0)} 只，"
         f"非策略存量持仓 {int(summary.get('legacy_holdings_count') or 0)} 只。",
-        f"准入与申报状态：{admission_zh}；流水声明截止 {_ymd(account.get('reported_events_through')) or '未申报'}。",
+        f"准入与申报状态：{admission_zh}；{decl_status_zh}。",
     ]
     if broker_blockers:
         narrative_bits.append(
@@ -1393,8 +1437,9 @@ def _build_s5_sections(bundle: Dict[str, Any], *, generated_at: str = "") -> Dic
         {
             "label": "③ 账户资金可信度与准入护栏",
             "observation": (
-                f"准入状态：{admission_zh}；{verified_txt}"
-                f"（流水记录截止 {_ymd(account.get('reported_events_through')) or '未申报'}）。"
+                f"准入状态：{admission_zh}；{verified_txt}（{decl_status_zh}）。"
+                if implicit_no_new_trades
+                else f"准入状态：{admission_zh}；{verified_txt}（流水记录截止 {reported_through_ymd}）。"
             ),
             "why": "只有当账本完整性声明、实盘准入审批与行情面板全部通过校验时，系统才允许将调仓清单标记为可执行。",
             "rule_note": (
@@ -1554,6 +1599,9 @@ def _build_s5_sections(bundle: Dict[str, Any], *, generated_at: str = "") -> Dic
         conditions.append(
             f"{next_label}：补齐最新券商交割流水与账本核对声明，解除执行限制。"
         )
+    gap_lines = s5_premium_gap_lines(bundle.get("premium_gap_tracking"))
+    for gl in gap_lines[:3]:
+        conditions.append(f"{next_label}：{gl}")
 
     # 7. 数据说明与参考来源
     notes: List[str] = [
@@ -1566,6 +1614,8 @@ def _build_s5_sections(bundle: Dict[str, Any], *, generated_at: str = "") -> Dic
     glide_line = s5_glide_tranche_line(bundle.get("transition_glide"))
     if glide_line:
         notes.append(glide_line)
+    for gl in gap_lines:
+        notes.append(gl)
     for w in (bundle.get("warnings") or [])[:4]:
         cleaned_w = s5_clean_text(w)
         if cleaned_w:
