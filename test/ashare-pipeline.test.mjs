@@ -103,7 +103,9 @@ test('missing core data produces a NOT_READY report without watchlist or signals
 test('batch fetch uses free router and slices offset/limit cleanly across cashflow retries', async () => {
   const originalFetch = globalThis.fetch;
   const prevHosts = process.env.ASHARE_TDX_HOSTS;
+  const prevRetries = process.env.ASHARE_FETCH_MAX_RETRIES;
   process.env.ASHARE_TDX_HOSTS = '127.0.0.1:1';
+  process.env.ASHARE_FETCH_MAX_RETRIES = '2';
   const calls = [];
   let failCashflowOnce = true;
   globalThis.fetch = async url => {
@@ -142,5 +144,7 @@ test('batch fetch uses free router and slices offset/limit cleanly across cashfl
     globalThis.fetch = originalFetch;
     if (prevHosts === undefined) delete process.env.ASHARE_TDX_HOSTS;
     else process.env.ASHARE_TDX_HOSTS = prevHosts;
+    if (prevRetries === undefined) delete process.env.ASHARE_FETCH_MAX_RETRIES;
+    else process.env.ASHARE_FETCH_MAX_RETRIES = prevRetries;
   }
 });

@@ -290,3 +290,154 @@ test('a market cache that exists but is not a database is an outage, not an empt
     'and in particular must not read as "there was nothing to report on"');
   assert.equal(result.report, null, 'and must not carry a report');
 });
+
+test('upstreamRetryCount handles empty, invalid, zero, valid positive, and upper-bound clamping', async () => {
+  const { upstreamRetryCount } = await import('../build/ashare/providers/types.js');
+  const prev = process.env.ASHARE_FETCH_MAX_RETRIES;
+  try {
+    delete process.env.ASHARE_FETCH_MAX_RETRIES;
+    assert.equal(upstreamRetryCount(2), 2);
+    process.env.ASHARE_FETCH_MAX_RETRIES = '';
+    assert.equal(upstreamRetryCount(2), 2);
+    process.env.ASHARE_FETCH_MAX_RETRIES = '   ';
+    assert.equal(upstreamRetryCount(3), 3);
+    process.env.ASHARE_FETCH_MAX_RETRIES = '-1';
+    assert.equal(upstreamRetryCount(2), 2);
+    process.env.ASHARE_FETCH_MAX_RETRIES = 'not-a-number';
+    assert.equal(upstreamRetryCount(2), 2);
+    process.env.ASHARE_FETCH_MAX_RETRIES = '0';
+    assert.equal(upstreamRetryCount(2), 0);
+    process.env.ASHARE_FETCH_MAX_RETRIES = '4';
+    assert.equal(upstreamRetryCount(2), 4);
+    process.env.ASHARE_FETCH_MAX_RETRIES = '99';
+    assert.equal(upstreamRetryCount(2), 10);
+  } finally {
+    if (prev === undefined) delete process.env.ASHARE_FETCH_MAX_RETRIES;
+    else process.env.ASHARE_FETCH_MAX_RETRIES = prev;
+  }
+});
+
+test('TDX failure cooldown is host-keyed, configurable, and cleared by reset/cache-clear', async () => {
+  const net = await import('node:net');
+  const {
+    resetTdxFailureCooldown,
+    tdxFailureCooldownMs,
+    withTdxSession,
+  } = await import('../build/ashare/providers/tdxClient.js');
+  const prevCooldown = process.env.ASHARE_TDX_COOLDOWN_MS;
+
+  let connA = 0;
+  let connB = 0;
+  const serverA = net.createServer(sock => { connA += 1; sock.destroy(); });
+  const serverB = net.createServer(sock => { connB += 1; sock.destroy(); });
+  await new Promise(resolve => serverA.listen(0, '127.0.0.1', resolve));
+  await new Promise(resolve => serverB.listen(0, '127.0.0.1', resolve));
+  const portA = serverA.address().port;
+  const portB = serverB.address().port;
+
+  try {
+    resetTdxFailureCooldown();
+
+    // Cooldown env parsing and clamping
+    delete process.env.ASHARE_TDX_COOLDOWN_MS;
+    assert.equal(tdxFailureCooldownMs(), 30_000);
+    process.env.ASHARE_TDX_COOLDOWN_MS = '  ';
+    assert.equal(tdxFailureCooldownMs(), 30_000);
+    process.env.ASHARE_TDX_COOLDOWN_MS = '-5';
+    assert.equal(tdxFailureCooldownMs(), 30_000);
+    process.env.ASHARE_TDX_COOLDOWN_MS = '0';
+    assert.equal(tdxFailureCooldownMs(), 0);
+    process.env.ASHARE_TDX_COOLDOWN_MS = '999999';
+    assert.equal(tdxFailureCooldownMs(), 300_000);
+    delete process.env.ASHARE_TDX_COOLDOWN_MS;
+
+    // Empty host list throws immediately without entering cooldown
+    await assert.rejects(
+      () => withTdxSession(async () => 'ok', [], 500),
+      /TDX 全部行情主站连接或请求失败/,
+    );
+
+    // Unreachable 127.0.0.1:1 enters cooldown and fast-fails on retry
+    const deadHost = [{ host: '127.0.0.1', port: 1 }];
+    await assert.rejects(
+      () => withTdxSession(async () => 'ok', deadHost, 500),
+      /TDX 全部行情主站连接或请求失败/,
+    );
+    await assert.rejects(
+      () => withTdxSession(async () => 'ok', deadHost, 500),
+      /TDX 暂不可用，处于故障冷却期/,
+    );
+
+    // Distinct host key A is NOT poisoned by 127.0.0.1:1, and its own cooldown skips reconnects
+    const hostA = [{ host: '127.0.0.1', port: portA }];
+    await assert.rejects(
+      () => withTdxSession(async () => 'ok', hostA, 500),
+      /TDX 全部行情主站连接或请求失败/,
+    );
+    assert.equal(connA, 1);
+    await assert.rejects(
+      () => withTdxSession(async () => 'ok', hostA, 500),
+      /TDX 暂不可用，处于故障冷却期/,
+    );
+    assert.equal(connA, 1);
+
+    // Distinct host key B is NOT poisoned by host A
+    const hostB = [{ host: '127.0.0.1', port: portB }];
+    await assert.rejects(
+      () => withTdxSession(async () => 'ok', hostB, 500),
+      /TDX 全部行情主站连接或请求失败/,
+    );
+    assert.equal(connB, 1);
+
+    // ASHARE_TDX_COOLDOWN_MS=0 disables cooldown completely
+    process.env.ASHARE_TDX_COOLDOWN_MS = '0';
+    await assert.rejects(
+      () => withTdxSession(async () => 'ok', hostA, 500),
+      /TDX 全部行情主站连接或请求失败/,
+    );
+    assert.equal(connA, 2);
+    await assert.rejects(
+      () => withTdxSession(async () => 'ok', hostA, 500),
+      /TDX 全部行情主站连接或请求失败/,
+    );
+    assert.equal(connA, 3);
+
+    // Re-enable cooldown and verify resetTdxFailureCooldown() clears immediately
+    process.env.ASHARE_TDX_COOLDOWN_MS = '30000';
+    await assert.rejects(
+      () => withTdxSession(async () => 'ok', hostA, 500),
+      /TDX 全部行情主站连接或请求失败/,
+    );
+    assert.equal(connA, 4);
+    await assert.rejects(
+      () => withTdxSession(async () => 'ok', hostA, 500),
+      /TDX 暂不可用，处于故障冷却期/,
+    );
+    assert.equal(connA, 4);
+    resetTdxFailureCooldown();
+    await assert.rejects(
+      () => withTdxSession(async () => 'ok', hostA, 500),
+      /TDX 全部行情主站连接或请求失败/,
+    );
+    assert.equal(connA, 5);
+
+    // Verify clearFreeProviderCache() also clears TDX cooldown immediately
+    await assert.rejects(
+      () => withTdxSession(async () => 'ok', hostA, 500),
+      /TDX 暂不可用，处于故障冷却期/,
+    );
+    assert.equal(connA, 5);
+    clearFreeProviderCache();
+    await assert.rejects(
+      () => withTdxSession(async () => 'ok', hostA, 500),
+      /TDX 全部行情主站连接或请求失败/,
+    );
+    assert.equal(connA, 6);
+  } finally {
+    resetTdxFailureCooldown();
+    if (prevCooldown === undefined) delete process.env.ASHARE_TDX_COOLDOWN_MS;
+    else process.env.ASHARE_TDX_COOLDOWN_MS = prevCooldown;
+    await new Promise(resolve => serverA.close(resolve));
+    await new Promise(resolve => serverB.close(resolve));
+  }
+});

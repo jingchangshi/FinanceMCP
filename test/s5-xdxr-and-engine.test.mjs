@@ -1685,6 +1685,21 @@ test('P0-3, P0-4, P0-5, P0-7, P0-8: EXIT_LEGACY_ONLY, odd-lot liquidation, unman
       'expected BUY leg tagged FUNDING_DEPENDENT_ON_REDEMPTION',
     );
 
+    // A missing as-of bar combined with a missing adjustment factor is not a pure
+    // suspension signal and must fail closed instead of entering Partial Freeze.
+    aDb.prepare('DELETE FROM fund_adj WHERE ts_code = ? AND trade_date = ?').run('510300.SH', monthEnd);
+    const mixedMissingReport = buildS5DomHrpReport({
+      portfolioDb: pDb,
+      ashareDb: aDb,
+      accountId: 'real-main',
+      asOf: monthEnd,
+      admissionDbPath: admissionPath,
+      unmanagedCodes: ['159241.SZ'],
+    });
+    assert.equal(mixedMissingReport.status, 'NOT_READY');
+    assert.equal(mixedMissingReport.cadence.rebalance_decision, 'FAIL_CLOSED');
+    assert.equal(mixedMissingReport.can_present_as_executable, false);
+
     // P0-5 B3: Incomplete trade_cal -> FAIL_CLOSED + NOT_READY
     const monthEndCalSuffix = `${monthEnd.slice(0, 6)}%`;
     aDb.prepare('DELETE FROM trade_cal WHERE cal_date > ? AND cal_date LIKE ?').run(monthEnd, monthEndCalSuffix);

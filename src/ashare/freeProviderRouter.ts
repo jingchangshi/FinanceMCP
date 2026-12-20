@@ -19,7 +19,15 @@ import {
 } from './providers/eastmoneyClient.js';
 import { fetchHithinkFundNav, hithinkEnabled } from './providers/hithinkClient.js';
 import { fetchSwIndexDailyFree, fetchThsIndexDailyFree } from './providers/hotspotFreeClient.js';
-import { TdxSession, withTdxSession, type TdxBar, type TdxQuote, type TdxSecurityItem, type TdxXdxrEvent } from './providers/tdxClient.js';
+import {
+  resetTdxFailureCooldown,
+  TdxSession,
+  withTdxSession,
+  type TdxBar,
+  type TdxQuote,
+  type TdxSecurityItem,
+  type TdxXdxrEvent,
+} from './providers/tdxClient.js';
 import { fetchTencentDailyBars, fetchTencentQuotes, type TencentQuoteRow } from './providers/tencentClient.js';
 import {
   backfillDailyBasicDvTtm,
@@ -120,6 +128,7 @@ export function clearFreeProviderCache(): void {
   cachedFundDay.clear();
   cachedFinaPeriod.clear();
   cachedNavByCode = null;
+  resetTdxFailureCooldown();
 }
 
 function isFresh(entry: { at: number } | null | undefined): boolean {

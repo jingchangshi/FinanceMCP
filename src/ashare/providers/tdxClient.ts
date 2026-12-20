@@ -16,6 +16,22 @@ export const DEFAULT_TDX_HOSTS: readonly TdxHost[] = [
   { host: '60.12.136.250', port: 7709 },
 ];
 
+const DEFAULT_TDX_FAILURE_COOLDOWN_MS = 30_000;
+const MAX_TDX_FAILURE_COOLDOWN_MS = 300_000;
+const tdxCooldownUntilByHosts = new Map<string, number>();
+
+export function tdxFailureCooldownMs(): number {
+  const raw = process.env.ASHARE_TDX_COOLDOWN_MS?.trim();
+  if (!raw) return DEFAULT_TDX_FAILURE_COOLDOWN_MS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_TDX_FAILURE_COOLDOWN_MS;
+  return Math.min(MAX_TDX_FAILURE_COOLDOWN_MS, Math.floor(parsed));
+}
+
+export function resetTdxFailureCooldown(): void {
+  tdxCooldownUntilByHosts.clear();
+}
+
 export function configuredTdxHosts(): TdxHost[] {
   const raw = process.env.ASHARE_TDX_HOSTS?.trim();
   if (!raw) return [...DEFAULT_TDX_HOSTS];
@@ -527,17 +543,33 @@ export async function withTdxSession<T>(
   hosts: readonly TdxHost[] = configuredTdxHosts(),
   timeoutMs = 4500,
 ): Promise<T> {
+  if (hosts.length === 0) {
+    throw new Error('TDX 全部行情主站连接或请求失败: 未配置有效行情主站');
+  }
+  const cooldownMs = tdxFailureCooldownMs();
+  const hostsKey = hosts.map(h => `${h.host}:${h.port}`).join(',');
+  const unavailableUntil = tdxCooldownUntilByHosts.get(hostsKey) ?? 0;
+  if (cooldownMs > 0 && Date.now() < unavailableUntil) {
+    throw new Error('TDX 暂不可用，处于故障冷却期');
+  }
   const errors: string[] = [];
   for (const h of hosts) {
     const session = new TdxSession(h, timeoutMs);
     try {
       await session.connect();
-      return await fn(session);
+      const result = await fn(session);
+      tdxCooldownUntilByHosts.delete(hostsKey);
+      return result;
     } catch (err: any) {
       errors.push(`${h.host}:${h.port}: ${String(err?.message ?? err)}`);
     } finally {
       session.close();
     }
+  }
+  if (cooldownMs > 0) {
+    tdxCooldownUntilByHosts.set(hostsKey, Date.now() + cooldownMs);
+  } else {
+    tdxCooldownUntilByHosts.delete(hostsKey);
   }
   throw new Error(`TDX 全部行情主站连接或请求失败: ${errors.slice(0, 4).join('; ')}`);
 }

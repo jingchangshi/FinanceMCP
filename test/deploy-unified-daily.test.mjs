@@ -145,6 +145,7 @@ exit 0
         ASHARE_READINESS_POLL_SECONDS: '1',
         ASHARE_NOW_HM_OVERRIDE: '1725',
         ASHARE_READINESS_DEADLINE_HM: '2115',
+        ASHARE_PRIMARY_STRATEGY: 'v3',
         ...extraEnv,
       },
     });
@@ -161,6 +162,11 @@ exit 0
     getDailyCalls: () => Number(readFileSync(counterFile, 'utf8')),
   };
 }
+
+test('unified daily defaults to S5 for missing strategy configuration', () => {
+  const script = readFileSync(SCRIPT, 'utf8');
+  assert.match(script, /ASHARE_PRIMARY_STRATEGY:-s5/);
+});
 
 test('U1 non-trading day exits 0 immediately without hotspot, account or Feishu', t => {
   const h = setupHarness(t, {

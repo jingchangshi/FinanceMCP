@@ -1,6 +1,6 @@
 import {
   finiteOrNull, inferSuffixFromCode, parseTsCode, positiveOrNull,
-  roundTo, runPool,
+  roundTo, runPool, upstreamRetryCount,
 } from './types.js';
 
 export interface TencentQuoteRow {
@@ -115,6 +115,7 @@ export function parseTencentQuoteLine(line: string): TencentQuoteRow | null {
 }
 
 async function fetchTextGbkWithRetry(url: string, retries = 2, timeoutMs = 8000): Promise<string> {
+  retries = upstreamRetryCount(retries);
   let lastErr: unknown;
   for (let i = 0; i <= retries; i++) {
     try {

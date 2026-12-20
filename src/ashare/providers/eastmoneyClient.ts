@@ -1,11 +1,12 @@
 import {
   finiteOrNull, normalizeYmd, parseTsCode, positiveOrNull, roundTo, runPool,
-  shanghaiDateFromEpochSec, shanghaiTodayYmd,
+  shanghaiDateFromEpochSec, shanghaiTodayYmd, upstreamRetryCount,
 } from './types.js';
 
 const HEADERS = { 'User-Agent': 'Mozilla/5.0' };
 
 async function fetchJsonWithRetry(url: string, headers: Record<string, string> = HEADERS, retries = 2, timeoutMs = 9000): Promise<any> {
+  retries = upstreamRetryCount(retries);
   let lastErr: unknown;
   for (let i = 0; i <= retries; i++) {
     try {
@@ -410,7 +411,8 @@ export async function fetchChinaBondYieldCurve(
   const url = `https://yield.chinabond.com.cn/cbweb-pbc-web/pbc/historyQuery?startDate=${toIsoDate(startYmd)}&endDate=${toIsoDate(endYmd)}&gjqx=0&qxId=ycqx&locale=cn_ZH`;
   let lastErr: unknown;
   let htmlText = '';
-  for (let i = 0; i <= 2; i++) {
+  const retries = upstreamRetryCount(2);
+  for (let i = 0; i <= retries; i++) {
     try {
       const res = await fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(timeoutMs) });
       if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
@@ -418,7 +420,7 @@ export async function fetchChinaBondYieldCurve(
       break;
     } catch (err) {
       lastErr = err;
-      if (i < 2) await new Promise(r => setTimeout(r, 350 * (i + 1)));
+      if (i < retries) await new Promise(r => setTimeout(r, 350 * (i + 1)));
     }
   }
   if (!htmlText) throw lastErr ?? new Error('ChinaBond yield fetch failed');

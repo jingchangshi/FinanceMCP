@@ -4,7 +4,7 @@
   "description": "Multi-source financial data MCP server with free A-share market cache, optional Qveris/Twingly routing, and Binance crypto data",
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "bin": {
     "finance-mcp": "build/index.js",

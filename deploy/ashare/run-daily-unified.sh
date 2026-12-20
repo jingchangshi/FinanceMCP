@@ -350,7 +350,7 @@ if [ -z "$BUNDLE_HOST_PATH" ] || [ ! -f "$BUNDLE_HOST_PATH" ]; then
   mkdir -p "$PRIVATE_DIR/logs"
   live_bundle="$PRIVATE_DIR/logs/live-bundle-$STAMP.json"
   fallback_ok=0
-  if [ "${ASHARE_PRIMARY_STRATEGY:-v3}" = "s5" ]; then
+  if [ "${ASHARE_PRIMARY_STRATEGY:-s5}" = "s5" ]; then
     if docker exec "$CONTAINER" node build/cli/ashareCli.js portfolio-s5-report --account "$ACCOUNT_ID" --date "$EXPECTED_DATE" --format json >"$live_bundle" 2>"$PRIVATE_DIR/logs/live-bundle-$STAMP.err"; then
       fallback_ok=1
     fi

@@ -49,6 +49,11 @@ interface AdjRow {
   adj_factor: number | null;
 }
 
+/** S5 requires a real, positive traded volume for every executable bar. */
+export function hasStrictS5Volume(value: unknown): boolean {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
 function hasTable(db: DatabaseSync, name: string): boolean {
   return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name);
 }
@@ -139,7 +144,7 @@ export function loadCausalEtfAdjustedReturns(
       row.close === null
       || !Number.isFinite(row.close)
       || !(row.close > 0)
-      || (row.vol !== null && (!Number.isFinite(row.vol) || !(row.vol > 0)))
+      || !hasStrictS5Volume(row.vol)
     ) {
       continue;
     }

@@ -1,5 +1,18 @@
 export type DataProviderMode = 'free';
 
+/**
+ * Shared retry budget for free upstream clients. Tests and operators can set
+ * ASHARE_FETCH_MAX_RETRIES=0 to fail fast when an upstream is unavailable.
+ */
+export function upstreamRetryCount(defaultRetries: number): number {
+  const fallback = Math.max(0, Math.floor(defaultRetries));
+  const raw = process.env.ASHARE_FETCH_MAX_RETRIES?.trim();
+  if (!raw) return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return fallback;
+  return Math.min(10, Math.floor(parsed));
+}
+
 export type MarketSuffix = 'SH' | 'SZ' | 'BJ' | 'SI' | 'TI' | 'OF';
 
 export interface ParsedTsCode {

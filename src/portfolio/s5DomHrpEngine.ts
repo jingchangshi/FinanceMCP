@@ -3,7 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { lastTradingDayOfMonth } from '../ashare/calendar.js';
 import { resolveFundNavPremium, type FundNavPremium } from '../ashare/etf.js';
 import { S5_DOM_HRP_RISK_CODES } from '../ashare/etfDeclarations.js';
-import { loadCausalEtfAdjustedReturns, type CausalEtfReturnPanel } from '../ashare/etfReturns.js';
+import { hasStrictS5Volume, loadCausalEtfAdjustedReturns, type CausalEtfReturnPanel } from '../ashare/etfReturns.js';
 import {
   S5_EXECUTION_OVERLAY_SHA256,
   S5_EXECUTION_OVERLAY_THRESHOLDS,
@@ -713,7 +713,7 @@ function lookupAsOfClose(db: DatabaseSync, tsCode: string, asOf: string): number
     ).get(tsCode, asOf) as { close: number | null; vol: number | null } | undefined;
     if (
       row && row.close !== null && Number.isFinite(row.close) && row.close > 0
-      && (row.vol === null || (Number.isFinite(row.vol) && row.vol > 0))
+      && hasStrictS5Volume(row.vol)
     ) {
       return row.close;
     }
@@ -725,7 +725,7 @@ function lookupAsOfClose(db: DatabaseSync, tsCode: string, asOf: string): number
     ).get(tsCode, asOf) as { close: number | null; vol: number | null } | undefined;
     if (
       row && row.close !== null && Number.isFinite(row.close) && row.close > 0
-      && (row.vol === null || (Number.isFinite(row.vol) && row.vol > 0))
+      && hasStrictS5Volume(row.vol)
     ) {
       return row.close;
     }
@@ -742,7 +742,7 @@ function lookupLatestPriorClose(
   if (hasFundDaily) {
     const row = db.prepare(
       `SELECT trade_date, close, vol FROM fund_daily
-       WHERE ts_code = ? AND trade_date < ? AND close > 0 AND (vol IS NULL OR vol > 0)
+       WHERE ts_code = ? AND trade_date < ? AND close > 0 AND vol IS NOT NULL AND vol > 0
        ORDER BY trade_date DESC LIMIT 1`,
     ).get(tsCode, asOf) as { trade_date?: string; close?: number | null } | undefined;
     if (row?.trade_date && row.close != null && Number.isFinite(row.close) && row.close > 0) {
@@ -753,7 +753,7 @@ function lookupLatestPriorClose(
   if (hasDaily) {
     const row = db.prepare(
       `SELECT trade_date, close, vol FROM daily
-       WHERE ts_code = ? AND trade_date < ? AND close > 0 AND (vol IS NULL OR vol > 0)
+       WHERE ts_code = ? AND trade_date < ? AND close > 0 AND vol IS NOT NULL AND vol > 0
        ORDER BY trade_date DESC LIMIT 1`,
     ).get(tsCode, asOf) as { trade_date?: string; close?: number | null } | undefined;
     if (row?.trade_date && row.close != null && Number.isFinite(row.close) && row.close > 0) {
@@ -941,7 +941,7 @@ function compute20dTurnoverStats(
   if (!hasFundDaily) return { avg_20d_amount_cny: null, min_20d_single_day_amount_cny: null };
   const rows = db.prepare(
     `SELECT amount FROM fund_daily
-     WHERE ts_code = ? AND trade_date <= ? AND close > 0 AND (vol IS NULL OR vol > 0)
+       WHERE ts_code = ? AND trade_date <= ? AND close > 0 AND vol IS NOT NULL AND vol > 0
      ORDER BY trade_date DESC LIMIT 20`,
   ).all(tsCode, asOf) as Array<{ amount: number | null }>;
   if (rows.length < 20) return { avg_20d_amount_cny: null, min_20d_single_day_amount_cny: null };
@@ -1030,7 +1030,7 @@ function resolveSubstituteSteadyStateStartDate(
   if (hasFundDaily) {
     const rows = db.prepare(
       `SELECT trade_date FROM fund_daily
-       WHERE ts_code = ? AND trade_date <= ? AND close > 0 AND (vol IS NULL OR vol > 0)`,
+       WHERE ts_code = ? AND trade_date <= ? AND close > 0 AND vol IS NOT NULL AND vol > 0`,
     ).all(subCode, asOf) as Array<{ trade_date: string }>;
     for (const r of rows) obsSet.add(r.trade_date);
   }
@@ -1121,7 +1121,7 @@ function computeCausalPairTrackingError(
     for (const r of barRows) {
       if (minSteadyDate && r.trade_date < minSteadyDate) continue;
       if (r.close === null || !Number.isFinite(r.close) || !(r.close > 0)) continue;
-      if (r.vol !== null && (!Number.isFinite(r.vol) || !(r.vol > 0))) continue;
+      if (!hasStrictS5Volume(r.vol)) continue;
       let m = barsByCode.get(r.ts_code);
       if (!m) { m = new Map(); barsByCode.set(r.ts_code, m); }
       m.set(r.trade_date, r.close);
@@ -1590,7 +1590,8 @@ export function buildS5DomHrpReport(input: BuildS5DomHrpReportOptions): S5DomHrp
   const suspendedRiskCodes = new Set<string>();
   let panelFatal = panel.status === 'NOT_READY';
   if (panel.status === 'DEGRADED') {
-    const allOnlyMissingAsOf = panel.ineligibleAssets.every(item => !item.has_asof_bar);
+    const allOnlyMissingAsOf = panel.ineligibleAssets.length > 0
+      && panel.ineligibleAssets.every(item => item.reasons.length === 1 && item.reasons[0] === 'MISSING_ASOF_BAR');
     if (!allOnlyMissingAsOf || panel.eligibleAssets.length < policy.minEligibleAssets) {
       panelFatal = true;
     } else {
@@ -1783,6 +1784,7 @@ export function buildS5DomHrpReport(input: BuildS5DomHrpReportOptions): S5DomHrp
     const failStatus: S5ReportStatus =
       monthCheck === null
       || panel.status === 'NOT_READY'
+      || panelFatal
       || missingHeldPrices.length > 0
       || missingTreasuryPrice
       || totalAssetsCents === null
@@ -1905,7 +1907,8 @@ export function buildS5DomHrpReport(input: BuildS5DomHrpReportOptions): S5DomHrp
       const anchorSuspendedCodes = new Set<string>();
       let anchorPanelUsable = anchorPanel.status === 'OK';
       if (anchorPanel.status === 'DEGRADED') {
-        const allOnlyMissingAnchor = anchorPanel.ineligibleAssets.every(item => !item.has_asof_bar);
+        const allOnlyMissingAnchor = anchorPanel.ineligibleAssets.length > 0
+          && anchorPanel.ineligibleAssets.every(item => item.reasons.length === 1 && item.reasons[0] === 'MISSING_ASOF_BAR');
         if (allOnlyMissingAnchor && anchorPanel.eligibleAssets.length >= policy.minEligibleAssets) {
           anchorPanelUsable = true;
           for (const item of anchorPanel.ineligibleAssets) anchorSuspendedCodes.add(item.ts_code);

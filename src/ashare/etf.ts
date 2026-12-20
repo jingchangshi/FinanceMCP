@@ -9,6 +9,7 @@ import { adjustmentRatio, AdjustMode, DataQueryError, parseYmd } from './data.js
 import { ETF_CANDIDATE_DECLARATIONS, ETF_UNIVERSE, S5_DOM_HRP_ALL_CODES } from './etfDeclarations.js';
 import { BASKET_CODES } from '../contracts/benchmarkDefinitions.js';
 import { discoverEtfUniverse, ETF_DYNAMIC_SYNC_LIMIT } from './etfResearch.js';
+import { hasStrictS5Volume } from './etfReturns.js';
 
 /**
  * ETF 数据纵切（R0）：基金基础信息、日线、复权因子与份额。
@@ -634,7 +635,7 @@ export function resolveFundNavPremium(
         && sameDayRow.close !== null
         && Number.isFinite(sameDayRow.close)
         && sameDayRow.close > 0
-        && (sameDayRow.vol === null || (Number.isFinite(sameDayRow.vol) && sameDayRow.vol > 0))
+        && hasStrictS5Volume(sameDayRow.vol)
       ) {
         closeForPremium = Number(sameDayRow.close);
         premiumBasis = 'same_nav_date_close';
@@ -820,9 +821,12 @@ export async function syncFundDailyCodes(
   assertEtfSchema(db);
   const out: FundHoldingFetch[] = [];
   for (const code of codes) {
+    const strictVolume = S5_DOM_HRP_ALL_CODES.includes(code);
+    const isValidBar = (row: any): boolean => validateFundBar(row).valid
+      && (!strictVolume || hasStrictS5Volume(row.vol));
     const existing = db.prepare('SELECT open, high, low, close, vol, amount FROM fund_daily WHERE ts_code = ? AND trade_date = ?')
       .get(code, date) as any;
-    const existingValid = !!existing && validateFundBar(existing).valid;
+    const existingValid = !!existing && isValidBar(existing);
     // 已有合法 bar 就跳过：全市场刷新（含 --refresh）已经覆盖了当天，“逐只兜底”
     // 只用于补齐全市场回答漏掉/坏掉的持仓，避免重复的上游调用与重复写入。
     if (existingValid) {
@@ -830,17 +834,18 @@ export async function syncFundDailyCodes(
       continue;
     }
     try {
-      const rows = (await fetchAll('fund_daily', { ts_code: code, trade_date: date }, FUND_DAILY_FIELDS))
+      const upstreamRows = (await fetchAll('fund_daily', { ts_code: code, trade_date: date }, FUND_DAILY_FIELDS))
         .filter(r => r.ts_code && r.trade_date === date);
+      const rows = upstreamRows.filter(isValidBar);
       let written = 0;
       if (rows.length) {
         // 只写这一只、这一天：不触碰同日其他代码，也不删除全市场已有的行。
         written = upsertRows(db, 'fund_daily', FUND_DAILY_BAR_COLS, rows);
       }
       const logKey = `${code}:${date}`;
-      logFundSync(db, 'fund_daily_per_code', logKey, written, rows.length ? 'ok' : 'empty',
-        rows.length ? 'per-code fallback' : `上游无该日行情（可能停牌）${date}`);
-      out.push({ ts_code: code, upstream_rows: rows.length, written, fetched: true });
+      logFundSync(db, 'fund_daily_per_code', logKey, written, rows.length ? 'ok' : upstreamRows.length ? 'invalid' : 'empty',
+        rows.length ? 'per-code fallback' : upstreamRows.length ? '上游返回行情但未通过校验' : `上游无该日行情（可能停牌）${date}`);
+      out.push({ ts_code: code, upstream_rows: upstreamRows.length, written, fetched: true });
     } catch (e: any) {
       const message = String(e?.message ?? e);
       logFundSync(db, 'fund_daily_per_code', `${code}:${date}`, 0, 'failed', 'request failed: ' + message);
@@ -876,7 +881,9 @@ export function fundHoldingCoverage(
     const row = db.prepare('SELECT open, high, low, close, vol, amount FROM fund_daily WHERE ts_code = ? AND trade_date = ?').get(code, date) as any;
     const fetch = fetches.find(f => f.ts_code === code);
     if (fetch?.error) coverage.errors.push({ ts_code: code, error: fetch.error });
-    if (row && validateFundBar(row).valid) coverage.ready.push(code);
+    const valid = row && validateFundBar(row).valid
+      && (!S5_DOM_HRP_ALL_CODES.includes(code) || hasStrictS5Volume(row.vol));
+    if (valid) coverage.ready.push(code);
     else if (fetch && fetch.upstream_rows === 0 && !fetch.error) coverage.no_upstream_bar.push(code);
     else coverage.missing.push(code);
   }
@@ -1765,7 +1772,8 @@ export async function backfillS5EtfHistory(
           r => r.trade_date >= startDate
             && r.trade_date <= endDate
             && isFinalAshareClose(r.trade_date, nowMs)
-            && validateFundBar(r).valid,
+            && validateFundBar(r).valid
+            && hasStrictS5Volume(r.vol),
         ).map(r => ({
           ts_code: r.ts_code || code,
           trade_date: r.trade_date,

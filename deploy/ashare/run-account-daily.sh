@@ -20,7 +20,7 @@ ERR="$LOG_DIR/account-daily-$STAMP.log"
 if ! docker info >/dev/null 2>&1 && [ -z "${ASHARE_SG_REEXEC:-}" ] && getent group docker | cut -d: -f4 | tr ',' '\n' | grep -qx "$(id -un)"; then
   ASHARE_SG_REEXEC=1 exec sg docker -c "ASHARE_SG_REEXEC=1 $0"
 fi
-if [ "${ASHARE_PRIMARY_STRATEGY:-v3}" = "s5" ]; then
+if [ "${ASHARE_PRIMARY_STRATEGY:-s5}" = "s5" ]; then
   OBS_OUT="$LOG_DIR/s5-shadow-observe-$STAMP.json"
   OBS_ERR="$LOG_DIR/s5-shadow-observe-$STAMP.log"
   REP_OUT="$LOG_DIR/s5-report-$STAMP.out"

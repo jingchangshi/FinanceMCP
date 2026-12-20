@@ -21,7 +21,7 @@ const etf = await import('../build/ashare/etf.js');
 const {
   ETF_UNIVERSE, ETF_LOT_SIZE, ETF_TRADE_UNIT, ETF_STALE_MAX_AGE_DAYS, ETF_LIQUIDITY_WINDOW,
   FLOW_LABEL_RULE, ETF_NOT_INITIALIZED, ETF_FEE_NOTE, classifyFlow, etfQuotes, etfStatus, etfSchemaReady,
-  syncFundBasic, syncFundDaily, syncFundAdj, syncFundShare,
+  syncFundBasic, syncFundDaily, syncFundAdj, syncFundShare, fundHoldingCoverage,
 } = etf;
 const { ashareToolDefinitions } = await import('../build/ashare/definitions.js');
 const { runAshareTool } = await import('../build/ashare/tools.js');
@@ -827,6 +827,32 @@ test('17. invalid OHLC/volume bars are never READY and never provide an executab
     }
   } finally {
     bad.close();
+  }
+});
+
+test('17b. generic ETF quote validation keeps missing volume distinct from S5 strict-bar validation', async () => {
+  const { hasStrictS5Volume } = await import('../build/ashare/etfReturns.js');
+  assert.equal(hasStrictS5Volume(null), false);
+  assert.equal(hasStrictS5Volume(0), false);
+  assert.equal(hasStrictS5Volume(1000), true);
+});
+
+test('17c. S5 holding coverage does not mark a null-volume bar ready', () => {
+  const coverageDb = openAshareDb(join(dir, 's5-coverage-volume.sqlite'));
+  try {
+    upsertRows(coverageDb, 'fund_daily', DAILY_COLS, [
+      bar('510300.SH', '20261016', { vol: null }),
+    ]);
+    const coverage = fundHoldingCoverage(coverageDb, '20261016', [], ['510300.SH']);
+    assert.deepEqual(coverage.ready, []);
+    assert.deepEqual(coverage.missing, ['510300.SH']);
+    const invalidUpstream = fundHoldingCoverage(coverageDb, '20261016', [{
+      ts_code: '510300.SH', upstream_rows: 1, written: 0, fetched: true,
+    }], ['510300.SH']);
+    assert.deepEqual(invalidUpstream.no_upstream_bar, []);
+    assert.deepEqual(invalidUpstream.missing, ['510300.SH']);
+  } finally {
+    coverageDb.close();
   }
 });
 

@@ -136,6 +136,37 @@ function annualizedTrackingError(seriesA, seriesB) {
   return Math.sqrt(variance) * Math.sqrt(252);
 }
 
+test('S5 backfill drops bars with missing volume instead of persisting executable prices', async () => {
+  const db = openAshareDb(join(tempDir, 'strict-volume-backfill.sqlite'));
+  try {
+    const { days, calRows } = buildTradingCalendar('20260102', 3);
+    upsertRows(db, 'trade_cal', ['cal_date', 'is_open', 'pretrade_date'], calRows);
+    const bars = days.map(d => ({
+      ts_code: '510300.SH',
+      trade_date: d,
+      open: 3,
+      high: 3,
+      low: 3,
+      close: 3,
+      pre_close: 3,
+      change: 0,
+      pct_chg: 0,
+      vol: null,
+      amount: 100,
+    }));
+    const summary = await backfillS5EtfHistory(db, async api => api === 'fund_daily' ? bars : [], {
+      codes: ['510300.SH'],
+      startDate: days[0],
+      endDate: days.at(-1),
+      nowMs: Date.parse(`${days.at(-1).slice(0, 4)}-${days.at(-1).slice(4, 6)}-${days.at(-1).slice(6, 8)}T16:00:00+08:00`),
+    });
+    assert.equal(summary.fund_daily_rows['510300.SH'], 0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM fund_daily WHERE ts_code = ?').get('510300.SH').n, 0);
+  } finally {
+    db.close();
+  }
+});
+
 test('P0-4 Test 1: prefix backfill with 4% dividend before existing 100-day fund_adj window stitches with zero discontinuity and < 0.01% annualized TE vs twin', async () => {
   const db = openAshareDb(join(tempDir, 'p04-stitch.sqlite'));
   try {

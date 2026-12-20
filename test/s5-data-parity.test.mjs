@@ -154,7 +154,7 @@ test('S5 data parity: production xdxrReferencePreClose + chainAdjFactor + loadCa
   }
 });
 
-test('S5 data parity: vol=0 bars are strictly excluded (never forward-filled or zero-filled) in loadCausalEtfAdjustedReturns', () => {
+test('S5 data parity: missing or zero volume bars are strictly excluded (never forward-filled or zero-filled) in loadCausalEtfAdjustedReturns', () => {
   const db = openAshareDb(join(tempDir, 'vol-zero.sqlite'));
   try {
     const { days, calRows } = buildCalendar('20260701', 75);
@@ -173,10 +173,12 @@ test('S5 data parity: vol=0 bars are strictly excluded (never forward-filled or 
         const d = days[t];
         px = Number((px * (1 + Math.sin((t + 1) * (idx + 1) * 0.19) * 0.01)).toFixed(4));
         // Set vol=0 on midHaltedDay for 510300.SH (should skip that day and the next consecutive gap return)
-        // Set vol=0 on asOf for 518880.SH (should make 518880.SH ineligible with MISSING_ASOF_BAR)
-        const vol = (code === '510300.SH' && d === midHaltedDay) || (code === '518880.SH' && d === asOf)
+        // Set vol=0 mid-window and vol=null on asOf. Both must be treated as missing S5 bars.
+        const vol = code === '510300.SH' && d === midHaltedDay
           ? 0
-          : 25000;
+          : code === '518880.SH' && d === asOf
+            ? null
+            : 25000;
         barRows.push({
           ts_code: code,
           trade_date: d,

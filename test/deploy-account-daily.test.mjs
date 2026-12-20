@@ -4,7 +4,10 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { currentSnapshotReadiness } from '../build/portfolio/bundleRecordCli.js';
+
+const ACCOUNT_DAILY_SCRIPT = fileURLToPath(new URL('../deploy/ashare/run-account-daily.sh', import.meta.url));
 
 const date = '20261113';
 const ready = () => ({ as_of_trade_date: date,
@@ -34,13 +37,18 @@ test('target-date readiness rejects stale, missing and unready upstream snapshot
   assert.deepEqual(currentSnapshotReadiness(degraded), { marketReady: true, hotspotReady: true });
 });
 
+test('account-daily defaults to the S5 strategy', () => {
+  const script = readFileSync(ACCOUNT_DAILY_SCRIPT, 'utf8');
+  assert.match(script, /ASHARE_PRIMARY_STRATEGY:-s5/);
+});
+
 function run(recordCode, reviewCode, extraEnv = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'account-daily-test-'));
   const calls = join(dir, 'calls');
   writeFileSync(join(dir, 'docker'), `#!/bin/sh\nif [ "$1" = info ]; then exit 0; fi\nprintf '%s\\n' "$*" >> "$CALLS"\ncase "$*" in\n  *investment-research-record*) [ -n "\${RECORD_JSON:-}" ] && printf '%s\\n' "$RECORD_JSON"; exit ${recordCode} ;;\n  *portfolio-daily-report*) exit \${BRIEF_CODE:-0} ;;\n  *portfolio-s5-shadow-observe*|*portfolio-s5-report*) if [ "\${MOCK_S5_ENABLED:-0}" = "1" ]; then exit "\${MOCK_S5_FAIL:-0}"; fi ;;\n  *portfolio-journal-review*) exit ${reviewCode} ;;\nesac\nexit 99\n`);
   chmodSync(join(dir, 'docker'), 0o755);
-  const result = spawnSync('/bin/sh', [join(process.cwd(), 'deploy/ashare/run-account-daily.sh')], {
-    encoding: 'utf8', env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, CALLS: calls, ASHARE_PRIVATE_HOST_DIR: dir, ASHARE_SG_REEXEC: '1', ...extraEnv },
+  const result = spawnSync('/bin/sh', [ACCOUNT_DAILY_SCRIPT], {
+    encoding: 'utf8', env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, CALLS: calls, ASHARE_PRIVATE_HOST_DIR: dir, ASHARE_SG_REEXEC: '1', ASHARE_PRIMARY_STRATEGY: 'v3', ...extraEnv },
   });
   return { result, calls: readFileSync(calls, 'utf8').trim().split('\n') };
 }
@@ -143,7 +151,7 @@ exit 99
   delete baseEnv.ASHARE_EXPECTED_TRADE_DATE;
 
   // Without explicit date: extracts obs_date from nested report_summary.as_of / observation.as_of (no top-level .as_of)
-  const res1 = spawnSync('/bin/sh', [join(process.cwd(), 'deploy/ashare/run-account-daily.sh')], {
+  const res1 = spawnSync('/bin/sh', [ACCOUNT_DAILY_SCRIPT], {
     encoding: 'utf8',
     env: {
       ...baseEnv,
@@ -172,7 +180,7 @@ exit 99
 
   // Without explicit date and without report_summary: falls back to nested observation.as_of
   writeFileSync(calls, '');
-  const resObsOnly = spawnSync('/bin/sh', [join(process.cwd(), 'deploy/ashare/run-account-daily.sh')], {
+  const resObsOnly = spawnSync('/bin/sh', [ACCOUNT_DAILY_SCRIPT], {
     encoding: 'utf8',
     env: {
       ...baseEnv,
@@ -198,7 +206,7 @@ exit 99
 
   // With explicit date and observe failure: still runs report and exits with obs_rc
   writeFileSync(calls, '');
-  const res2 = spawnSync('/bin/sh', [join(process.cwd(), 'deploy/ashare/run-account-daily.sh')], {
+  const res2 = spawnSync('/bin/sh', [ACCOUNT_DAILY_SCRIPT], {
     encoding: 'utf8',
     env: {
       ...baseEnv,
